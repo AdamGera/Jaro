@@ -76,13 +76,21 @@ pub struct EngineCapabilities {
     pub silero_vad: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptionResult {
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
     pub inference_ms: u64,
     pub duration_ms: u64,
     pub source: String,
+    #[serde(skip)]
+    pub ln_post_frames: usize,
+    #[serde(skip)]
+    pub ln_post_dim: usize,
+    #[serde(skip)]
+    pub ln_post: Vec<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +121,7 @@ enum Command {
         prompt: Option<String>,
         vocabulary: Vec<String>,
         screen_speech: bool,
+        include_ln_post: bool,
         reply: Sender<Result<TranscriptionResult>>,
     },
     BeginStream {
@@ -216,6 +225,25 @@ impl SpeechEngine {
         vocabulary: Vec<String>,
         screen_speech: bool,
     ) -> Result<TranscriptionResult> {
+        self.transcribe_offline_detailed(
+            samples,
+            languages,
+            prompt,
+            vocabulary,
+            screen_speech,
+            false,
+        )
+    }
+
+    pub fn transcribe_offline_detailed(
+        &self,
+        samples: Vec<f32>,
+        languages: Vec<String>,
+        prompt: Option<String>,
+        vocabulary: Vec<String>,
+        screen_speech: bool,
+        include_ln_post: bool,
+    ) -> Result<TranscriptionResult> {
         let (tx, rx) = mpsc::channel();
         self.commands
             .send(Command::TranscribeOffline {
@@ -224,6 +252,7 @@ impl SpeechEngine {
                 prompt,
                 vocabulary,
                 screen_speech,
+                include_ln_post,
                 reply: tx,
             })
             .map_err(|_| anyhow!("speech engine worker stopped"))?;
@@ -344,6 +373,7 @@ impl Worker {
                     prompt,
                     vocabulary,
                     screen_speech,
+                    include_ln_post,
                     reply,
                 } => {
                     let result = self.run_offline(
@@ -352,6 +382,7 @@ impl Worker {
                         prompt.as_deref(),
                         &vocabulary,
                         screen_speech,
+                        include_ln_post,
                     );
                     self.idle_since = Instant::now();
                     self.publish_caps();
@@ -431,24 +462,40 @@ impl Worker {
         prompt: Option<&str>,
         vocabulary: &[String],
         screen_speech: bool,
+        include_ln_post: bool,
     ) -> Result<TranscriptionResult> {
         let duration_ms = (samples.len() as u64) * 1_000 / (SAMPLE_RATE as u64);
         if screen_speech && !self.vad.contains_speech(samples) {
             return Ok(TranscriptionResult {
                 text: String::new(),
+                language: None,
                 inference_ms: 0,
                 duration_ms,
                 source: "vad-silence".into(),
+                ln_post_frames: 0,
+                ln_post_dim: 0,
+                ln_post: Vec::new(),
             });
         }
         let started = Instant::now();
         let session = self.ensure_session()?;
-        let text = session.transcribe_offline(samples, languages, prompt, vocabulary, None)?;
+        let out = session.transcribe_offline_detailed(
+            samples,
+            languages,
+            prompt,
+            vocabulary,
+            None,
+            include_ln_post,
+        )?;
         Ok(TranscriptionResult {
-            text,
+            text: out.text,
+            language: out.language,
             inference_ms: started.elapsed().as_millis() as u64,
             duration_ms,
             source: "offline".into(),
+            ln_post_frames: out.ln_post_frames,
+            ln_post_dim: out.ln_post_dim,
+            ln_post: out.ln_post,
         })
     }
 
@@ -577,6 +624,7 @@ impl Worker {
                 inference_ms: 0,
                 duration_ms,
                 source: "vad-silence".into(),
+                ..Default::default()
             };
             let _ = events.send(StreamEvent::Final {
                 text: res.text.clone(),
@@ -595,6 +643,7 @@ impl Worker {
                     inference_ms: finish_started.elapsed().as_millis() as u64,
                     duration_ms,
                     source: "stream".into(),
+                    ..Default::default()
                 };
                 let _ = events.send(StreamEvent::Final {
                     text: res.text.clone(),
@@ -611,6 +660,7 @@ impl Worker {
                     &config.languages,
                     config.prompt.as_deref(),
                     &config.vocabulary,
+                    false,
                     false,
                 );
                 match fallback {
@@ -739,6 +789,7 @@ impl Worker {
                             inference_ms: 0,
                             duration_ms,
                             source: "vad-silence".into(),
+                            ..Default::default()
                         })
                     } else if config.partials && committed_through > 0 {
                         // Only decode the final uncommitted tail for long dictations!
@@ -767,6 +818,7 @@ impl Worker {
                                 inference_ms: started.elapsed().as_millis() as u64,
                                 duration_ms,
                                 source: "rolling-tail".into(),
+                                ..Default::default()
                             }
                         })
                     } else {
@@ -775,6 +827,7 @@ impl Worker {
                             &config.languages,
                             config.prompt.as_deref(),
                             &config.vocabulary,
+                            false,
                             false,
                         )
                     };

@@ -3,6 +3,7 @@
 //! partials (`Partial { stable, tentative }`), Silero VAD, and per-run scratch
 //! rotation.
 
+mod diarizer;
 mod engine;
 mod gguf_header;
 mod pause_segmenter;
@@ -18,6 +19,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
+use crate::diarizer::DiarizerEngine;
 use crate::engine::{EngineConfig, SpeechEngine};
 
 #[derive(Parser)]
@@ -68,6 +70,13 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Match Hex's macOS M5 Metal safety guard before any ggml-metal backend initializes.
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("GGML_METAL_TENSOR_DISABLE").is_none() {
+        // SAFETY: called at the very start of main() before worker threads spawn.
+        unsafe { std::env::set_var("GGML_METAL_TENSOR_DISABLE", "1") };
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -117,8 +126,9 @@ async fn main() -> Result<()> {
                 faster_live_text,
                 idle_unload_secs,
             })?);
+            let diarizer = Arc::new(DiarizerEngine::start()?);
             let addr = SocketAddr::new(host, port);
-            server::serve(addr, engine, token, ready_file, shutdown_rx).await
+            server::serve(addr, engine, diarizer, token, ready_file, shutdown_rx).await
         }
         Commands::Transcribe {
             model,

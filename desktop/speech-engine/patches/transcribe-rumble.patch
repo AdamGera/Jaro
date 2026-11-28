@@ -1,23 +1,69 @@
-diff --git a/src/arch/qwen3_asr/qwen3_asr.h b/src/arch/qwen3_asr/qwen3_asr.h
-index 1111111..2222222 100644
---- a/src/arch/qwen3_asr/qwen3_asr.h
-+++ b/src/arch/qwen3_asr/qwen3_asr.h
-@@ -69,6 +69,10 @@ struct ChatTokens {
-     int32_t role_system    = -1;
-     int32_t role_user      = -1;
-     int32_t role_assistant = -1;
-+    // Optional Reson8 / Rumble-2-Flash system control tokens (present in vocab when trained with them).
-+    int32_t ctl_digits     = -1;
-+    int32_t ctl_nofiller   = -1;
-+    int32_t ctl_verbatim   = -1;
- };
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -14,6 +14,7 @@
+     transcribe.cpp
+     transcribe-asr.cpp
+     transcribe-diarize.cpp
++    jaro_nemotron3.cpp
+     transcribe-langid.cpp
+     transcribe-vad.cpp
+     transcribe-loader.cpp
+diff --git a/src/arch/qwen3_asr/encoder.cpp b/src/arch/qwen3_asr/encoder.cpp
+--- a/src/arch/qwen3_asr/encoder.cpp
++++ b/src/arch/qwen3_asr/encoder.cpp
+@@ -300,7 +300,8 @@
+                                  const QwenAsrWeights & weights,
+                                  const QwenAsrHParams & hp,
+                                  const EncoderTiming &  timing,
+-                                 bool                   use_flash) {
++                                 bool                   use_flash,
++                                 bool                   capture_ln_post) {
+     EncoderBuild eb{};
+     eb.timing = timing;
  
- struct QwenAsrModel final : public transcribe_model {
+@@ -404,6 +405,9 @@
+     x = layer_norm(ctx, x, weights.enc_head.ln_post_w, weights.enc_head.ln_post_b);
+     named(x, "enc.ln_post.out");
+     eb.dumps.ln_post_out = x;
++    if (capture_ln_post) {
++        ggml_set_output(x);
++    }
+     transcribe::debug::mark_tensor_for_dump(x);
+ 
+     x = linear(ctx, x, weights.enc_head.proj1_w, weights.enc_head.proj1_b);
+diff --git a/src/arch/qwen3_asr/encoder.h b/src/arch/qwen3_asr/encoder.h
+--- a/src/arch/qwen3_asr/encoder.h
++++ b/src/arch/qwen3_asr/encoder.h
+@@ -129,7 +129,8 @@
+                                  const QwenAsrWeights & weights,
+                                  const QwenAsrHParams & hp,
+                                  const EncoderTiming &  timing,
+-                                 bool                   use_flash = false);
++                                 bool                   use_flash = false,
++                                 bool                   capture_ln_post = false);
+ 
+ // ---------------------------------------------------------------------------
+ // Batched encoder (offline transcribe_run_batch)
 diff --git a/src/arch/qwen3_asr/model.cpp b/src/arch/qwen3_asr/model.cpp
-index 3333333..4444444 100644
 --- a/src/arch/qwen3_asr/model.cpp
 +++ b/src/arch/qwen3_asr/model.cpp
-@@ -349,9 +349,21 @@ transcribe_status resolve_chat_tokens(const transcribe::Tokenizer & tok, ChatTok
+@@ -39,6 +39,14 @@
+ 
+ namespace transcribe::qwen3_asr {
+ 
++using JaroBlankScreenFn = bool (*)(const float * ln_post, int32_t frames, int32_t dim, void * userdata);
++thread_local bool               g_jaro_capture_ln_post = false;
++thread_local std::vector<float> g_jaro_ln_post_buf;
++thread_local int32_t            g_jaro_ln_post_frames  = 0;
++thread_local int32_t            g_jaro_ln_post_dim     = 0;
++thread_local JaroBlankScreenFn  g_jaro_blank_screen_fn = nullptr;
++thread_local void *             g_jaro_blank_screen_ud = nullptr;
++
+ extern const Arch arch;
+ 
+ static_assert(std::is_base_of_v<transcribe_model, QwenAsrModel>);
+@@ -349,9 +357,21 @@
          }
          *p.slot = id;
      }
@@ -39,7 +85,7 @@ index 3333333..4444444 100644
  // Build the prompt token sequence + audio-position list, mirroring the
  // Qwen3-ASR chat template at the token level:
  //
-@@ -376,6 +388,11 @@ void build_prompt_tokens(const QwenAsrHParams &       hp,
+@@ -376,6 +396,11 @@
      out_ids.push_back(ct.im_start);
      out_ids.push_back(ct.role_system);
      out_ids.push_back(ct.newline);
@@ -51,7 +97,7 @@ index 3333333..4444444 100644
      out_ids.insert(out_ids.end(), system_ids.begin(), system_ids.end());
      out_ids.push_back(ct.im_end);
      out_ids.push_back(ct.newline);
-@@ -410,8 +427,9 @@ constexpr int k_chat_frame_tokens = 15;
+@@ -410,8 +435,9 @@
  
  // Length build_prompt_tokens produces with an empty system message, so the
  // system context can be budgeted before the prompt is built.
@@ -63,7 +109,31 @@ index 3333333..4444444 100644
  }
  
  // Generic prompting -> system-message ids: vocabulary joined " " (measured
-@@ -695,7 +713,7 @@ transcribe_status run(transcribe_session *          session,
+@@ -487,6 +513,23 @@
+     { "ro",  "Romanian"   },
+     { "hu",  "Hungarian"  },
+     { "mk",  "Macedonian" },
++    { "he",  "Hebrew"     },
++    { "af",  "Afrikaans"  },
++    { "sq",  "Albanian"   },
++    { "eu",  "Basque"     },
++    { "bn",  "Bengali"    },
++    { "bs",  "Bosnian"    },
++    { "ca",  "Catalan"    },
++    { "ceb", "Cebuano"    },
++    { "hr",  "Croatian"   },
++    { "is",  "Icelandic"  },
++    { "lv",  "Latvian"    },
++    { "lt",  "Lithuanian" },
++    { "mt",  "Maltese"    },
++    { "nb",  "Norwegian Bokmål" },
++    { "nb",  "Norwegian"  },
++    { "sr",  "Serbian"    },
++    { "uk",  "Ukrainian"  },
+ };
+ 
+ // Resolve a caller-supplied BCP-47 code to the token-id sequence the chat
+@@ -695,7 +738,7 @@
      // the same bound as the prompt gate below, checked before an over-length
      // clip pays for the encoder.
      const int ceiling = qwen3_context_ceiling(cc->n_ctx, cm->hparams);
@@ -72,7 +142,51 @@ index 3333333..4444444 100644
          T_min + k_gen_reserve > ceiling) {
          transcribe::log_msg(TRANSCRIBE_LOG_LEVEL_ERROR,
                              "qwen3_asr run: input too long — %d audio + %d prompt tokens "
-@@ -829,7 +847,8 @@ transcribe_status run(transcribe_session *          session,
+@@ -759,8 +802,14 @@
+         t_subsample_us = ggml_time_us() - t_sub0;
+     }
+ 
++    g_jaro_ln_post_buf.clear();
++    g_jaro_ln_post_frames = 0;
++    g_jaro_ln_post_dim    = 0;
++    const bool want_ln_post = g_jaro_capture_ln_post || g_jaro_blank_screen_fn != nullptr;
++
+     // Build encoder graph.
+-    EncoderBuild eb = build_encoder_graph(cc->compute_ctx, cm->weights, cm->hparams, timing, cc->encoder_use_flash);
++    EncoderBuild eb =
++        build_encoder_graph(cc->compute_ctx, cm->weights, cm->hparams, timing, cc->encoder_use_flash, want_ln_post);
+     if (eb.graph == nullptr || eb.out == nullptr) {
+         return TRANSCRIBE_ERR_GGUF;
+     }
+@@ -808,6 +857,27 @@
+     try_dump("enc.ln_post.out", eb.dumps.ln_post_out, "enc.ln_post");
+     try_dump("enc.proj.out", eb.dumps.proj_out, "enc.proj");
+ 
++    if (want_ln_post && eb.dumps.ln_post_out != nullptr) {
++        const int32_t d_ln = static_cast<int32_t>(eb.dumps.ln_post_out->ne[0]);
++        const int32_t t_ln = static_cast<int32_t>(eb.dumps.ln_post_out->ne[1]);
++        g_jaro_ln_post_buf.resize(static_cast<size_t>(d_ln) * static_cast<size_t>(t_ln));
++        ggml_backend_tensor_get(eb.dumps.ln_post_out, g_jaro_ln_post_buf.data(), 0,
++                                g_jaro_ln_post_buf.size() * sizeof(float));
++        g_jaro_ln_post_frames = t_ln;
++        g_jaro_ln_post_dim    = d_ln;
++        if (g_jaro_blank_screen_fn != nullptr &&
++            g_jaro_blank_screen_fn(g_jaro_ln_post_buf.data(), t_ln, d_ln, g_jaro_blank_screen_ud)) {
++            cc->raw_text.clear();
++            cc->full_text.clear();
++            cc->detected_language.clear();
++            cc->segments.clear();
++            cc->result_kind = TRANSCRIBE_TIMESTAMPS_NONE;
++            cc->has_result  = true;
++            cc->t_decode_us = 0;
++            return TRANSCRIBE_OK;
++        }
++    }
++
+     // Read encoder output to host for the LM prefill. The graph already
+     // dropped the aftercnn pad rows (see encoder.cpp), so eb.out is exactly
+     // [d_enc, T_enc] — the reference's `padded_embed[padded_mask_after_cnn]`
+@@ -829,7 +899,8 @@
      std::vector<int64_t> audio_positions;
      std::vector<int32_t> system_ids;
      if (const transcribe_status st = encode_system_context(
@@ -82,7 +196,7 @@ index 3333333..4444444 100644
              system_ids);
          st != TRANSCRIBE_OK) {
          return st;
-@@ -1150,6 +1169,10 @@ transcribe_status run(transcribe_session *          session,
+@@ -1150,6 +1221,10 @@
              }
          }
          transcript_text = raw_text.substr(sep + std::strlen("<asr_text>"));
@@ -93,7 +207,7 @@ index 3333333..4444444 100644
      }
  
      // Write full_text + a single segment (no timestamps; TIMESTAMPS_NONE).
-@@ -1596,6 +1619,8 @@ transcribe_session::ResultSet finalize_utterance(QwenAsrModel *               cm
+@@ -1596,6 +1671,8 @@
              }
          }
          transcript_text = raw_text.substr(sep + std::strlen("<asr_text>"));
@@ -102,7 +216,7 @@ index 3333333..4444444 100644
      }
  
      rs.full_text   = transcript_text;
-@@ -1666,7 +1691,8 @@ transcribe_status run_batch(transcribe_session *          session,
+@@ -1666,7 +1743,8 @@
      // then goes serial (see fit_terms_and_context: otherwise the fits match).
      const int ceiling       = qwen3_context_ceiling(cc->n_ctx, cm->hparams);
      auto      system_budget = [&](int T_enc) {
@@ -112,7 +226,7 @@ index 3333333..4444444 100644
      };
      std::vector<int32_t> system_ids;
      if (encode_system_context(cm->tok, params, system_budget(0), system_ids) != TRANSCRIBE_OK) {
-@@ -1689,7 +1715,8 @@ transcribe_status run_batch(transcribe_session *          session,
+@@ -1689,7 +1767,8 @@
      // real max prompt length before allocating it.
      std::vector<std::vector<float>> enc_hosts(n);
      std::vector<int>                T_enc(n, 0);
@@ -122,3 +236,52 @@ index 3333333..4444444 100644
      const int64_t t_encpass0 = ggml_time_us();
      if (const transcribe_status st = encode_all_batched(cc, cm, pcm, n_samples, n, T_enc_cap, valid, fail_status,
                                                          enc_hosts, T_enc, mel_us, enc_us);
+@@ -1880,3 +1959,34 @@
+ };
+ 
+ }  // namespace transcribe::qwen3_asr
++
++extern "C" {
++
++TRANSCRIBE_API void transcribe_jaro_set_ln_post_capture(bool enable) {
++    transcribe::qwen3_asr::g_jaro_capture_ln_post = enable;
++}
++
++TRANSCRIBE_API const float * transcribe_jaro_get_ln_post(int32_t * out_frames, int32_t * out_dim) {
++    if (out_frames != nullptr) {
++        *out_frames = transcribe::qwen3_asr::g_jaro_ln_post_frames;
++    }
++    if (out_dim != nullptr) {
++        *out_dim = transcribe::qwen3_asr::g_jaro_ln_post_dim;
++    }
++    return transcribe::qwen3_asr::g_jaro_ln_post_buf.empty() ? nullptr : transcribe::qwen3_asr::g_jaro_ln_post_buf.data();
++}
++
++TRANSCRIBE_API void transcribe_jaro_clear_ln_post(void) {
++    transcribe::qwen3_asr::g_jaro_ln_post_buf.clear();
++    transcribe::qwen3_asr::g_jaro_ln_post_frames = 0;
++    transcribe::qwen3_asr::g_jaro_ln_post_dim    = 0;
++}
++
++TRANSCRIBE_API void transcribe_jaro_set_blank_screen(
++        bool (*fn)(const float * ln_post, int32_t frames, int32_t dim, void * userdata),
++        void * userdata) {
++    transcribe::qwen3_asr::g_jaro_blank_screen_fn = fn;
++    transcribe::qwen3_asr::g_jaro_blank_screen_ud = userdata;
++}
++
++}  // extern "C"
+diff --git a/src/arch/qwen3_asr/qwen3_asr.h b/src/arch/qwen3_asr/qwen3_asr.h
+--- a/src/arch/qwen3_asr/qwen3_asr.h
++++ b/src/arch/qwen3_asr/qwen3_asr.h
+@@ -69,6 +69,10 @@
+     int32_t role_system    = -1;
+     int32_t role_user      = -1;
+     int32_t role_assistant = -1;
++    // Optional Reson8 / Rumble-2-Flash system control tokens (present in vocab when trained with them).
++    int32_t ctl_digits     = -1;
++    int32_t ctl_nofiller   = -1;
++    int32_t ctl_verbatim   = -1;
+ };
+ 
+ struct QwenAsrModel final : public transcribe_model {

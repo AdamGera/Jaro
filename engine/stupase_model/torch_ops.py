@@ -34,6 +34,11 @@ def euler_trajectory(flow, initial, times):
 
 def mel_spectrogram(waveform, n_fft, n_mel_channels, target_sample_rate, hop_length, win_length):
     waveform = waveform.squeeze(1) if waveform.ndim == 3 else waveform
+    orig_device = waveform.device
+    orig_dtype = waveform.dtype
+    if orig_device.type == "mps":
+        # Apple MPS lacks complex STFT support; run the lightweight 1D STFT on CPU FP32.
+        waveform = waveform.detach().to(device="cpu", dtype=torch.float32)
     device = waveform.device
     # The checkpoint uses an unnormalized HTK mel bank and magnitude STFT.
     max_frequency = target_sample_rate // 2
@@ -46,4 +51,7 @@ def mel_spectrogram(waveform, n_fft, n_mel_channels, target_sample_rate, hop_len
     filters = torch.minimum(-slopes[:, :-2] / gaps[:-1], slopes[:, 2:] / gaps[1:]).clamp_min(0)
     window = torch.hann_window(win_length, device=device)
     spectrum = torch.stft(waveform, n_fft, hop_length, win_length, window, return_complex=True)
-    return (filters.T @ spectrum.abs()).clamp_min(1e-5).log()
+    result = (filters.T @ spectrum.abs()).clamp_min(1e-5).log()
+    if orig_device.type == "mps":
+        result = result.to(device=orig_device, dtype=orig_dtype)
+    return result

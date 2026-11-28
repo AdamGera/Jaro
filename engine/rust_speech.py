@@ -6,10 +6,12 @@ point to a developer-managed service with `JARD_SPEECH_URL`.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from contextlib import suppress
 import hashlib
 import json
 import os
+import struct
 from secrets import token_hex
 from tempfile import TemporaryDirectory
 from collections.abc import AsyncIterator
@@ -18,7 +20,7 @@ from typing import Any
 
 import httpx
 
-from rumble_model import language_prompt
+from rumble_model import LANGUAGES, SAMPLE_RATE, language_prompt
 
 
 DEFAULT_SPEECH_HOST = "127.0.0.1"
@@ -224,6 +226,71 @@ class RustSpeechClient:
         response.raise_for_status()
         return response.json()
 
+    async def transcribe_pcm_aligned(
+        self,
+        pcm: bytes,
+        *,
+        sample_rate: int = 16_000,
+        sample_format: str = "f32le",
+        languages: tuple[str, ...] = (),
+        vocabulary: tuple[str, ...] = (),
+        screen_speech: bool = True,
+        include_ln_post: bool = True,
+    ) -> dict[str, Any]:
+        import numpy as np
+
+        params: dict[str, Any] = {
+            "sampleRate": sample_rate,
+            "format": sample_format,
+            "screenSpeech": "true" if screen_speech else "false",
+            "includeLnPost": "true" if include_ln_post else "false",
+        }
+        if languages:
+            params["languages"] = ",".join(languages)
+            if prompt := language_prompt(languages):
+                params["prompt"] = prompt
+        if vocabulary:
+            params["vocabulary"] = ",".join(vocabulary)
+        response = await self.http.post(
+            f"{self.base_url}/v1/transcribe",
+            params=params,
+            content=pcm,
+            headers=self._headers({"Content-Type": "application/octet-stream"}),
+            timeout=120.0,
+        )
+        response.raise_for_status()
+        if not include_ln_post:
+            data = response.json()
+            ln_post = None
+        else:
+            raw = response.content
+            if len(raw) < 4:
+                raise ValueError("Truncated aligned speech response.")
+            meta_len = struct.unpack_from("<I", raw, 0)[0]
+            meta_end = 4 + meta_len
+            if meta_end > len(raw):
+                raise ValueError("Malformed aligned speech metadata header.")
+            data = json.loads(raw[4:meta_end].decode("utf-8"))
+            frames = int(data.get("lnPostFrames") or 0)
+            dim = int(data.get("lnPostDim") or 0)
+            expected_bytes = frames * dim * 4
+            if frames > 0 and dim > 0 and len(raw) - meta_end >= expected_bytes:
+                ln_post = np.frombuffer(
+                    raw, dtype="<f4", count=frames * dim, offset=meta_end,
+                ).reshape(frames, dim).copy()
+            else:
+                ln_post = None
+        raw_lang = (data.get("language") or "").strip()
+        language = LANGUAGES.get(raw_lang, raw_lang) if raw_lang else None
+        return {
+            "text": str(data.get("text") or "").strip(),
+            "language": language,
+            "inferenceMs": int(data.get("inferenceMs") or 0),
+            "durationMs": int(data.get("durationMs") or 0),
+            "source": str(data.get("source") or "offline"),
+            "ln_post": ln_post,
+        }
+
     async def open_stream(
         self,
         *,
@@ -260,6 +327,292 @@ class RustSpeechClient:
             native_streaming=bool(data.get("nativeStreaming", False)),
             partials=bool(data.get("partials", partials)),
         )
+
+
+class RustSpeakerSession:
+    """Zero-PyTorch drop-in replacement for `diarization.SpeakerSession` backed by `jaro-speech`."""
+
+    FRAME_DURATION = 160 / SAMPLE_RATE  # 0.01 s per Nemotron-3 output frame
+
+    def __init__(self, diarizer: RustDiarizer, session_id: int, *, live: bool = False):
+        self._diarizer = diarizer
+        self._session_id = session_id
+        self._live = bool(live)
+        self._closed = False
+        self.frame_duration = self.FRAME_DURATION
+        self.received = 0
+        self.blocks: deque[tuple[int, Any]] = deque()
+        self.offset = -1
+        self.previous_speaker = None
+        self.last_speaker = None
+
+    def push(self, pcm: bytes, offset=None, *, final: bool = False) -> None:
+        import numpy as np
+
+        if self._closed:
+            raise RuntimeError("Rust diarizer session is closed.")
+        n_samples = len(pcm) // 4
+        if offset is not None:
+            offset_int = int(offset)
+            if offset_int > self.received:
+                # Live was off during the gap. Keep the voice cache and start a new
+                # acoustic window at the current recording time.
+                self.blocks.clear()
+                self.received = offset_int
+            skip = max(0, self.received - offset_int)
+            self.received += max(0, n_samples - skip)
+        else:
+            offset_int = None
+            self.received += n_samples
+
+        try:
+            raw = self._diarizer._push_raw(self._session_id, pcm, offset=offset_int, final=bool(final))
+        except httpx.HTTPStatusError as error:
+            if error.response is None or error.response.status_code != 404:
+                raise
+            # Session was reaped after a very long silence; transparently recreate it.
+            self._session_id = self._diarizer._create_session_id(live=self._live)
+            raw = self._diarizer._push_raw(self._session_id, pcm, offset=offset_int, final=bool(final))
+        if len(raw) < 4:
+            raise ValueError("Truncated diarizer response from jaro-speech.")
+        n_blocks = struct.unpack_from("<I", raw, 0)[0]
+        header_end = 4 + n_blocks * 12
+        if header_end > len(raw):
+            raise ValueError("Malformed diarizer block header from jaro-speech.")
+        block_meta = [
+            struct.unpack_from("<qi", raw, 4 + i * 12)
+            for i in range(n_blocks)
+        ]
+        total_frames = sum(length for _, length in block_meta)
+        expected_end = header_end + total_frames * 8 * 4
+        if expected_end > len(raw):
+            raise ValueError("Truncated diarizer probabilities from jaro-speech.")
+        if total_frames > 0:
+            probs = np.frombuffer(
+                raw, dtype="<f4", count=total_frames * 8, offset=header_end,
+            ).reshape(total_frames, 8).copy()
+            cursor = 0
+            for start_frame, length in block_meta:
+                if length > 0:
+                    self.blocks.append((int(start_frame), probs[cursor:cursor + length]))
+                    cursor += length
+
+        cutoff = (self.received / SAMPLE_RATE - 100) / self.frame_duration
+        while self.blocks and self.blocks[0][0] + len(self.blocks[0][1]) <= cutoff:
+            self.blocks.popleft()
+
+    def covers(self, end_sample: int) -> bool:
+        if not self.blocks:
+            return False
+        start, activity = self.blocks[-1]
+        return round((start + len(activity)) * self.frame_duration * SAMPLE_RATE) >= end_sample
+
+    def intervals(self, offset: int, duration: float):
+        """Threshold each speaker independently so simultaneous voices survive."""
+        import numpy as np
+
+        start = offset / SAMPLE_RATE
+        end = start + duration
+        turns = []
+        for frame, activity in self.blocks:
+            left = max(0, int(np.floor(start / self.frame_duration)) - frame)
+            right = min(len(activity), int(np.ceil(end / self.frame_duration)) - frame)
+            if right <= left:
+                continue
+            mask = activity[left:right] > 0.5
+            edges = np.diff(np.pad(mask, ((1, 1), (0, 0))), axis=0)
+            for channel in range(mask.shape[1]):
+                for onset, stop in np.flatnonzero(edges[:, channel]).reshape(-1, 2):
+                    first = max(start, (frame + left + int(onset)) * self.frame_duration)
+                    last = min(end, (frame + left + int(stop)) * self.frame_duration)
+                    if last > first:
+                        turns.append({"speaker": channel + 1, "start": round(first, 4), "end": round(last, 4)})
+        return turns
+
+    def _speaker(self, start: float, end: float, previous=None):
+        import numpy as np
+
+        first = max(0, round(start / self.frame_duration))
+        last = max(first + 1, round(end / self.frame_duration))
+        scores = np.zeros(8, dtype=np.float32)
+        for block_start, activity in self.blocks:
+            left = max(0, first - block_start)
+            right = min(len(activity), last - block_start)
+            if right > left:
+                frames = activity[left:right]
+                scores += np.where(frames > 0.5, frames, 0).sum(axis=0)
+        if not scores.any():
+            return None
+        best = int(scores.argmax())
+        if previous and scores[previous - 1] >= scores[best] * 0.9:
+            return previous
+        return best + 1
+
+    def label(self, text: str, words, offset: int, duration: float, *, include_word_times: bool = False):
+        from speaker_alignment import word_records
+
+        if not text:
+            return [], []
+        if offset > self.offset:
+            self.previous_speaker = self.last_speaker
+            self.offset = offset
+
+        start = offset / SAMPLE_RATE
+        records = word_records(text, words, start, duration)
+        previous = self.previous_speaker
+        timed_speakers = []
+        for word in records:
+            speaker = self._speaker(word["start"], word["end"], previous) if word["start"] is not None else None
+            timed_speakers.append(speaker)
+            previous = speaker or previous
+
+        first_timed = next((item for item in timed_speakers if item), None)
+        if first_timed:
+            speaker = self.previous_speaker or first_timed
+        else:
+            # With no word anchors, the audio can still identify the voice in this block.
+            speaker = self._speaker(start, start + duration, self.previous_speaker) or self.previous_speaker or 1
+        pieces = []
+        for word, timed_speaker in zip(records, timed_speakers, strict=True):
+            next_speaker = timed_speaker or speaker
+            word_start, word_end = word["start"], word["end"]
+            if not pieces or next_speaker != speaker:
+                pieces.append({
+                    "speaker": next_speaker,
+                    "start": word_start if word_start is not None else round(start, 3),
+                    "end": None,
+                    "text": "",
+                })
+            pieces[-1]["text"] += word["text"] + word["separator"]
+            if word_end is not None:
+                pieces[-1]["end"] = word_end
+            word["speaker"] = next_speaker
+            speaker = next_speaker
+        self.last_speaker = speaker
+        for piece in pieces:
+            piece["text"] = piece["text"].strip()
+        return pieces, records if include_word_times else []
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with suppress(Exception):
+            self._diarizer._delete_session(self._session_id)
+
+    def __del__(self):
+        self.close()
+
+
+class RustDiarizer:
+    """Zero-PyTorch drop-in replacement for `diarization.Diarizer` backed by `jaro-speech` Metal Nemotron-3."""
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str | None,
+        model_path: Path | str,
+        *,
+        http: httpx.Client | None = None,
+        trust_env: bool = False,
+    ):
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.model_path = str(Path(model_path))
+        self._owns_http = http is None
+        self._http = http or httpx.Client(timeout=120.0, trust_env=trust_env)
+        self._closed = False
+        try:
+            caps_resp = self._http.get(
+                f"{self.base_url}/capabilities",
+                headers=self._headers(),
+                timeout=5.0,
+            )
+            caps_resp.raise_for_status()
+            caps = caps_resp.json()
+            if not caps.get("diarizerSupported"):
+                raise RuntimeError("This jaro-speech daemon does not support native Nemotron-3 diarization.")
+            load_resp = self._http.post(
+                f"{self.base_url}/v1/diarize/load",
+                json={"modelPath": self.model_path},
+                headers=self._headers(),
+                timeout=30.0,
+            )
+            load_resp.raise_for_status()
+            data = load_resp.json()
+            self.device = str(data.get("device") or "cpu")
+        except BaseException:
+            if self._owns_http:
+                with suppress(Exception):
+                    self._http.close()
+            self._closed = True
+            raise
+
+    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if self.token:
+            headers["X-Jard-Token"] = self.token
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def _create_session_id(self, *, live: bool = False) -> int:
+        if self._closed:
+            raise RuntimeError("Rust diarizer is closed.")
+        resp = self._http.post(
+            f"{self.base_url}/v1/diarize/sessions",
+            json={"modelPath": self.model_path, "live": bool(live)},
+            headers=self._headers(),
+            timeout=30.0,
+        )
+        resp.raise_for_status()
+        return int(resp.json()["id"])
+
+    def session(self, live: bool = False) -> RustSpeakerSession:
+        return RustSpeakerSession(self, self._create_session_id(live=live), live=live)
+
+    def _push_raw(self, session_id: int, pcm: bytes, *, offset: int | None, final: bool) -> bytes:
+        params: dict[str, Any] = {"final": "true" if final else "false"}
+        if offset is not None:
+            params["offset"] = int(offset)
+        resp = self._http.post(
+            f"{self.base_url}/v1/diarize/sessions/{session_id}/push",
+            params=params,
+            content=pcm,
+            headers=self._headers({"Content-Type": "application/octet-stream"}),
+            timeout=120.0,
+        )
+        resp.raise_for_status()
+        return resp.content
+
+    def _delete_session(self, session_id: int) -> None:
+        if self._closed:
+            return
+        with suppress(Exception):
+            self._http.delete(
+                f"{self.base_url}/v1/diarize/sessions/{session_id}",
+                headers=self._headers(),
+                timeout=5.0,
+            )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            with suppress(Exception):
+                self._http.post(
+                    f"{self.base_url}/v1/diarize/unload",
+                    headers=self._headers(),
+                    timeout=5.0,
+                )
+        finally:
+            if self._owns_http:
+                with suppress(Exception):
+                    self._http.close()
+
+    def __del__(self):
+        self.close()
 
 
 async def stop_speech_process(process: asyncio.subprocess.Process) -> None:

@@ -54,11 +54,13 @@ class StuPASECleanup:
     def __init__(self, library):
         self.root = library / "models" / "stupase" / REVISION
         self.downloading = None
+        self.warming = None
         self.error = False
         self.worker = None
         self.worker_generation = 0
         self.idle = None
         self.lock = asyncio.Lock()
+        self.start_lock = asyncio.Lock()
 
     def status(self):
         if self.downloading:
@@ -73,6 +75,71 @@ class StuPASECleanup:
             self.error = False
             self.downloading = asyncio.create_task(self.download())
         return self.status()
+
+    def warm(self):
+        """Start the StuPASE worker in the background while the user is speaking."""
+        if self.status() != "ready":
+            return False
+        if self.worker is not None and self.worker.returncode is None:
+            return False
+        if self.warming is not None and not self.warming.done():
+            return True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        self.warming = loop.create_task(self._warm_worker())
+        return True
+
+    async def _warm_worker(self):
+        try:
+            async with self.start_lock:
+                if self.worker is not None and self.worker.returncode is None:
+                    return
+                if self.status() != "ready":
+                    return
+                self.worker_generation += 1
+                if self.idle:
+                    self.idle.cancel()
+                    self.idle = None
+                await self._start_worker()
+                if self.worker:
+                    generation = self.worker_generation
+                    self.idle = asyncio.get_running_loop().call_later(
+                        WORKER_IDLE, lambda: asyncio.create_task(self.retire_worker(generation)),
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("Background StuPASE warm-up failed.", exc_info=True)
+        finally:
+            if self.warming is asyncio.current_task():
+                self.warming = None
+
+    async def _start_worker(self):
+        worker_env = dict(os.environ)
+        if sys.platform == "darwin":
+            worker_env.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.0")
+        try:
+            async with asyncio.timeout(STARTUP_TIMEOUT):
+                self.worker = await asyncio.create_subprocess_exec(
+                    sys.executable, str(RUNNER), "serve", str(self.root),
+                    creationflags=CREATION_FLAGS,
+                    env=worker_env,
+                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                )
+                ready, = HEADER.unpack(await self.worker.stdout.readexactly(HEADER.size))
+                if ready != 0:
+                    raise CleanupFailed()
+        except (OSError, TimeoutError, EOFError, CleanupFailed) as error:
+            self.error = True
+            with suppress(OSError):
+                (self.root / ".verified").unlink(missing_ok=True)
+            await self.stop_worker(log_stderr=True)
+            raise CleanupFailed() from error
+        except asyncio.CancelledError:
+            await self.stop_worker()
+            raise
 
     async def download(self):
         child = None
@@ -106,19 +173,10 @@ class StuPASECleanup:
             if self.idle:
                 self.idle.cancel()
                 self.idle = None
-            starting = self.worker is None or self.worker.returncode is not None
             try:
-                if starting:
-                    async with asyncio.timeout(STARTUP_TIMEOUT):
-                        self.worker = await asyncio.create_subprocess_exec(
-                            sys.executable, str(RUNNER), "serve", str(self.root),
-                            creationflags=CREATION_FLAGS,
-                            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-                        )
-                        ready, = HEADER.unpack(await self.worker.stdout.readexactly(HEADER.size))
-                        if ready != 0:
-                            raise CleanupFailed()
-                    starting = False
+                async with self.start_lock:
+                    if self.worker is None or self.worker.returncode is not None:
+                        await self._start_worker()
                 async with asyncio.timeout(CLEANUP_TIMEOUT):
                     worker = self.worker
                     worker.stdin.write(HEADER.pack(len(pcm)) + pcm)
@@ -128,11 +186,6 @@ class StuPASECleanup:
                         raise CleanupFailed()
                     return await worker.stdout.readexactly(size)
             except (OSError, TimeoutError, EOFError, CleanupFailed) as error:
-                if starting:
-                    self.error = True
-                    # Recheck the saved weights on the next setup attempt.
-                    with suppress(OSError):
-                        (self.root / ".verified").unlink(missing_ok=True)
                 await self.stop_worker(log_stderr=True)
                 raise CleanupFailed() from error
             except asyncio.CancelledError:
@@ -165,6 +218,10 @@ class StuPASECleanup:
                 logger.warning("StuPASE worker failed: %s", stderr.decode("utf-8", errors="replace").strip()[-500:])
 
     async def close(self):
+        if task := self.warming:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
         if task := self.downloading:
             task.cancel()
             with suppress(asyncio.CancelledError):

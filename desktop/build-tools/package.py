@@ -110,8 +110,10 @@ def copy_transform_licenses(crates, directory):
 def prepare_patched_transcribe(upstream, patch_file):
     prefix = CACHE / "transcribe-prefix"
     stamp_file = prefix / ".stamp"
+    extra_cpp = patch_file.parent.parent / "cpp/jaro_nemotron3.cpp"
     patch_hash = hashlib.sha256(patch_file.read_bytes()).hexdigest()
-    expected = f"{upstream.resolve()}\n{patch_hash}\n"
+    extra_hash = hashlib.sha256(extra_cpp.read_bytes()).hexdigest() if extra_cpp.is_file() else ""
+    expected = f"{upstream.resolve()}\n{patch_hash}\n{extra_hash}\n"
     if (prefix / "lib/transcribe-link.json").is_file() and stamp_file.is_file() and stamp_file.read_text() == expected:
         return prefix
 
@@ -121,6 +123,8 @@ def prepare_patched_transcribe(upstream, patch_file):
         if directory.exists():
             shutil.rmtree(directory)
     shutil.copytree(upstream, src_dir, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+    if extra_cpp.is_file():
+        shutil.copy2(extra_cpp, src_dir / "src/jaro_nemotron3.cpp")
     run("patch", "-p1", "-N", "-t", "-F0", "-i", patch_file, cwd=src_dir)
     run(
         "cmake", "-S", src_dir, "-B", build_dir,
@@ -186,7 +190,7 @@ def copy_engine(resources):
     target.mkdir()
     # Only ship engine source and catalogs, even if a checkout holds private files.
     for name in (
-        "audio_file.py", "chat_context.py", "diarization.py", "diagnostics.py", "engine_lifecycle.py", "engine_paths.py",
+        "audio_file.py", "chat_context.py", "diarization.py", "diarizer_worker.py", "diagnostics.py", "engine_lifecycle.py", "engine_paths.py",
         "insights.py", "live_preview.py", "local_qwen.py", "meeting_transcript.py", "model_installation.py", "native_recordings.py", "note_stream.py", "overview_exchanges.py", "place_hints.py",
         "personal_notes.py", "rumble_model.py", "rust_speech.py", "annotation_assets.py", "annotation_deliveries.py", "annotation_retention.py", "annotation_routing.py",
         "annotation_agents.py", "annotation_agent_skill.py", "annotation_automation.py", "annotation_package.py", "annotation_projects.py", "annotation_review.py",

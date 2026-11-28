@@ -62,7 +62,9 @@ from audio_file import (
 from live_preview import (
     CommitAction, LiveWindowPlanner, SkipAction, TentativeAction, finish_live_preview, read_wav_i16_slice, trim_boundary_overlap,
 )
-from rust_speech import RUMBLE_GGUF_NAME, RustSpeechClient, start_bundled_speech, stop_speech_process
+from rust_speech import (
+    RUMBLE_GGUF_NAME, RustDiarizer, RustSpeechClient, start_bundled_speech, stop_speech_process,
+)
 from insights import Insights
 from local_qwen import writing_model_installed
 from dictation_input import CleanupFailed, MIC_GAIN, StuPASECleanup, boost_microphone, replace_mixed_microphone
@@ -73,7 +75,7 @@ from writing_api import router as writing_routes
 import windows_dictation_commands
 import workspace_drafts
 from rumble_model import (
-    DIARIZATION_ID, DIARIZATION_REVISION, REVISION, LANGUAGES, MAX_SAMPLES, MODEL_ID, SAMPLE_RATE,
+    DIARIZATION_DIR, DIARIZATION_ID, DIARIZATION_REVISION, REVISION, LANGUAGES, MAX_SAMPLES, MODEL_ID, SAMPLE_RATE,
     RumbleModel, alignment_weights_installed, diarization_installed, prepare_model, speech_weights_installed,
 )
 
@@ -213,6 +215,19 @@ def diarization_ready(state):
     return state.diarizer is not None or bool(getattr(state, "diarizer_lazy", False))
 
 
+def _close_speakers(speakers):
+    close = getattr(speakers, "close", None)
+    if callable(close):
+        with suppress(Exception):
+            close()
+
+
+def _pop_live_speakers(state, key):
+    removed = state.live_speakers.pop(key, None) if hasattr(state, "live_speakers") else None
+    if removed is not None:
+        _close_speakers(removed[1])
+
+
 async def ensure_diarizer(state):
     if state.diarizer is not None:
         state.diarizer_last_used = time.monotonic()
@@ -231,10 +246,35 @@ async def ensure_diarizer(state):
                 getattr(state, "model", None) is None and not getattr(state, "model_lazy", False)):
             return None
         try:
-            from diarization import Diarizer
+            rust = rust_speech_client(state)
+            prefer_isolated = (
+                rust is not None
+                and getattr(state, "model", None) is None
+                and not os.environ.get("JARD_INPROCESS_DIARIZER")
+                and not os.environ.get("JARD_FORCE_PYTORCH_DIARIZER")
+            )
+            if prefer_isolated:
+                nemotron_weights = DIARIZATION_DIR / "model.safetensors"
+                if nemotron_weights.is_file() and not os.environ.get("JARD_SUBPROCESS_DIARIZER"):
+                    try:
+                        state.diarizer = await run_in_threadpool(
+                            RustDiarizer, rust.base_url, rust.token, nemotron_weights,
+                        )
+                        logger.info("Native Rust Metal Nemotron-3 diarizer ready (%s).", state.diarizer.device)
+                    except Exception:
+                        logger.warning(
+                            "Native Rust diarizer unavailable; falling back to isolated PyTorch worker.",
+                            exc_info=True,
+                        )
+                if state.diarizer is None:
+                    from diarizer_worker import SubprocessDiarizer
 
-            device = state.model.device if state.model is not None else await run_in_threadpool(default_inference_device)
-            state.diarizer = await run_in_threadpool(Diarizer, device)
+                    state.diarizer = await run_in_threadpool(SubprocessDiarizer)
+            else:
+                from diarization import Diarizer
+
+                device = state.model.device if state.model is not None else await run_in_threadpool(default_inference_device)
+                state.diarizer = await run_in_threadpool(Diarizer, device)
         except Exception:
             state.diarizer_lazy = False
             logger.exception("Speaker labeling could not start. Run Setup Jaro to install its models.")
@@ -311,8 +351,12 @@ async def maybe_unload_idle_diarizer(state):
     async with lock:
         if state.diarizer is None or getattr(state, "live_speakers", None) or getattr(state, "jobs", None):
             return
+        close_diarizer = getattr(state.diarizer, "close", None)
         state.diarizer = None
+        if callable(close_diarizer):
+            await run_in_threadpool(close_diarizer)
         _release_idle_memory()
+        logger.info("Unloaded idle speaker diarizer to reclaim memory.")
 
 
 async def maybe_unload_idle_model(state):
@@ -563,6 +607,58 @@ async def load_bundled_speech(state):
             logger.info("Bundled Rust dictation ready with Rumble2 Flash.")
     except (OSError, ValueError, RuntimeError, TimeoutError):
         logger.warning("Bundled Rust speech could not start. Dictation will use the local model.", exc_info=True)
+
+
+async def recover_bundled_speech(state) -> RustSpeechClient | None:
+    """Restart the supervised `jaro-speech` helper if it exited unexpectedly."""
+    if getattr(state, "draining", False):
+        return None
+    proc = getattr(state, "rust_speech_process", None)
+    if proc is None or proc.returncode is None:
+        return None
+    now = time.monotonic()
+    if now - getattr(state, "rust_speech_last_restart", 0.0) < 5.0:
+        return None
+    lock = getattr(state, "rust_speech_restart_lock", None)
+    if lock is None:
+        lock = state.rust_speech_restart_lock = asyncio.Lock()
+    async with lock:
+        proc = getattr(state, "rust_speech_process", None)
+        if proc is None:
+            return None
+        if proc.returncode is None:
+            return getattr(state, "rust_speech", None)
+        if time.monotonic() - getattr(state, "rust_speech_last_restart", 0.0) < 5.0:
+            return None
+        state.rust_speech_last_restart = time.monotonic()
+        logger.warning(
+            "Bundled Rust speech exited unexpectedly (code %s); restarting helper.",
+            proc.returncode,
+        )
+        old_client = getattr(state, "rust_speech", None)
+        state.rust_speech = None
+        state.rust_speech_process = None
+        if old_client is not None:
+            with suppress(Exception):
+                await old_client.close()
+        # Any RustDiarizer tied to the dead helper must also be reset so the next call reattaches cleanly.
+        if isinstance(getattr(state, "diarizer", None), RustDiarizer):
+            old_diarizer = state.diarizer
+            state.diarizer = None
+            for key in list(getattr(state, "live_speakers", ())):
+                _pop_live_speakers(state, key)
+            with suppress(Exception):
+                await run_in_threadpool(old_diarizer.close)
+        try:
+            bundled = await start_bundled_speech(Path(__file__).resolve().parents[1], state.library.root)
+        except (OSError, ValueError, RuntimeError, TimeoutError):
+            logger.warning("Could not restart bundled Rust speech helper.", exc_info=True)
+            return None
+        if bundled:
+            state.rust_speech, state.rust_speech_process = bundled
+            logger.info("Restarted bundled Rust speech helper.")
+            return state.rust_speech
+        return None
 
 
 @asynccontextmanager
@@ -871,6 +967,12 @@ async def lifespan(app: FastAPI):
                 if not speech_startup.done():
                     speech_startup.cancel()
                 await asyncio.gather(speech_startup, return_exceptions=True)
+            for key in list(getattr(state, "live_speakers", ())):
+                _pop_live_speakers(state, key)
+            if diarizer := getattr(state, "diarizer", None):
+                state.diarizer = None
+                if callable(close_diarizer := getattr(diarizer, "close", None)):
+                    await run_in_threadpool(close_diarizer)
             if speech := getattr(state, "rust_speech", None):
                 await speech.close()
             if process := getattr(state, "rust_speech_process", None):
@@ -903,7 +1005,7 @@ async def watch_retention(app):
             state.annotation_expiry = start_job(state, sweep_annotation_retention(state))
         for key, (used, _) in list(getattr(state, "live_speakers", {}).items()):
             if now - used > 120:
-                state.live_speakers.pop(key, None)
+                _pop_live_speakers(state, key)
         await maybe_unload_idle_diarizer(state)
         await maybe_unload_idle_model(state)
         if insights := getattr(state, "insights", None):
@@ -2879,10 +2981,156 @@ async def speech_vocabulary(state):
     return await run_in_threadpool(shared_vocabulary)
 
 
+def ensure_cpu_aligner(state):
+    aligner = getattr(state, "cpu_aligner", None)
+    if aligner is not None:
+        return aligner
+    if getattr(state, "cpu_aligner_failed", False):
+        return None
+    from rumble_model import MODEL_DIR
+    from speaker_alignment import MmapCtcAligner
+
+    ctc_dir = MODEL_DIR / "ctc"
+    tokenizer_path = MODEL_DIR / "tokenizer.json"
+    if not (ctc_dir / "ctc_head.safetensors").is_file() or not (ctc_dir / "ctc_vocab.json").is_file() or not tokenizer_path.is_file():
+        return None
+    try:
+        aligner = MmapCtcAligner(ctc_dir, tokenizer_path)
+    except Exception:
+        state.cpu_aligner_failed = True
+        logger.warning("Could not initialize CPU-mmap CTC aligner.", exc_info=True)
+        return None
+    state.cpu_aligner = aligner
+    return aligner
+
+
+async def _decode_pcm_rust(
+    state, client, pcm: bytes, languages, speakers=None, offset=0, live=False, vocabulary=(), *,
+    timed_output=False, dictation=False, measure_inference=False, screen_nonspeech=False,
+    speech_prefix_samples=None, queued_at=None,
+):
+    import numpy as np
+    from speaker_alignment import word_records
+
+    audio = np.frombuffer(pcm, dtype="<f4")
+    if not np.isfinite(audio).all():
+        raise ValueError("Audio contains invalid samples.")
+    duration = len(pcm) / (4 * SAMPLE_RATE)
+    if not len(audio) or float(np.max(np.abs(audio))) < 0.001:
+        if live and speakers:
+            await run_in_threadpool(speakers.push, pcm, offset)
+            state.diarizer_last_used = time.monotonic()
+        result = {"text": "", "language": None, "segments": [], "words": []}
+        if speakers and not live:
+            result["activity"] = await run_in_threadpool(speakers.intervals, offset, duration)
+        return result
+
+    want_timing = not live or speakers is not None or timed_output
+    aligner = ensure_cpu_aligner(state) if (want_timing or screen_nonspeech) else None
+    include_ln_post = bool((want_timing or screen_nonspeech) and aligner is not None)
+    screen_prefix = (
+        screen_nonspeech
+        and speech_prefix_samples is not None
+        and 0 < speech_prefix_samples < len(audio)
+        and float(np.max(np.abs(audio[speech_prefix_samples:]))) >= 0.001
+    )
+    if screen_prefix and float(np.max(np.abs(audio[:speech_prefix_samples]))) < 0.001:
+        if live and speakers:
+            await run_in_threadpool(speakers.push, pcm, offset)
+            state.diarizer_last_used = time.monotonic()
+        result = {"text": "", "language": None, "segments": [], "words": []}
+        if speakers and not live:
+            result["activity"] = await run_in_threadpool(speakers.intervals, offset, duration)
+        return result
+
+    async with state.inference.turn(dictation=dictation):
+        queue_ns = time.monotonic_ns() - queued_at if queued_at is not None else None
+        if live and speakers:
+            try:
+                await run_in_threadpool(speakers.push, pcm, offset)
+                state.diarizer_last_used = time.monotonic()
+            except Exception:
+                # Never let a speaker-tracking hiccup abort ASR or trigger PyTorch fallback.
+                logger.warning("Live speaker update skipped for an audio block.", exc_info=True)
+        started = time.monotonic_ns() if measure_inference else None
+        reply = await client.transcribe_pcm_aligned(
+            pcm,
+            languages=tuple(languages or ()),
+            vocabulary=tuple(vocabulary or ()),
+            # When neural CTC blank screening is active (`include_ln_post=True`),
+            # skip the coarser RMS energy gate so quiet speakers are never dropped.
+            screen_speech=bool(screen_nonspeech and not include_ln_post),
+            include_ln_post=include_ln_post,
+        )
+        text = reply["text"]
+        language = reply["language"]
+        ln_post = reply["ln_post"]
+        words = []
+        if screen_nonspeech and text and aligner is not None and ln_post is not None:
+            screen_states = ln_post
+            if screen_prefix and len(ln_post) > 0:
+                fps = float(getattr(aligner, "fps", 12.5))
+                prefix_frames = max(1, min(len(ln_post), int(round(speech_prefix_samples / SAMPLE_RATE * fps))))
+                screen_states = ln_post[:prefix_frames]
+
+            def check_blank():
+                try:
+                    return aligner.confidently_blank(screen_states, hint_text=text)
+                except TypeError:
+                    return aligner.confidently_blank(screen_states)
+
+            if await run_in_threadpool(check_blank):
+                text = ""
+                language = None
+        if want_timing and text and aligner is not None and ln_post is not None:
+            try:
+                words = await run_in_threadpool(aligner.words, text, ln_post)
+            except (RuntimeError, ValueError, ArithmeticError):
+                logger.warning("Word timing was unavailable for an audio block.")
+                words = []
+        elapsed = time.monotonic_ns() - started if started is not None else None
+        if speakers:
+            segments, word_times = await run_in_threadpool(
+                speakers.label, text, words, offset, duration, include_word_times=not live or timed_output,
+            )
+            state.diarizer_last_used = time.monotonic()
+        else:
+            segments = []
+            word_times = word_records(text, words, offset / SAMPLE_RATE, duration) if (not live or timed_output) else []
+        result = {"text": text, "language": language, "segments": segments, "words": word_times}
+        if elapsed is not None:
+            result["inferenceNs"] = elapsed
+            result["speechQueueNs"] = queue_ns
+        if speakers and not live:
+            result["activity"] = await run_in_threadpool(speakers.intervals, offset, duration)
+        return result
+
+
 async def decode_pcm(state, pcm: bytes, languages, speakers=None, offset=0, live=False, vocabulary=(), *,
                      timed_output=False, dictation=False, measure_inference=False, screen_nonspeech=False,
                      speech_prefix_samples=None):
     queued_at = time.monotonic_ns() if measure_inference else None
+    rust = rust_speech_client(state)
+    if (rust is not None and callable(getattr(rust, "transcribe_pcm_aligned", None))
+            and not os.environ.get("JARD_FORCE_PYTORCH_ASR")):
+        for attempt in range(2):
+            try:
+                return await _decode_pcm_rust(
+                    state, rust, pcm, languages, speakers=speakers, offset=offset, live=live,
+                    vocabulary=vocabulary, timed_output=timed_output, dictation=dictation,
+                    measure_inference=measure_inference, screen_nonspeech=screen_nonspeech,
+                    speech_prefix_samples=speech_prefix_samples, queued_at=queued_at,
+                )
+            except ValueError:
+                raise
+            except Exception:
+                if attempt == 0:
+                    restarted = await recover_bundled_speech(state)
+                    if restarted is not None:
+                        rust = restarted
+                        continue
+                logger.warning("Rust aligned speech failed; falling back to local PyTorch model.", exc_info=True)
+                break
     model = await ensure_model(state)
     if model is None:
         raise RuntimeError("The local model is unavailable.")
@@ -3004,9 +3252,16 @@ async def live_speakers(request, session_id):
     now = time.monotonic()
     for key, (used, _) in list(state.live_speakers.items()):
         if now - used > 120:
-            del state.live_speakers[key]
+            _pop_live_speakers(state, key)
     existing = state.live_speakers.get(session_id)
-    speakers = existing[1] if existing else diarizer.session(live=True)
+    if existing:
+        speakers = existing[1]
+    else:
+        try:
+            speakers = await run_in_threadpool(diarizer.session, live=True)
+        except Exception:
+            logger.warning("Could not open live speaker session; continuing without live speaker labels.", exc_info=True)
+            return None
     state.live_speakers[session_id] = (now, speakers)
     return speakers
 
@@ -3081,7 +3336,7 @@ async def transcribe_file(
     check_audio_request(request)
     languages = transcription_languages(request)
     if session:
-        request.app.state.live_speakers.pop(session, None)
+        _pop_live_speakers(request.app.state, session)
     with tempfile.TemporaryDirectory(prefix=".upload-", dir=request.app.state.library.root) as folder:
         source = Path(folder) / "audio"
         await save_upload(request, source)
@@ -3338,7 +3593,7 @@ async def preview_portable_recording(state, capture, languages, diarization):
             if vocabulary is None:
                 vocabulary = await speech_vocabulary(state)
                 diarizer = await ensure_diarizer(state) if diarization else None
-                speakers = diarizer.session(live=True) if diarizer else None
+                speakers = await run_in_threadpool(diarizer.session, live=True) if diarizer else None
             pcm = await run_in_threadpool(portable_preview_pcm, capture.path, action.start, action.frames)
             if state.portable_recording is not capture:
                 return
@@ -4564,8 +4819,7 @@ async def stopped_portable_recording(state, key):
                 await capture.stop()
         finally:
             state.portable_recording = None
-            if hasattr(state, "live_speakers"):
-                state.live_speakers.pop(key, None)
+            _pop_live_speakers(state, key)
 
         if preview := getattr(capture, "preview_task", None):
             await finish_live_preview(preview, 0.35, logger, key)
@@ -4597,7 +4851,7 @@ async def finish_portable_capture(state, key, languages, *, name="", diarization
         path = state.portable_recording_dir / f"{key}.wav"
         async with stopped_portable_recording(state, key) as capture:
             if session:
-                state.live_speakers.pop(session, None)
+                _pop_live_speakers(state, session)
             if state.library.exists(str(key)):
                 accepted = JSONResponse({"id": str(key)}, status_code=202)
             else:
@@ -4739,7 +4993,7 @@ async def process_mixed_audio(state, key, source, options, duration, *, checkpoi
     languages = options["languageHints"]
     meeting = options.get("meeting", options.get("sourceSpeakerTurns", False))
     diarizer = await ensure_diarizer(state) if options["diarization"] else None
-    speakers = diarizer.session() if options["diarization"] and diarizer else None
+    speakers = await run_in_threadpool(diarizer.session) if options["diarization"] and diarizer else None
     pending = deque()
     samples = 0
     conversion = MEETING_RATE // SAMPLE_RATE
@@ -4758,58 +5012,62 @@ async def process_mixed_audio(state, key, source, options, duration, *, checkpoi
         emit(**({} if progress_only else result), seconds=seconds, duration=duration)
 
     if checkpoint % conversion:
+        _close_speakers(speakers)
         raise ValueError("The saved mixed-audio checkpoint is invalid.")
-    emit(seconds=resume_at / SAMPLE_RATE, duration=duration)
-    limit = MAX_AUDIO_SECONDS + int(options["recording"])
-    # Checkpoints from earlier mixed meetings refer to the original fixed-window
-    # decoder (including its multilingual pause split).
-    pause_aware = not meeting or options.get("audioChunking") == PAUSE_AWARE_CHUNKING
-    async with AsyncExitStack() as streams:
-        blocks = await streams.enter_async_context(
-            aclosing(audio_blocks(source, multilingual=len(languages) > 1, pause_aware=pause_aware))
-        )
-        microphone_stream = None
-        mic_path = source.with_name("mic.wav")
-        if (voice.get("noiseCleanup") is True or voice.get("boostMicrophone") is True) and mic_path.is_file():
-            with suppress(OSError):
-                microphone_stream = (await streams.enter_async_context(open_audio_pcm(mic_path))).stdout
-        async for pcm in blocks:
-            offset = samples
-            samples += len(pcm) // 4
-            if samples > limit * SAMPLE_RATE:
-                raise ValueError(DURATION_ERROR)
-            if offset < resume_at < samples:
-                raise ValueError("The recorded audio does not match its saved transcript checkpoint.")
-            fallback = None
-            if microphone_stream is not None:
-                try:
-                    microphone = await microphone_stream.readexactly(len(pcm))
-                except asyncio.IncompleteReadError:
-                    # Keep transcribing the saved mix if the optional mic track ends early.
-                    microphone_stream = None
+    try:
+        emit(seconds=resume_at / SAMPLE_RATE, duration=duration)
+        limit = MAX_AUDIO_SECONDS + int(options["recording"])
+        # Checkpoints from earlier mixed meetings refer to the original fixed-window
+        # decoder (including its multilingual pause split).
+        pause_aware = not meeting or options.get("audioChunking") == PAUSE_AWARE_CHUNKING
+        async with AsyncExitStack() as streams:
+            blocks = await streams.enter_async_context(
+                aclosing(audio_blocks(source, multilingual=len(languages) > 1, pause_aware=pause_aware))
+            )
+            microphone_stream = None
+            mic_path = source.with_name("mic.wav")
+            if (voice.get("noiseCleanup") is True or voice.get("boostMicrophone") is True) and mic_path.is_file():
+                with suppress(OSError):
+                    microphone_stream = (await streams.enter_async_context(open_audio_pcm(mic_path))).stdout
+            async for pcm in blocks:
+                offset = samples
+                samples += len(pcm) // 4
+                if samples > limit * SAMPLE_RATE:
+                    raise ValueError(DURATION_ERROR)
+                if offset < resume_at < samples:
+                    raise ValueError("The recorded audio does not match its saved transcript checkpoint.")
+                fallback = None
+                if microphone_stream is not None:
+                    try:
+                        microphone = await microphone_stream.readexactly(len(pcm))
+                    except asyncio.IncompleteReadError:
+                        # Keep transcribing the saved mix if the optional mic track ends early.
+                        microphone_stream = None
+                    else:
+                        if speakers or samples > resume_at:
+                            pcm, fallback = await meeting_recognition_audio(state, pcm, microphone, voice)
+                if speakers:
+                    await run_inference(state, speakers.push, pcm)
+                if samples <= resume_at:
+                    # A local diarizer still sees the prefix to reconstruct its speaker identities.
+                    continue
+                if speakers:
+                    pending.append((pcm, offset, fallback))
+                    while pending and speakers.covers(pending[0][1] + len(pending[0][0]) // 4):
+                        await transcript(*pending.popleft())
                 else:
-                    if speakers or samples > resume_at:
-                        pcm, fallback = await meeting_recognition_audio(state, pcm, microphone, voice)
-            if speakers:
-                await run_inference(state, speakers.push, pcm)
-            if samples <= resume_at:
-                # A local diarizer still sees the prefix to reconstruct its speaker identities.
-                continue
-            if speakers:
-                pending.append((pcm, offset, fallback))
-                while pending and speakers.covers(pending[0][1] + len(pending[0][0]) // 4):
-                    await transcript(*pending.popleft())
-            else:
-                await transcript(pcm, offset, fallback)
-    if not samples:
-        raise ValueError(FILE_ERROR)
-    if samples < resume_at:
-        raise ValueError("The recorded audio ends before its saved transcript checkpoint.")
-    if speakers and pending:
-        await run_inference(state, speakers.push, b"", final=True)
-        for block in pending:
-            await transcript(*block)
-    return samples
+                    await transcript(pcm, offset, fallback)
+        if not samples:
+            raise ValueError(FILE_ERROR)
+        if samples < resume_at:
+            raise ValueError("The recorded audio ends before its saved transcript checkpoint.")
+        if speakers and pending:
+            await run_inference(state, speakers.push, b"", final=True)
+            for block in pending:
+                await transcript(*block)
+        return samples
+    finally:
+        _close_speakers(speakers)
 
 
 def check_native(request):
@@ -5121,8 +5379,10 @@ async def new_stage(request: Request, recording: bool = False, dictation: bool =
         raise
     if dictation or recording:
         schedule_prewarm(request.app.state)
-    if meeting and noise_cleanup:
-        stupase_cleanup(request.app.state).prepare()
+    if noise_cleanup and (meeting or dictation):
+        cleanup = stupase_cleanup(request.app.state)
+        if cleanup.prepare() == "ready":
+            cleanup.warm()
     return {"id": key, "path": str(path)}
 
 
@@ -5151,7 +5411,7 @@ async def abandon_stage(request: Request, key: UUID, dictation: bool = False, di
     path = stage_path(request.app.state, key)
     if dictation and not path.with_suffix(".dictation").is_file():
         raise HTTPException(404, "This dictation is unavailable.")
-    request.app.state.live_speakers.pop(key, None)
+    _pop_live_speakers(request.app.state, key)
     path.unlink()
     path.with_suffix(".dictation").unlink(missing_ok=True)
     recording_marker(path).unlink(missing_ok=True)
@@ -5242,7 +5502,7 @@ async def submit_staged_audio(state, key, languages, *, recording, diarization, 
                 with state.library.connection() as db:
                     if db.execute("SELECT 1 FROM personal_note_drafts WHERE id=?", (candidate,)).fetchone():
                         notes_draft = candidate
-        state.live_speakers.pop(key, None)
+        _pop_live_speakers(state, key)
         tracks = None
         rolling = ()
         if recover:
@@ -5313,23 +5573,30 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
         if boost:
             pcm = boost_microphone(pcm)
         rust = rust_speech_client(state)
-        if rust is not None:
-            try:
-                started = time.monotonic_ns()
-                res = await rust.transcribe_pcm(
-                    pcm,
-                    sample_rate=SAMPLE_RATE,
-                    sample_format="f32le",
-                    languages=languages,
-                    vocabulary=vocabulary or (),
-                    screen_speech=screen_recording,
-                )
-                if measure_inference:
-                    inference_ns += int(res.get("inferenceMs", 0)) * 1_000_000 or (time.monotonic_ns() - started)
-                used_rust = True
-                return str(res.get("text", "")).strip()
-            except Exception:
-                logger.warning("Rust speech engine request failed; falling back to local PyTorch model.", exc_info=True)
+        if rust is not None and "speech_prefix_samples" not in options:
+            for attempt in range(2):
+                try:
+                    started = time.monotonic_ns()
+                    res = await rust.transcribe_pcm(
+                        pcm,
+                        sample_rate=SAMPLE_RATE,
+                        sample_format="f32le",
+                        languages=languages,
+                        vocabulary=vocabulary or (),
+                        screen_speech=screen_recording,
+                    )
+                    if measure_inference:
+                        inference_ns += int(res.get("inferenceMs", 0)) * 1_000_000 or (time.monotonic_ns() - started)
+                    used_rust = True
+                    return str(res.get("text", "")).strip()
+                except Exception:
+                    if attempt == 0:
+                        restarted = await recover_bundled_speech(state)
+                        if restarted is not None:
+                            rust = restarted
+                            continue
+                    logger.warning("Rust speech engine request failed; falling back to decode_pcm.", exc_info=True)
+                    break
         result = await decode_pcm(state, pcm, languages, live=True, vocabulary=vocabulary, dictation=not sdk,
                                   measure_inference=measure_inference, screen_nonspeech=screen_recording, **options)
         if measure_inference:
@@ -5604,7 +5871,12 @@ async def native_prewarm(request: Request):
 async def native_dictation_cleanup(request: Request, action: Literal["status", "prepare"] = "status"):
     check_native(request)
     cleanup = stupase_cleanup(request.app.state)
-    return {"status": cleanup.prepare(retry=True) if action == "prepare" else cleanup.status()}
+    if action == "prepare":
+        status = cleanup.prepare(retry=True)
+        if status == "ready":
+            cleanup.warm()
+        return {"status": status}
+    return {"status": cleanup.status()}
 
 
 @app.post("/api/native/staging/{key}/dictate")

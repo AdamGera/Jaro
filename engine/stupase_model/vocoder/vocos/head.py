@@ -111,6 +111,11 @@ class ISTFTHead(nn.Module):
         if return_hidden:
             return x
         else:
+            if x.device.type == "mps":
+                # Apple MPS lacks complex irfft / overlap-add; run the tiny iSTFT head on CPU FP32.
+                x = x.to(device="cpu", dtype=torch.float32)
+                if self.istft.window.device.type != "cpu" or self.istft.window.dtype != torch.float32:
+                    self.istft.to(device="cpu", dtype=torch.float32)
             mag, p = x.chunk(2, dim=1)
             mag = torch.clip(mag, min=-20, max=5)  # safeguard to prevent excessively large magnitudes
             mag = torch.exp(mag)

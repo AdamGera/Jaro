@@ -22,6 +22,57 @@ use transcribe_cpp::{
 use crate::gguf_header::StreamMenus;
 use crate::pause_segmenter::{SAMPLE_RATE, chunk_ranges};
 
+unsafe extern "C" {
+    fn transcribe_jaro_set_ln_post_capture(enable: bool);
+    fn transcribe_jaro_get_ln_post(out_frames: *mut i32, out_dim: *mut i32) -> *const f32;
+    fn transcribe_jaro_clear_ln_post();
+}
+
+struct LnPostCaptureGuard;
+
+impl LnPostCaptureGuard {
+    fn start() -> Self {
+        unsafe {
+            transcribe_jaro_clear_ln_post();
+            transcribe_jaro_set_ln_post_capture(true);
+        }
+        Self
+    }
+
+    fn take(&self) -> (usize, usize, Vec<f32>) {
+        let mut frames: i32 = 0;
+        let mut dim: i32 = 0;
+        let ptr = unsafe { transcribe_jaro_get_ln_post(&mut frames, &mut dim) };
+        if ptr.is_null() || frames <= 0 || dim <= 0 {
+            return (0, 0, Vec::new());
+        }
+        let f = frames as usize;
+        let d = dim as usize;
+        let slice = unsafe { std::slice::from_raw_parts(ptr, f * d) };
+        let data = slice.to_vec();
+        unsafe { transcribe_jaro_clear_ln_post() };
+        (f, d, data)
+    }
+}
+
+impl Drop for LnPostCaptureGuard {
+    fn drop(&mut self) {
+        unsafe {
+            transcribe_jaro_set_ln_post_capture(false);
+            transcribe_jaro_clear_ln_post();
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OfflineOutput {
+    pub text: String,
+    pub language: Option<String>,
+    pub ln_post_frames: usize,
+    pub ln_post_dim: usize,
+    pub ln_post: Vec<f32>,
+}
+
 /// 8 s of silence reaches every buffered stream window shape (including 5.6 s
 /// left context on Parakeet Unified English) so Metal compiles all shaders at load.
 const STREAM_PREWARM_SAMPLES: usize = 8 * SAMPLE_RATE;
@@ -362,12 +413,33 @@ impl GgufSession {
         vocabulary: &[String],
         cancel: Option<&CancelToken>,
     ) -> Result<String> {
+        Ok(self
+            .transcribe_offline_detailed(samples, languages, prompt, vocabulary, cancel, false)?
+            .text)
+    }
+
+    /// Transcribes a whole clip and optionally captures Qwen3-ASR `enc.ln_post`
+    /// hidden states (`[frames, dim]`) for exact CTC word alignment.
+    pub fn transcribe_offline_detailed(
+        &mut self,
+        samples: &[f32],
+        languages: &[String],
+        prompt: Option<&str>,
+        vocabulary: &[String],
+        cancel: Option<&CancelToken>,
+        include_ln_post: bool,
+    ) -> Result<OfflineOutput> {
         if samples.is_empty() {
-            return Ok(String::new());
+            return Ok(OfflineOutput::default());
         }
         let run_opts = self.build_run_options(languages, prompt, vocabulary, false);
         let ranges = chunk_ranges(samples, self.max_chunk_samples);
+        let capture_ln = include_ln_post && self.info.architecture == "qwen3_asr";
         let mut parts = Vec::with_capacity(ranges.len());
+        let mut detected_language: Option<String> = None;
+        let mut ln_post_frames = 0usize;
+        let mut ln_post_dim = 0usize;
+        let mut ln_post = Vec::new();
 
         for range in ranges {
             if cancel.is_some_and(CancelToken::is_cancelled) {
@@ -375,23 +447,57 @@ impl GgufSession {
             }
             let slice = &samples[range];
             let prepared = self.pad_clip(slice);
+            let guard = capture_ln.then(LnPostCaptureGuard::start);
             let transcript = self
                 .run_raw(&prepared, &run_opts, cancel, RunKind::Transcript)
                 .context("offline transcription failed")?;
-            let text = if is_vocabulary_echo(&transcript.text, vocabulary) {
+            let (text, lang, captured) = if is_vocabulary_echo(&transcript.text, vocabulary) {
                 let base_opts = self.build_run_options(languages, prompt, &[], false);
                 let retried = self
                     .run_raw(&prepared, &base_opts, cancel, RunKind::Transcript)
                     .context("offline transcription retry failed")?;
-                clean_transcript(&retried.text, &[])
+                let cap = guard.as_ref().map(LnPostCaptureGuard::take);
+                (
+                    clean_transcript(&retried.text, &[]),
+                    retried.language.filter(|s| !s.is_empty()),
+                    cap,
+                )
             } else {
-                clean_transcript(&transcript.text, vocabulary)
+                let cap = guard.as_ref().map(LnPostCaptureGuard::take);
+                (
+                    clean_transcript(&transcript.text, vocabulary),
+                    transcript.language.filter(|s| !s.is_empty()),
+                    cap,
+                )
             };
+            drop(guard);
+            if detected_language.is_none() && lang.is_some() {
+                detected_language = lang;
+            }
+            if let Some((f, d, data)) = captured
+                && f > 0
+                && d > 0
+                && data.len() == f * d
+            {
+                if ln_post_dim == 0 {
+                    ln_post_dim = d;
+                }
+                if ln_post_dim == d {
+                    ln_post_frames += f;
+                    ln_post.extend_from_slice(&data);
+                }
+            }
             if !text.is_empty() {
                 parts.push(text);
             }
         }
-        Ok(parts.join(" "))
+        Ok(OfflineOutput {
+            text: parts.join(" "),
+            language: detected_language,
+            ln_post_frames,
+            ln_post_dim,
+            ln_post,
+        })
     }
 
     fn pad_clip<'a>(&self, samples: &'a [f32]) -> Cow<'a, [f32]> {
@@ -493,9 +599,17 @@ impl GgufSession {
             Cow::Borrowed(options)
         };
 
-        let result = session.run(samples, &effective);
+        let raw_result = session.run(samples, &effective);
         // Drop used session immediately so Metal/Vulkan scratch pools return to OS.
         drop(session);
+
+        // Match Hex's `keep_repetition_partial` practice: transcribe-cpp 0.4 stops a
+        // looping or capped decoder and returns the clean prefix inside the error.
+        // Keep that transcript so noisy/dense meeting blocks never 500 or trigger PyTorch.
+        let result = match kind {
+            RunKind::Transcript => keep_decoder_partial(raw_result),
+            RunKind::Warmup => raw_result,
+        };
 
         if result.is_ok()
             || (kind == RunKind::Warmup
@@ -505,6 +619,28 @@ impl GgufSession {
         }
         self.session = self.model.session_with(&self.session_options).ok();
         result
+    }
+}
+
+fn keep_decoder_partial(
+    result: transcribe_cpp::Result<Transcript>,
+) -> transcribe_cpp::Result<Transcript> {
+    match result {
+        Err(transcribe_cpp::Error::OutputRepetition {
+            partial: Some(partial),
+            ..
+        }) => {
+            tracing::warn!("decoder stopped on repetition; keeping clean partial transcript");
+            Ok(*partial)
+        }
+        Err(transcribe_cpp::Error::OutputTruncated {
+            partial: Some(partial),
+            ..
+        }) => {
+            tracing::warn!("decoder hit output token cap; keeping partial transcript");
+            Ok(*partial)
+        }
+        other => other,
     }
 }
 
@@ -710,5 +846,32 @@ mod tests {
     fn vocabulary_prompt_respects_char_limit() {
         let terms = vec!["Alpha".into(), "Beta".into(), "Gamma".into()];
         assert_eq!(format_vocabulary_prompt(&terms, 12), "Alpha, Beta");
+    }
+
+    #[test]
+    fn keep_decoder_partial_preserves_repetition_and_truncated_text() {
+        let rep = keep_decoder_partial(Err(transcribe_cpp::Error::OutputRepetition {
+            message: "loop".into(),
+            partial: Some(Box::new(Transcript {
+                text: "Clean prefix".into(),
+                language: Some("en".into()),
+                ..Default::default()
+            })),
+        }))
+        .unwrap();
+        assert_eq!(rep.text, "Clean prefix");
+        assert_eq!(rep.language.as_deref(), Some("en"));
+
+        let trunc = keep_decoder_partial(Err(transcribe_cpp::Error::OutputTruncated {
+            message: "cap".into(),
+            partial: Some(Box::new(Transcript {
+                text: "Dense clip".into(),
+                language: Some("he".into()),
+                ..Default::default()
+            })),
+        }))
+        .unwrap();
+        assert_eq!(trunc.text, "Dense clip");
+        assert_eq!(trunc.language.as_deref(), Some("he"));
     }
 }

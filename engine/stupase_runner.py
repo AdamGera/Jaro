@@ -55,7 +55,17 @@ def download(root):
         marker.replace(root / ".verified")
 
 
+def _select_device(torch):
+    override = os.environ.get("JARD_STUPASE_DEVICE", "").strip().lower()
+    if override == "cpu":
+        return "cpu", torch.float32
+    if sys.platform == "darwin" and getattr(getattr(torch, "backends", None), "mps", None) and torch.backends.mps.is_available():
+        return "mps", torch.float16
+    return "cpu", torch.float32
+
+
 def serve(root):
+    import gc
     import numpy as np
     import torch
     from stupase_model.stupase import StuPASE
@@ -65,8 +75,22 @@ def serve(root):
     output = sys.stdout.buffer
     sys.stdout = sys.stderr
     torch.set_num_threads(min(6, os.cpu_count() or 1))
-    # CPU also supports the reference model's complex STFT and overlap-add operations.
+    device, dtype = _select_device(torch)
     model = StuPASE(*(root / name for name, _, _ in CHECKPOINTS)).eval()
+    if device == "mps":
+        try:
+            model.to(device=device, dtype=dtype)
+            model.vocoder.head.istft.to(device="cpu", dtype=torch.float32)
+            # Precompile Metal pipelines on a 0.1 s silent clip during startup.
+            with torch.inference_mode():
+                _ = model(torch.zeros((1, 1600), device=device, dtype=dtype))
+            torch.mps.synchronize()
+            torch.mps.empty_cache()
+            gc.collect()
+        except Exception as exc:
+            print(f"StuPASE MPS init failed ({exc}); falling back to CPU.", file=sys.stderr, flush=True)
+            device, dtype = "cpu", torch.float32
+            model.to(device="cpu", dtype=torch.float32)
     output.write(HEADER.pack(0))
     output.flush()
     while header := sys.stdin.buffer.read(HEADER.size):
@@ -78,16 +102,46 @@ def serve(root):
             break
         samples = np.frombuffer(pcm, dtype="<f4")
         count = len(samples)
-        source_peak = float(np.max(np.abs(samples)))
-        if not np.isfinite(samples).all() or source_peak < 1e-8:
+        if not np.isfinite(samples).all():
+            output.write(HEADER.pack(size) + pcm)
+            output.flush()
+            continue
+        # Clamp extreme CoreAudio spikes to [-1, 1] so FP16 attention stays well-conditioned.
+        clamped = np.clip(samples, -1.0, 1.0)
+        source_peak = float(np.max(np.abs(clamped)))
+        if source_peak < 1e-8:
             output.write(HEADER.pack(size) + pcm)
             output.flush()
             continue
         padded = max(count, 1600)
         padded += (80 - padded) % 320
-        source = torch.from_numpy(np.pad(samples, (0, padded - count))).unsqueeze(0)
-        with torch.inference_mode():
-            enhanced = model(source)[0, :count].numpy()
+        source_cpu = torch.from_numpy(np.pad(clamped, (0, padded - count))).unsqueeze(0)
+        enhanced = None
+        if device == "mps":
+            try:
+                source = source_cpu.to(device=device, dtype=dtype)
+                with torch.inference_mode():
+                    enhanced_tensor = model(source)
+                    torch.mps.synchronize()
+                    enhanced = enhanced_tensor[0, :count].float().cpu().numpy()
+                    torch.mps.empty_cache()
+                if not np.isfinite(enhanced).all():
+                    print("StuPASE MPS produced non-finite output; retrying clip on CPU.", file=sys.stderr, flush=True)
+                    enhanced = None
+                    device, dtype = "cpu", torch.float32
+                    model.to(device="cpu", dtype=torch.float32)
+                    torch.mps.empty_cache()
+                    gc.collect()
+            except Exception as exc:
+                print(f"StuPASE MPS run failed ({exc}); downgrading worker to CPU.", file=sys.stderr, flush=True)
+                enhanced = None
+                device, dtype = "cpu", torch.float32
+                model.to(device="cpu", dtype=torch.float32)
+                torch.mps.empty_cache()
+                gc.collect()
+        if enhanced is None:
+            with torch.inference_mode():
+                enhanced = model(source_cpu)[0, :count].numpy()
         peak = float(np.max(np.abs(enhanced)))
         if not np.isfinite(enhanced).all():
             output.write(HEADER.pack(0))

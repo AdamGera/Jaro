@@ -383,6 +383,388 @@ class RustSpeechTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_transcribe_pcm_aligned_decodes_binary_ln_post_and_maps_hebrew(self):
+        import struct
+        import numpy as np
+
+        states = np.arange(2 * 896, dtype="<f4").reshape(2, 896)
+        meta = json.dumps({
+            "text": "שלום עולם",
+            "language": "he",
+            "inferenceMs": 42,
+            "durationMs": 1000,
+            "source": "offline",
+            "lnPostFrames": 2,
+            "lnPostDim": 896,
+        }).encode("utf-8")
+        body = struct.pack("<I", len(meta)) + meta + states.tobytes()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.url.path, "/v1/transcribe")
+            self.assertEqual(request.url.params.get("includeLnPost"), "true")
+            return httpx.Response(200, content=body, headers={"Content-Type": "application/octet-stream"})
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+                client = rust_speech.RustSpeechClient("http://127.0.0.1:8766", "tok", http=http)
+                result = await client.transcribe_pcm_aligned(b"\x00\x00\x00\x00" * 160, include_ln_post=True)
+            self.assertEqual(result["text"], "שלום עולם")
+            self.assertEqual(result["language"], "Hebrew")
+            self.assertIsNotNone(result["ln_post"])
+            self.assertEqual(result["ln_post"].shape, (2, 896))
+            self.assertTrue(np.array_equal(result["ln_post"], states))
+
+        asyncio.run(run())
+
+    def test_decode_pcm_uses_rust_aligned_and_cpu_aligner_without_loading_pytorch(self):
+        import numpy as np
+
+        class FakeAligner:
+            def __init__(self):
+                self.words_called = False
+
+            def confidently_blank(self, states):
+                return False
+
+            def words(self, text, states):
+                self.words_called = True
+                return [(0, (0.1, 0.4)), (6, (0.5, 0.9))]
+
+        class FakeSpeakers:
+            def __init__(self):
+                self.pushed = []
+
+            def push(self, pcm, offset=None, *, final=False):
+                self.pushed.append((len(pcm), offset, final))
+
+            def label(self, text, words, offset, duration, *, include_word_times=False):
+                return (
+                    [{"speaker": 1, "start": 0.1, "end": 0.9, "text": text}],
+                    [{"text": "hello", "separator": " ", "start": 0.1, "end": 0.4, "speaker": 1}] if include_word_times else [],
+                )
+
+            def intervals(self, offset, duration):
+                return [{"speaker": 1, "start": 0.1, "end": 0.9}]
+
+        async def run():
+            aligner = FakeAligner()
+            speakers = FakeSpeakers()
+            ln = np.ones((10, 896), dtype=np.float32)
+            rust_mock = SimpleNamespace(
+                transcribe_pcm_aligned=AsyncMock(return_value={
+                    "text": "hello world",
+                    "language": "English",
+                    "inferenceMs": 55,
+                    "durationMs": 1000,
+                    "source": "offline",
+                    "ln_post": ln,
+                })
+            )
+            state = SimpleNamespace(
+                rust_speech=rust_mock,
+                rust_speech_checked=True,
+                cpu_aligner=aligner,
+                model=None,
+                model_lazy=True,
+                diarizer_last_used=0.0,
+                inference=server.SpeechInference(),
+            )
+            pcm = (np.ones(16000, dtype="<f4") * 0.1).tobytes()
+            with patch.object(server, "ensure_model", AsyncMock(side_effect=AssertionError("PyTorch should not load!"))):
+                res = await server.decode_pcm(state, pcm, ("en",), speakers=speakers, offset=0, live=False, timed_output=True)
+            self.assertEqual(res["text"], "hello world")
+            self.assertEqual(res["language"], "English")
+            self.assertTrue(aligner.words_called)
+            self.assertEqual(res["segments"][0]["speaker"], 1)
+            self.assertEqual(len(res["words"]), 1)
+            self.assertEqual(len(res["activity"]), 1)
+
+        asyncio.run(run())
+
+    def test_rust_diarizer_and_speaker_session_over_mock_transport(self):
+        import numpy as np
+
+        seen = []
+        probs = np.zeros((100, 8), dtype="<f4")
+        probs[10:50, 0] = 0.92  # Speaker 1 active 0.10s..0.50s
+        probs[55:95, 1] = 0.88  # Speaker 2 active 0.55s..0.95s
+        binary_reply = struct.pack("<Iqi", 1, 0, 100) + probs.tobytes()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.method, request.url.path, request.headers.get("x-jard-token")))
+            if request.url.path == "/capabilities":
+                return httpx.Response(200, json={"diarizerSupported": True, "diarizerLoaded": False})
+            if request.url.path == "/v1/diarize/load":
+                return httpx.Response(200, json={"loaded": True, "device": "MTL0"})
+            if request.url.path == "/v1/diarize/sessions":
+                body = json.loads(request.content.decode())
+                self.assertTrue(body["live"])
+                return httpx.Response(201, json={"id": 42, "device": "MTL0"})
+            if request.url.path == "/v1/diarize/sessions/42/push":
+                return httpx.Response(
+                    200,
+                    content=binary_reply,
+                    headers={"Content-Type": "application/octet-stream"},
+                )
+            if request.url.path == "/v1/diarize/sessions/42" and request.method == "DELETE":
+                return httpx.Response(204)
+            if request.url.path == "/v1/diarize/unload":
+                return httpx.Response(200, json={"unloaded": True})
+            return httpx.Response(404)
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            diarizer = rust_speech.RustDiarizer(
+                "http://127.0.0.1:8766", "sec", "/models/model.safetensors", http=http,
+            )
+            self.assertEqual(diarizer.device, "MTL0")
+            sess = diarizer.session(live=True)
+            pcm = np.zeros(16000, dtype="<f4").tobytes()
+            sess.push(pcm, offset=0, final=True)
+            self.assertTrue(sess.covers(16000))
+            intervals = sess.intervals(0, 1.0)
+            self.assertEqual(len(intervals), 2)
+            self.assertEqual(intervals[0]["speaker"], 1)
+            self.assertEqual(intervals[1]["speaker"], 2)
+            segments, words = sess.label(
+                "hello שלום",
+                [(0, (0.15, 0.45)), (6, (0.60, 0.90))],
+                0,
+                1.0,
+                include_word_times=True,
+            )
+            self.assertEqual([(s["speaker"], s["text"]) for s in segments], [(1, "hello"), (2, "שלום")])
+            self.assertEqual([w["speaker"] for w in words], [1, 2])
+            sess.close()
+            diarizer.close()
+
+        self.assertTrue(all(tok == "sec" for _, _, tok in seen))
+        self.assertIn(("DELETE", "/v1/diarize/sessions/42", "sec"), seen)
+        self.assertIn(("POST", "/v1/diarize/unload", "sec"), seen)
+
+    def test_ensure_diarizer_prefers_rust_diarizer_when_rust_speech_is_active(self):
+        async def run():
+            with TemporaryDirectory() as temp:
+                weights = Path(temp) / "model.safetensors"
+                weights.write_bytes(b"stub")
+
+                class FakeRustDiarizer:
+                    def __init__(self, base_url, token, model_path):
+                        self.base_url = base_url
+                        self.token = token
+                        self.model_path = model_path
+                        self.device = "MTL0"
+
+                state = SimpleNamespace(
+                    diarizer=None,
+                    diarizer_lazy=True,
+                    diarizer_lock=asyncio.Lock(),
+                    diarizer_last_used=0.0,
+                    model=None,
+                    model_lazy=True,
+                    rust_speech=SimpleNamespace(base_url="http://127.0.0.1:8766", token="tok"),
+                    rust_speech_checked=True,
+                )
+                with (
+                    patch.object(server, "DIARIZATION_DIR", Path(temp)),
+                    patch.object(server, "RustDiarizer", FakeRustDiarizer),
+                ):
+                    diarizer = await server.ensure_diarizer(state)
+                self.assertIsInstance(diarizer, FakeRustDiarizer)
+                self.assertEqual(diarizer.device, "MTL0")
+                self.assertEqual(diarizer.model_path, weights)
+
+        asyncio.run(run())
+
+    def test_decode_pcm_restarts_crashed_bundled_rust_speech_without_loading_pytorch(self):
+        import numpy as np
+
+        async def run():
+            dead_client = SimpleNamespace(
+                transcribe_pcm_aligned=AsyncMock(side_effect=httpx.ConnectError("connection refused")),
+                close=AsyncMock(),
+            )
+            fresh_client = SimpleNamespace(
+                transcribe_pcm_aligned=AsyncMock(return_value={
+                    "text": "recovered",
+                    "language": "English",
+                    "inferenceMs": 30,
+                    "durationMs": 1000,
+                    "source": "offline",
+                    "ln_post": None,
+                }),
+                close=AsyncMock(),
+            )
+            dead_proc = SimpleNamespace(returncode=137)
+            fresh_proc = SimpleNamespace(returncode=None)
+            state = SimpleNamespace(
+                rust_speech=dead_client,
+                rust_speech_checked=True,
+                rust_speech_process=dead_proc,
+                library=SimpleNamespace(root=Path("/tmp")),
+                draining=False,
+                cpu_aligner=None,
+                cpu_aligner_failed=True,
+                model=None,
+                model_lazy=True,
+                diarizer=None,
+                live_speakers={},
+                inference=server.SpeechInference(),
+            )
+            pcm = (np.ones(16000, dtype="<f4") * 0.1).tobytes()
+            with (
+                patch.object(server, "start_bundled_speech", AsyncMock(return_value=(fresh_client, fresh_proc))) as restart,
+                patch.object(server, "ensure_model", AsyncMock(side_effect=AssertionError("PyTorch should not load!"))),
+            ):
+                res = await server.decode_pcm(state, pcm, ("en",), live=True)
+            self.assertEqual(res["text"], "recovered")
+            restart.assert_awaited_once()
+            dead_client.close.assert_awaited_once()
+            self.assertIs(state.rust_speech, fresh_client)
+            self.assertIs(state.rust_speech_process, fresh_proc)
+
+        asyncio.run(run())
+
+    def test_decode_pcm_rust_honors_speech_prefix_samples_and_skips_energy_gate_when_ctc_active(self):
+        import numpy as np
+
+        class PrefixCheckAligner:
+            fps = 12.5
+
+            def __init__(self):
+                self.seen_frames = None
+                self.seen_hint = None
+
+            def confidently_blank(self, states, *, hint_text=None):
+                self.seen_frames = len(states)
+                self.seen_hint = hint_text
+                return True
+
+            def words(self, text, states):
+                return []
+
+        async def run():
+            aligner = PrefixCheckAligner()
+            rust_mock = SimpleNamespace(
+                transcribe_pcm_aligned=AsyncMock(return_value={
+                    "text": "trailing noise",
+                    "language": "English",
+                    "inferenceMs": 20,
+                    "durationMs": 2000,
+                    "source": "offline",
+                    "ln_post": np.ones((25, 896), dtype=np.float32),
+                })
+            )
+            state = SimpleNamespace(
+                rust_speech=rust_mock,
+                rust_speech_checked=True,
+                cpu_aligner=aligner,
+                model=None,
+                model_lazy=True,
+                inference=server.SpeechInference(),
+            )
+            # 2 seconds total, prefix = 0.8s (10 frames at 12.5 fps), both halves non-silent
+            pcm = (np.ones(32000, dtype="<f4") * 0.05).tobytes()
+            res = await server.decode_pcm(
+                state, pcm, ("en",), live=True, screen_nonspeech=True, speech_prefix_samples=12800,
+            )
+            # Neural CTC screen active -> Rust crude energy gate MUST be disabled (screen_speech=False)
+            self.assertFalse(rust_mock.transcribe_pcm_aligned.await_args.kwargs["screen_speech"])
+            self.assertEqual(aligner.seen_frames, 10)
+            self.assertEqual(aligner.seen_hint, "trailing noise")
+            self.assertEqual(res["text"], "")
+            self.assertIsNone(res["language"])
+
+        asyncio.run(run())
+
+    def test_stupase_select_device_uses_mps_fp16_on_macos_and_respects_cpu_override(self):
+        import stupase_runner
+
+        fake_torch = SimpleNamespace(
+            float16="f16",
+            float32="f32",
+            backends=SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True)),
+        )
+        with patch.object(stupase_runner.sys, "platform", "darwin"), patch.dict("os.environ", {"JARD_STUPASE_DEVICE": ""}, clear=False):
+            self.assertEqual(stupase_runner._select_device(fake_torch), ("mps", "f16"))
+        with patch.object(stupase_runner.sys, "platform", "darwin"), patch.dict("os.environ", {"JARD_STUPASE_DEVICE": "cpu"}, clear=False):
+            self.assertEqual(stupase_runner._select_device(fake_torch), ("cpu", "f32"))
+
+    def test_rust_speaker_session_recreates_reaped_session_on_404(self):
+        import numpy as np
+
+        created = []
+        probs = np.zeros((10, 8), dtype="<f4")
+        probs[:, 0] = 0.9
+        binary_reply = struct.pack("<Iqi", 1, 0, 10) + probs.tobytes()
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/capabilities":
+                return httpx.Response(200, json={"diarizerSupported": True, "diarizerLoaded": True})
+            if request.url.path == "/v1/diarize/load":
+                return httpx.Response(200, json={"loaded": True, "device": "MTL0"})
+            if request.url.path == "/v1/diarize/sessions":
+                sid = len(created) + 1
+                created.append(sid)
+                return httpx.Response(201, json={"id": sid, "device": "MTL0"})
+            if request.url.path == "/v1/diarize/sessions/1/push":
+                return httpx.Response(404, json={"error": "diarizer-session-not-found"})
+            if request.url.path == "/v1/diarize/sessions/2/push":
+                return httpx.Response(200, content=binary_reply)
+            return httpx.Response(204)
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+            diarizer = rust_speech.RustDiarizer("http://127.0.0.1:8766", "sec", "/m.safetensors", http=http)
+            sess = diarizer.session(live=True)
+            sess.push(np.zeros(1600, dtype="<f4").tobytes(), offset=0, final=True)
+            self.assertEqual(created, [1, 2])
+            self.assertTrue(sess.covers(1600))
+            sess.close()
+            diarizer.close()
+
+    def test_stupase_warm_starts_worker_without_blocking_clean_wait_false(self):
+        import dictation_input
+
+        async def run():
+            with TemporaryDirectory() as tmp:
+                cleanup = dictation_input.StuPASECleanup(Path(tmp))
+                started = asyncio.Event()
+                release = asyncio.Event()
+                calls = []
+
+                async def fake_start():
+                    calls.append("start")
+                    started.set()
+                    await release.wait()
+                    stdin = SimpleNamespace(write=lambda _b: None, drain=AsyncMock())
+                    payload = b"\x01\x00\x00\x00"
+                    replies = [dictation_input.HEADER.pack(len(payload)), payload]
+
+                    async def readexactly(_n):
+                        return replies.pop(0)
+
+                    stdout = SimpleNamespace(readexactly=readexactly)
+                    cleanup.worker = SimpleNamespace(
+                        returncode=None, stdin=stdin, stdout=stdout, kill=lambda: None,
+                        communicate=AsyncMock(return_value=(b"", b"")),
+                    )
+
+                with (
+                    patch.object(cleanup, "status", return_value="ready"),
+                    patch.object(cleanup, "prepare", return_value="ready"),
+                    patch.object(cleanup, "_start_worker", side_effect=fake_start),
+                ):
+                    self.assertTrue(cleanup.warm())
+                    await started.wait()
+                    clean_task = asyncio.create_task(cleanup.clean(b"\x01\x00\x00\x00", wait=False))
+                    await asyncio.sleep(0.02)
+                    release.set()
+                    out = await clean_task
+                    self.assertEqual(out, b"\x01\x00\x00\x00")
+                    self.assertEqual(calls, ["start"])
+                    await cleanup.close()
+
+        asyncio.run(run())
+
 
 if __name__ == "__main__":
     unittest.main()

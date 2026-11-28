@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::Json;
-use axum::routing::{get, post};
+use axum::response::{IntoResponse, Json, Response};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,7 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use transcribe_cpp::CancelToken;
 
+use crate::diarizer::DiarizerEngine;
 use crate::engine::{EngineCapabilities, SpeechEngine, StreamConfig, StreamEvent};
 use crate::pause_segmenter::{SAMPLE_RATE, resample_to_16k};
 
@@ -82,6 +83,7 @@ impl SampleFormat {
 
 pub struct AppState {
     engine: Arc<SpeechEngine>,
+    diarizer: Arc<DiarizerEngine>,
     token: Option<String>,
     streams: Mutex<HashMap<u64, ActiveStream>>,
 }
@@ -136,6 +138,8 @@ struct TranscribeQuery {
     prompt: Option<String>,
     #[serde(default = "default_true")]
     screen_speech: bool,
+    #[serde(default)]
+    include_ln_post: bool,
     vocabulary: Option<String>,
 }
 
@@ -147,15 +151,48 @@ struct UpdateConfigRequest {
     model_path: Option<PathBuf>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiarizeLoadRequest {
+    model_path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiarizeCreateSessionRequest {
+    model_path: PathBuf,
+    #[serde(default)]
+    live: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiarizePushQuery {
+    offset: Option<i64>,
+    #[serde(default, rename = "final")]
+    final_chunk: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CapabilitiesResponse {
+    #[serde(flatten)]
+    engine: EngineCapabilities,
+    diarizer_supported: bool,
+    diarizer_loaded: bool,
+}
+
 pub async fn serve(
     addr: SocketAddr,
     engine: Arc<SpeechEngine>,
+    diarizer: Arc<DiarizerEngine>,
     token: Option<String>,
     ready_file: Option<PathBuf>,
     shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<()> {
     let state = Arc::new(AppState {
         engine,
+        diarizer,
         token,
         streams: Mutex::new(HashMap::new()),
     });
@@ -191,7 +228,18 @@ pub async fn serve(
         .route("/capabilities", get(capabilities))
         .route("/v1/prewarm", post(prewarm))
         .route("/v1/config", post(update_config))
-        .route("/v1/transcribe", post(transcribe_offline))
+        .route(
+            "/v1/transcribe",
+            post(transcribe_offline).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/v1/diarize/load", post(diarize_load))
+        .route("/v1/diarize/sessions", post(diarize_create_session))
+        .route(
+            "/v1/diarize/sessions/{id}/push",
+            post(diarize_push_session).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route("/v1/diarize/sessions/{id}", delete(diarize_delete_session))
+        .route("/v1/diarize/unload", post(diarize_unload))
         .route("/v1/streams", post(create_stream))
         .route("/v1/streams/{id}/audio", post(push_stream_audio))
         .route("/v1/streams/{id}/events", get(stream_events))
@@ -283,9 +331,139 @@ async fn health(
 async fn capabilities(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-) -> Result<Json<EngineCapabilities>, StatusCode> {
+) -> Result<Json<CapabilitiesResponse>, StatusCode> {
     check_auth(&headers, state.token.as_deref())?;
-    Ok(Json(state.engine.capabilities()))
+    Ok(Json(CapabilitiesResponse {
+        engine: state.engine.capabilities(),
+        diarizer_supported: true,
+        diarizer_loaded: state.diarizer.is_loaded(),
+    }))
+}
+
+async fn diarize_load(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<DiarizeLoadRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    check_auth(&headers, state.token.as_deref())
+        .map_err(|s| (s, Json(serde_json::json!({ "error": "unauthorized" }))))?;
+    let diarizer = state.diarizer.clone();
+    let result = tokio::task::spawn_blocking(move || diarizer.load(body.model_path))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+        })?;
+    match result {
+        Ok(device) => Ok(Json(serde_json::json!({ "loaded": true, "device": device }))),
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("{err:#}") })),
+        )),
+    }
+}
+
+async fn diarize_create_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<DiarizeCreateSessionRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    check_auth(&headers, state.token.as_deref())
+        .map_err(|s| (s, Json(serde_json::json!({ "error": "unauthorized" }))))?;
+    let diarizer = state.diarizer.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        diarizer.create_session(body.model_path, body.live)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    match result {
+        Ok((id, device)) => Ok((
+            StatusCode::CREATED,
+            Json(serde_json::json!({ "id": id, "device": device })),
+        )),
+        Err(err) => Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("{err:#}") })),
+        )),
+    }
+}
+
+async fn diarize_push_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+    Query(query): Query<DiarizePushQuery>,
+    body: Bytes,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    check_auth(&headers, state.token.as_deref())
+        .map_err(|s| (s, Json(serde_json::json!({ "error": "unauthorized" }))))?;
+    let pcm = if body.is_empty() {
+        Vec::new()
+    } else {
+        SampleFormat::F32le.decode(&body).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "invalid-audio" })),
+            )
+        })?
+    };
+    let diarizer = state.diarizer.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        diarizer.push(id, pcm, query.offset, query.final_chunk)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+    match result {
+        Ok(blocks) => Ok((
+            [(header::CONTENT_TYPE, "application/octet-stream")],
+            blocks.encode_binary(),
+        )
+            .into_response()),
+        Err(err) => {
+            let msg = format!("{err:#}");
+            let status = if msg.contains("diarizer-session-not-found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            Err((status, Json(serde_json::json!({ "error": msg }))))
+        }
+    }
+}
+
+async fn diarize_delete_session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<u64>,
+) -> Result<StatusCode, StatusCode> {
+    check_auth(&headers, state.token.as_deref())?;
+    let diarizer = state.diarizer.clone();
+    let _ = tokio::task::spawn_blocking(move || diarizer.drop_session(id)).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn diarize_unload(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    check_auth(&headers, state.token.as_deref())?;
+    let diarizer = state.diarizer.clone();
+    let unloaded = tokio::task::spawn_blocking(move || diarizer.unload())
+        .await
+        .unwrap_or(false);
+    Ok(Json(serde_json::json!({ "unloaded": unloaded })))
 }
 
 async fn prewarm(
@@ -332,7 +510,7 @@ async fn transcribe_offline(
     headers: HeaderMap,
     Query(query): Query<TranscribeQuery>,
     body: Bytes,
-) -> Result<Json<crate::engine::TranscriptionResult>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     check_auth(&headers, state.token.as_deref())
         .map_err(|s| (s, Json(serde_json::json!({ "error": "unauthorized" }))))?;
 
@@ -375,8 +553,16 @@ async fn transcribe_offline(
     let engine = state.engine.clone();
     let prompt = query.prompt;
     let screen_speech = query.screen_speech;
+    let include_ln_post = query.include_ln_post;
     let result = tokio::task::spawn_blocking(move || {
-        engine.transcribe_offline(samples_16k, languages, prompt, vocabulary, screen_speech)
+        engine.transcribe_offline_detailed(
+            samples_16k,
+            languages,
+            prompt,
+            vocabulary,
+            screen_speech,
+            include_ln_post,
+        )
     })
     .await
     .map_err(|e| {
@@ -387,7 +573,31 @@ async fn transcribe_offline(
     })?;
 
     match result {
-        Ok(res) => Ok(Json(res)),
+        Ok(res) if include_ln_post => {
+            let meta = serde_json::json!({
+                "text": res.text,
+                "language": res.language,
+                "inferenceMs": res.inference_ms,
+                "durationMs": res.duration_ms,
+                "source": res.source,
+                "lnPostFrames": res.ln_post_frames,
+                "lnPostDim": res.ln_post_dim,
+            });
+            let meta_bytes = serde_json::to_vec(&meta).unwrap_or_default();
+            let mut payload =
+                Vec::with_capacity(4 + meta_bytes.len() + res.ln_post.len() * std::mem::size_of::<f32>());
+            payload.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+            payload.extend_from_slice(&meta_bytes);
+            for value in &res.ln_post {
+                payload.extend_from_slice(&value.to_le_bytes());
+            }
+            Ok((
+                [(header::CONTENT_TYPE, "application/octet-stream")],
+                payload,
+            )
+                .into_response())
+        }
+        Ok(res) => Ok(Json(res).into_response()),
         Err(err) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("{err:#}") })),

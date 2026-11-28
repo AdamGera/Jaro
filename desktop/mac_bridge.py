@@ -933,6 +933,8 @@ class MacBridge:
                     stage_options["noise_cleanup"] = "true"
                 if args.get("boostMicrophone") is True:
                     stage_options["boost_microphone_input"] = "true"
+            elif dictation and args.get("noiseCleanup") is True:
+                stage_options["noise_cleanup"] = "true"
             calendar = args.get("meetingCalendar") if meeting else None
             title = normalize_meeting_title(args["meetingTitle"]) if meeting and "meetingTitle" in args else None
             stage = await self.api("POST", "native/staging", params=stage_options, **({"json": calendar} if calendar else {}))
