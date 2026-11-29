@@ -1544,7 +1544,9 @@ class MacBridge:
                 elif kind == "meetingSystemAudio" and take.started and type(event.get("available")) is bool:
                     denied = event.get("permissionDenied") is True
                     if meeting:
-                        notify(kind, available=event["available"], **({"permissionDenied": True} if denied else {}))
+                        notify(kind, available=event["available"],
+                               **({"permissionDenied": True} if denied else {}),
+                               **({"waitingForSource": True} if event.get("waitingForSource") is True else {}))
                     elif combined_session:
                         capture["systemAudioAvailable"] = event["available"]
                         capture["systemAudioPermissionDenied"] = denied

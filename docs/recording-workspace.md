@@ -39,6 +39,8 @@ If macOS grants access to only one input for a combined Session, choose **Record
 
 During a combined capture, Jaro keeps recording the available input while the other reconnects. The missing input contributes silence on the same recording clock. The live workspace identifies the unavailable source. If macOS denies Screen & System Audio Recording permission mid-session, you can save the recording with the microphone audio captured so far.
 
+On macOS, if an app or output device selected for meeting audio closes or disconnects, its track stays silent until that source returns. The microphone keeps recording throughout the gap.
+
 ## Saved screen annotations
 
 Open the action menu next to a saved annotation in **Sessions**. **Copy for Agent** copies the saved context and narration. Jaro for macOS also includes the contact sheet when available for rich-text paste. **Show in Finder** or **Show in folder** opens the capture’s saved location from the desktop app.

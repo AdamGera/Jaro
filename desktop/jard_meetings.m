@@ -872,8 +872,9 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
         self.systemAudioUnavailable = unavailable;
         self.systemAudioPermissionDenied = denied;
         [self updateCaption];
-        [self announceMeetingStatus:JardLocalized(denied ? @"Mac audio access was denied." :
-            unavailable ? @"Mac audio reconnecting." : @"Mac audio reconnected.")];
+        if (![capture[@"waitingForSource"] isEqual:@YES])
+            [self announceMeetingStatus:JardLocalized(denied ? @"Mac audio access was denied." :
+                unavailable ? @"Mac audio reconnecting." : @"Mac audio reconnected.")];
         if (self.changed) self.changed([self status]);
     } else if ([event isEqual:@"sourceChanged"] && self.recording) {
         NSString *name = [capture[@"microphone"] isKindOfClass:NSString.class] ? capture[@"microphone"] : nil;

@@ -270,6 +270,51 @@ private func checkScopedMeetingOutput() async throws {
               "a scoped failure never opens a wider source until the user opts out")
 }
 
+private func checkQuietScopedMeetingRecovery() async throws {
+    let missing = "invalid.jaro.fixture." + UUID().uuidString.lowercased()
+    let selected = "app:" + missing
+    var status = [String]()
+    for source in [selected, missing] {
+        await superviseMeetingSystemAudio(mode: .tapAndScreen, hostPID: nil, receive: { _, _, _ in },
+                                          change: { _, _ in status.append("unexpected status") },
+                                          selectedSourceID: { source }, waitForRetry: { _, _ in .cancelled })
+        try check(status.isEmpty, "an absent Core Audio application or device leaves the scoped track quiet")
+    }
+
+    var attempts = [(MeetingSystemAudioMode, String?)]()
+    var firstPoll = true
+    var retirementWaits = 0
+    let (tapMayClose, closeTap) = AsyncStream<Void>.makeStream()
+    await superviseMeetingSystemAudio(mode: .tapAndScreen, hostPID: nil, receive: { _, _, _ in }, change: { available, backend in
+        status.append(available ? backend?.rawValue ?? "waiting quietly" : "unavailable")
+    }, selectedSourceID: { selected }, open: { backend, _, source, _ in
+        attempts.append((backend, source))
+        switch attempts.count {
+        case 1, 3, 5: throw MeetingSystemAudioSourceAbsent()
+        case 2:
+            return FixtureSystemAudio(read: {
+                defer { firstPoll = false }
+                return firstPoll ? .ready : .routeChanged
+            }) {
+                var gate = tapMayClose.makeAsyncIterator()
+                _ = await gate.next()
+            }
+        case 4: throw CaptureError("The selected tap could not open.")
+        default: return FixtureSystemAudio(read: { .ready }) {}
+        }
+    }, pause: { _ in attempts.count < 6 }, waitForRetry: { _, changed in
+        if attempts.count == 2 {
+            retirementWaits += 1
+            if retirementWaits == 2 { closeTap.yield(()) }
+        }
+        return await waitForMeetingSystemAudioRetry(.milliseconds(30), becameAvailable: changed)
+    })
+    try check(attempts.count == 6 && attempts.allSatisfy { $0.0 == .tap && $0.1 == selected },
+              "retry only the selected audio route after disappearance and a real tap failure")
+    try check(status == ["tap", "unavailable", "waiting quietly", "tap"],
+              "an absent route stays quiet, real tap failures warn, and the tap resumes when the source returns")
+}
+
 private func checkMeetingSystemAudioPermissionDenial(_ denial: Error) async throws {
     var attempts = [MeetingSystemAudioMode]()
     var reports = 0
@@ -947,6 +992,7 @@ private func checkWarmMicrophoneRetry() throws {
         try checkMeetingSystemAudioReadiness()
         try await checkMeetingSystemAudioSupervisor()
         try await checkScopedMeetingOutput()
+        try await checkQuietScopedMeetingRecovery()
         try await checkMeetingSystemAudioPermissionDenial(multiple)
         try await checkMeetingSystemAudioOpenTimeout()
         try await checkMeetingSystemAudioConsoleRecovery()

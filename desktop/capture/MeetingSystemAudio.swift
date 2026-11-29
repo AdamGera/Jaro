@@ -395,8 +395,10 @@ struct MeetingOutputRoute {
 }
 
 enum MeetingSystemAudioReadiness {
-    case waiting, ready, failed, permissionDenied
+    case waiting, ready, routeChanged, failed, permissionDenied
 }
+
+struct MeetingSystemAudioSourceAbsent: Error {}
 
 struct MeetingSystemAudioHealth {
     var openedAt: Double
@@ -451,7 +453,7 @@ private final class MeetingSystemAudioSlots: @unchecked Sendable {
 }
 
 private enum MeetingSystemAudioOpenResult {
-    case connected(any MeetingSystemAudioConnection), unavailable, permissionDenied
+    case connected(any MeetingSystemAudioConnection), sourceAbsent, unavailable, permissionDenied
 }
 
 private final class MeetingSystemAudioOpen: @unchecked Sendable {
@@ -521,7 +523,8 @@ private final class MeetingSystemAudioOpen: @unchecked Sendable {
                         await source.stop()
                     } catch {
                         slots.release(backend)
-                        self.resolve(isSystemCaptureDenial(error) ? .permissionDenied : .unavailable)
+                        if error is MeetingSystemAudioSourceAbsent { self.resolve(.sourceAbsent) }
+                        else { self.resolve(isSystemCaptureDenial(error) ? .permissionDenied : .unavailable) }
                         return
                     }
                     slots.release(backend)
@@ -560,17 +563,19 @@ private final class MeetingSystemAudioSource: NSObject, SCStreamDelegate, SCStre
             let route: MeetingTapRoute
             if let sourceID, sourceID.hasPrefix("app:") {
                 let bundle = String(sourceID.dropFirst(4))
-                guard let processes = meetingPlaybackProcesses(hostPID: hostPID)?.filter({ $0.bundle == bundle }),
-                      !processes.isEmpty else {
-                    throw CaptureError("The selected app has no Mac audio source.")
+                guard let processes = meetingPlaybackProcesses(hostPID: hostPID) else {
+                    throw CaptureError("Could not read Mac audio applications.")
                 }
-                let app = SelectedMeetingApplication(bundle: bundle, processes: processes, now: hostSeconds())
+                let matching = processes.filter { $0.bundle == bundle }
+                guard !matching.isEmpty else { throw MeetingSystemAudioSourceAbsent() }
+                let app = SelectedMeetingApplication(bundle: bundle, processes: matching, now: hostSeconds())
                 route = .application(app.processes.sorted())
                 selectedApplication = app
             } else if let sourceID {
-                guard let output = meetingOutputDevices()?.first(where: { $0.uid == sourceID }) else {
-                    throw CaptureError("The selected Mac audio output is unavailable.")
+                guard let devices = meetingOutputDevices() else {
+                    throw CaptureError("Could not read Mac audio outputs.")
                 }
+                guard let output = devices.first(where: { $0.uid == sourceID }) else { throw MeetingSystemAudioSourceAbsent() }
                 selectedOutput = SelectedMeetingOutput(device: output)
                 route = .device(output.uid)
             } else {
@@ -614,7 +619,7 @@ private final class MeetingSystemAudioSource: NSObject, SCStreamDelegate, SCStre
         if outputRoute?.changed(at: now, read: defaultOutputUID) == true { return .failed }
         selectedOutput?.refresh(at: now)
         selectedApplication?.refresh(at: now, hostPID: hostPID)
-        if selectedOutput?.missing == true || selectedApplication?.changed == true { return .failed }
+        if selectedOutput?.missing == true || selectedApplication?.changed == true { return .routeChanged }
         return healthLock.withLock {
             health.readiness(for: backend, at: now, scoped: selectedOutput != nil || selectedApplication != nil,
                              expectedSince: selectedOutput?.activeSince ?? selectedApplication?.activeSince)
@@ -727,6 +732,7 @@ func superviseMeetingSystemAudio(mode: MeetingSystemAudioMode, hostPID: pid_t?,
     var delay = 1
     var unavailable = false
     var deniedOutput: String?
+    var waitingForSource: String?
     let slots = MeetingSystemAudioSlots.shared
     func reportUnavailable() {
         if !unavailable { change(false, nil); unavailable = true }
@@ -734,6 +740,7 @@ func superviseMeetingSystemAudio(mode: MeetingSystemAudioMode, hostPID: pid_t?,
     captureLoop: while !Task.isCancelled {
         let selected = selectedSourceID()
         if deniedOutput != selected { deniedOutput = nil }
+        if waitingForSource != selected { waitingForSource = nil }
         let consoleWasAvailable = consoleAvailable()
         var blocked = [MeetingSystemAudioMode]()
         // A ScreenCaptureKit fallback would record other devices too.
@@ -747,9 +754,22 @@ func superviseMeetingSystemAudio(mode: MeetingSystemAudioMode, hostPID: pid_t?,
             let result = await attempt.run(backend: backend, hostPID: hostPID, sourceID: selected,
                                            timeout: openTimeout, open: open,
                                            receive: { samples, time in receive(id, samples, time) })
+            waitingForSource = nil
             guard case let .connected(source) = result else {
                 if Task.isCancelled { return }
-                if selectedSourceID() != selected { delay = 1; continue captureLoop }
+                let nextSelection = selectedSourceID()
+                if nextSelection != selected {
+                    waitingForSource = nextSelection
+                    delay = 1
+                    continue captureLoop
+                }
+                if case .sourceAbsent = result {
+                    waitingForSource = selected
+                    // A nil backend clears an earlier warning without claiming to have reopened a tap.
+                    if unavailable { change(true, nil); unavailable = false }
+                    deniedOutput = nil
+                    break
+                }
                 if case .permissionDenied = result {
                     if selected == nil { permissionDenied(); return }
                     if deniedOutput != selected { permissionDenied(); deniedOutput = selected }
@@ -763,7 +783,7 @@ func superviseMeetingSystemAudio(mode: MeetingSystemAudioMode, hostPID: pid_t?,
             var failure: MeetingSystemAudioReadiness?
             while !Task.isCancelled && selectedSourceID() == selected {
                 let readiness = source.readiness
-                if readiness == .failed || readiness == .permissionDenied {
+                if readiness == .failed || readiness == .permissionDenied || readiness == .routeChanged {
                     failure = readiness
                     break
                 }
@@ -775,7 +795,8 @@ func superviseMeetingSystemAudio(mode: MeetingSystemAudioMode, hostPID: pid_t?,
                 }
                 if !(await pause(.milliseconds(250))) { break }
             }
-            let selectionChanged = selectedSourceID() != selected
+            let nextSelection = selectedSourceID()
+            let selectionChanged = nextSelection != selected
             if (failure == nil && !selectionChanged) || Task.isCancelled {
                 await source.stop()
                 attempt.retire()
@@ -789,9 +810,16 @@ func superviseMeetingSystemAudio(mode: MeetingSystemAudioMode, hostPID: pid_t?,
                 slots.release(backend)
             }
             if selectionChanged {
-                reportUnavailable()
+                waitingForSource = nextSelection
+                if nextSelection == nil { reportUnavailable() }
                 delay = 1
                 continue captureLoop
+            }
+            if failure == .routeChanged {
+                // Keep the transition quiet even if the retired tap takes time to close.
+                waitingForSource = selected
+                delay = 1
+                break
             }
             if failure == .permissionDenied {
                 if selected == nil { permissionDenied(); return }
@@ -802,7 +830,7 @@ func superviseMeetingSystemAudio(mode: MeetingSystemAudioMode, hostPID: pid_t?,
             reportUnavailable()
             if stable { delay = 1 }
         }
-        reportUnavailable()
+        if waitingForSource == nil { reportUnavailable() }
         let retry = await waitForRetry(.seconds(selected == nil ? delay : min(delay, 2))) {
             selectedSourceID() != selected || (!consoleWasAvailable && consoleAvailable()) || blocked.contains { !slots.isReserved($0) }
         }

@@ -919,6 +919,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
                 guard let self, self.isWriting else { return }
                 var event: [String: Any] = ["event": "meetingSystemAudio", "available": available]
                 if let backend { event["backend"] = backend.rawValue }
+                else if available { event["waitingForSource"] = true }
                 self.emitCapture(event)
             }, permissionDenied: {
                 self?.reportSystemPermissionDenied()

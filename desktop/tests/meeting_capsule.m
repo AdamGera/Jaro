@@ -577,10 +577,15 @@ static void testMeetingAnnouncements(void) {
     NSDictionary *silentMic = @{@"meeting": take, @"event": @"meetingMicWarning", @"active": @YES};
     for (NSDictionary *event in @[microphone, microphone, macAudioLost, macAudioLost, silentMic, silentMic])
         [meeting handleCapture:event];
+    [meeting handleCapture:@{@"meeting": take, @"event": @"meetingSystemAudio", @"available": @YES,
+                             @"waitingForSource": @YES}];
+    assert(![[meeting status][@"systemAudioUnavailable"] boolValue] && meeting.announcements.count == 4);
+    [meeting handleCapture:macAudioLost];
     [meeting handleCapture:@{@"meeting": take, @"event": @"meetingSystemAudio", @"available": @YES}];
     assert([meeting.announcements isEqual:(@[
         ready, JardLocalized(@"Meeting microphone reconnected."), JardLocalized(@"Mac audio reconnecting."),
-        JardLocalized(@"Meeting microphone is silent."), JardLocalized(@"Mac audio reconnected.")
+        JardLocalized(@"Meeting microphone is silent."), JardLocalized(@"Mac audio reconnecting."),
+        JardLocalized(@"Mac audio reconnected.")
     ])]);
 
     [meeting request:@{@"action": @"indicator", @"enabled": @NO} reply:accept];
@@ -590,7 +595,8 @@ static void testMeetingAnnouncements(void) {
     [meeting handleCapture:@{@"meeting": take, @"event": @"accepted", @"id": saved}];
     assert([meeting.announcements isEqual:(@[
         ready, JardLocalized(@"Meeting microphone reconnected."), JardLocalized(@"Mac audio reconnecting."),
-        JardLocalized(@"Meeting microphone is silent."), JardLocalized(@"Mac audio reconnected."),
+        JardLocalized(@"Meeting microphone is silent."), JardLocalized(@"Mac audio reconnecting."),
+        JardLocalized(@"Mac audio reconnected."),
         [NSString stringWithFormat:@"%@. %@", JardLocalized(@"Meetings"), JardLocalized(@"Saving…")],
         JardLocalized(@"Meeting saved to Sessions."), JardLocalized(@"Meeting transcript is ready.")
     ])]);
