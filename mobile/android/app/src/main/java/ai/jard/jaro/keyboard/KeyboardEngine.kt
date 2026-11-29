@@ -249,11 +249,18 @@ internal class KeyboardEngine(
         shift.up()
         if (was != shift.uppercase) showPlane()
     }
+    /** ?123 and ABC keep the word at the caret so punctuation can finish it on either page. */
     fun mode() {
-        resetTyping()
         clearSpaces(keepOwnedSpace = true)
-        showStrip(emptyList())
         symbols = !symbols; more = false; shift.forgetTap(); showPlane()
+        val active = word
+        if (active != null && active.token.isNotEmpty() && endsWith(prefix + active.token) &&
+            target.selected().isNullOrEmpty()) {
+            showSuggestions(active)
+            return
+        }
+        resetTyping()
+        showStrip(emptyList())
     }
     /** Back to the letters page from wherever (the emoji panel's and the symbol pad's ABC). */
     fun letters() {
@@ -439,8 +446,8 @@ internal class KeyboardEngine(
         val w = word ?: return
         if (pickSwiped(text)) return
         edited()
-        if (symbols || secure) return
         val old = w.token
+        if (secure || (symbols && old.isEmpty())) return
         if (old.isNotEmpty() && !endsWith(prefix + old)) { resetTyping(); showStrip(emptyList()); return }
         val before = before()
         val needsLead = old.isEmpty() && !w.startsWord(before)
@@ -598,7 +605,7 @@ internal class KeyboardEngine(
         val text = if (value.any { it in SpaceRules.JOINERS || it.isWhitespace() }) b else takeHeldSpace(b)
         clearSpaces()
         val w = word
-        if (mark && w != null && !symbols && canEndWord() && !afterSwipe) {
+        if (mark && w != null && pad == null && canEndWord() && !afterSwipe) {
             val swap = w.textReplacement(text)
             if (swap != null && replace(swap.original, smartWord(swap.replacement) + value)) { resetTyping(); showPredictions(before()); inputDone(); return }
             if (feedback.autocorrect && w.token.isNotEmpty() && endsWith(prefix + w.token)) {
