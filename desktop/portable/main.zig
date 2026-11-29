@@ -56,6 +56,13 @@ const Activation = struct {
         const self: *Activation = @ptrCast(@alignCast(context));
         for (bytes[0..count]) |byte| {
             if (byte == '\n') {
+                if (self.used == 1 and self.token[0] == 0) {
+                    self.used = 0;
+                    runtime.hideWindow(first_window) catch |err| {
+                        std.log.warn("Could not hide the running Jaro window: {s}", .{@errorName(err)});
+                    };
+                    continue;
+                }
                 if (builtin.os.tag == .linux and self.used > 0) {
                     if (g_application_get_default()) |app| {
                         if (gtk_application_get_windows(app)) |windows| {

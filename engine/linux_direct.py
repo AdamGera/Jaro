@@ -38,6 +38,7 @@ STARTUP_ENV = "JARO_UPDATE_STARTUP"
 STARTUP_RECEIPT = "startup.ready"
 STARTUP_TRIAL = "startup-trial.json"
 WORKSPACE_CONNECTED = "workspace-connected"
+WINDOW_REQUEST = "window-request"
 WINDOW_STARTUP_SECONDS = 30
 # The workspace first waits up to 60 seconds for the engine, then opens its window.
 UPDATE_STARTUP_SECONDS = 110

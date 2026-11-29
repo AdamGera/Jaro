@@ -22,6 +22,7 @@ PEER_CREDENTIALS = struct.Struct("3i")
 TRASH_MEETING = "trash-meeting "
 MEETING_COMMAND = "meeting "
 ANNOTATION_COMMAND = "annotation "
+WINDOW_COMMAND = "window "
 LOGIN_ACTIONS = {"launch-at-login": None, "launch-at-login on": True, "launch-at-login off": False}
 
 
@@ -52,7 +53,7 @@ def same_user(connection):
 
 
 async def listen(root, perform, *, trash_meeting=None, meeting_command=None, annotation_command=None, onboarding=None,
-                 update_check=None, login=None, quit_workspace=None):
+                 update_check=None, login=None, quit_workspace=None, window_command=None):
     from linux_capture import CaptureError
 
     async def request(reader, writer):
@@ -82,6 +83,8 @@ async def listen(root, perform, *, trash_meeting=None, meeting_command=None, ann
                     result = await login(LOGIN_ACTIONS[action])
                 elif action == "quit" and quit_workspace is not None:
                     result = await quit_workspace()
+                elif action.startswith(WINDOW_COMMAND) and window_command is not None:
+                    result = await window_command(json.loads(action.removeprefix(WINDOW_COMMAND)))
                 elif action == PRINT_ACTION or action in ACTIONS or action in GNOME_ACTIONS or action in RAW_ACTIONS:
                     if perform is None:
                         raise CaptureError("System dictation is unavailable on this desktop.")
@@ -158,6 +161,11 @@ def dispatch_login(root, enabled=None):
 
 def dispatch_quit(root):
     return request_command(root, "quit", timeout=12, limit=2048, purpose="quit")
+
+
+def dispatch_window(root, action, pane=None):
+    command = WINDOW_COMMAND + json.dumps({"action": action, "pane": pane})
+    return request_command(root, command, timeout=5, limit=2048, purpose="control its workspace window")
 
 
 def request_command(root, action, *, timeout, limit, purpose):

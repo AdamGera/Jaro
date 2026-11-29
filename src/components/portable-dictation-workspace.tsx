@@ -515,12 +515,28 @@ function PortableTextOutput({ status, disabled, configure, saveProfiles }: {
   </SettingGroup>
 }
 
-export function PortableDictationSettings({ visible, disabled, languages }: {
-  visible: boolean; disabled: boolean; languages: Language[]
+export function PortableDictationSettings({ visible, disabled, languages, outputRequest }: {
+  visible: boolean; disabled: boolean; languages: Language[]; outputRequest?: string
 }) {
   const { t } = useInterfaceLanguage()
   const { status, pending, feedback, setFeedback, configure, saveVocabulary, saveProfiles } = usePortableDictation(visible)
   const [copied, setCopied] = useState<{ text: string; message: string }>()
+  const outputGroup = useRef<HTMLDivElement>(null)
+  const handledOutput = useRef<string>(undefined)
+
+  useEffect(() => {
+    if (!visible || !outputRequest || handledOutput.current === outputRequest) return
+    const frame = requestAnimationFrame(() => {
+      const disclosure = outputGroup.current?.querySelector("details")
+      if (!disclosure) return
+      handledOutput.current = outputRequest
+      disclosure.open = true
+      const summary = disclosure.querySelector("summary")
+      summary?.scrollIntoView({ block: "start" })
+      summary?.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [visible, outputRequest])
 
   async function copy() {
     if (!status?.text) return
@@ -681,10 +697,12 @@ export function PortableDictationSettings({ visible, disabled, languages }: {
       <p className="update-settings-feedback whitespace-pre-wrap break-words" dir="auto">{status.text}</p>
       {copied && copied.text === status.text && <p role="status" className="update-settings-feedback">{t(copied.message)}</p>}
     </SettingGroup>}
-    <SettingDisclosure icon={Clipboard} title={t("Output and vocabulary corrections")}>
-      <PortableTextOutput status={status} disabled={disabled || pending || !status}
-        configure={configure} saveProfiles={saveProfiles} />
-    </SettingDisclosure>
+    <div ref={outputGroup}>
+      <SettingDisclosure icon={Clipboard} title={t("Output and vocabulary corrections")}>
+        <PortableTextOutput status={status} disabled={disabled || pending || !status}
+          configure={configure} saveProfiles={saveProfiles} />
+      </SettingDisclosure>
+    </div>
   </div>
 }
 

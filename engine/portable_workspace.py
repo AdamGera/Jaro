@@ -1,4 +1,5 @@
 """Limit the desktop workspace to the session bootstrapped by its owner."""
+import asyncio
 import hmac
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ from starlette.responses import HTMLResponse, Response
 from sdk_embedded import SDK_PATH
 from engine_lifecycle import WORKSPACE_CONNECT as BOOTSTRAP, workspace_key
 from windows_dictation_commands import (ANNOTATION_COMMAND_ROUTE, LOGIN_COMMAND_ROUTE, MEETING_COMMAND_ROUTE, MEETING_TRASH_ROUTE,
-                                        ONBOARDING_ROUTE, QUIT_COMMAND_ROUTE, UPDATE_CHECK_ROUTE,
+                                        ONBOARDING_ROUTE, QUIT_COMMAND_ROUTE, UPDATE_CHECK_ROUTE, WINDOW_COMMAND_ROUTE,
                                         ROUTE as DICTATION_COMMAND, authorized as authorized_command)
 
 OPEN_WORKSPACE = """
@@ -84,7 +85,8 @@ class WorkspaceAccess:
             return True
         if self.shared_state is None:
             if path in (DICTATION_COMMAND, MEETING_TRASH_ROUTE, MEETING_COMMAND_ROUTE,
-                        ANNOTATION_COMMAND_ROUTE, ONBOARDING_ROUTE, UPDATE_CHECK_ROUTE, LOGIN_COMMAND_ROUTE, QUIT_COMMAND_ROUTE):
+                        ANNOTATION_COMMAND_ROUTE, ONBOARDING_ROUTE, UPDATE_CHECK_ROUTE, LOGIN_COMMAND_ROUTE,
+                        QUIT_COMMAND_ROUTE, WINDOW_COMMAND_ROUTE):
                 return (path == DICTATION_COMMAND and request.method == "GET") or (request.method == "POST" and authorized_command(
                     getattr(request.app.state, "windows_dictation_control", None), request.headers.get("authorization", ""),
                 ))
@@ -119,6 +121,7 @@ def configure_workspace(app, record, origin):
     record["workspaceKey"] = key
     record["workspaceDesktopKey"] = desktop_key
     app.state.portable_workspace = True
+    app.state.portable_window_changed = asyncio.Event()
     app.state.sdk = record
     if os.environ.get(STARTUP_ENV) and (tray := os.environ.get("JARO_DESKTOP_TRAY")):
         app.state.workspace_startup_receipt = Path(tray) / WORKSPACE_CONNECTED

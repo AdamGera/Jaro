@@ -44,8 +44,7 @@ from session_store import MissingSession, SessionStore
 
 CONTROL_LIMIT = 4 * 1024 * 1024
 MACOS_ONLY_COMMANDS = frozenset({
-    "window", "settings",
-    "update-channel",
+    "settings", "update-channel",
 })
 
 
@@ -706,7 +705,7 @@ def build_parser():
     for command in (quit_app, restart):
         command.add_argument("--force", action="store_true", help="Stop active captures and finish saving before closing (macOS).")
 
-    window = actions.add_parser("window", help="Show or hide the running app's workspace (macOS).")
+    window = actions.add_parser("window", help="Show or hide the running app's workspace.")
     window_actions = window.add_subparsers(dest="action", required=True)
     show_window = window_actions.add_parser("show", parents=[json_parent])
     show_window.add_argument("pane", nargs="?", default="settings",
@@ -1159,7 +1158,11 @@ def main():
             return
         if args.command == "window":
             options = {"pane": args.pane} if args.action == "show" else {}
-            print(json.dumps(desktop(root, "window-" + args.action, **options), sort_keys=True))
+            if sys.platform in ("win32", "linux"):
+                value = _portable_commands().dispatch_window(root, args.action, **options)
+            else:
+                value = desktop(root, "window-" + args.action, **options)
+            print(json.dumps(value, sort_keys=True))
             return
         if args.command == "vocabulary":
             run_vocabulary(root, args)

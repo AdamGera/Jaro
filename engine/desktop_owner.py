@@ -1,10 +1,46 @@
 """The portable desktop's per-library ownership lock."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import errno
 import os
 import stat
+import tempfile
 import time
+
+
+def replace_private(path, value):
+    fd, temporary = tempfile.mkstemp(prefix=".new-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(value)
+        os.replace(temporary, path)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary)
+
+
+def read_private(path, size):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Invalid desktop activation record.")
+        return file.read(size + 1)
+
+
+def allow_foreground(pid_file):
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        value = read_private(pid_file, 10)
+        if not value.isdigit() or not 0 < (pid := int(value)) < 0xFFFFFFFF:
+            return False
+        allow = ctypes.WinDLL("user32").AllowSetForegroundWindow
+        allow.argtypes = [wintypes.DWORD]
+        allow.restype = wintypes.BOOL
+        return bool(allow(pid))
+    except OSError:
+        return False
 
 
 @contextmanager

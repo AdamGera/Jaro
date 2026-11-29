@@ -309,8 +309,6 @@ jardctl quit
 
 `quit --force` and `restart --force` stop active captures first. Saved recordings and meetings continue processing locally. Jard finishes saving screen annotations and discards unfinished shortcut and SDK takes. Verified updates still wait for the shared engine to be idle.
 
-Use `jardctl window show [pane]` to bring the workspace forward. The default pane is General Settings. You can also choose `home`, `dictation`, `history`, `output`, `meetings`, or `annotate`. While the active session is busy, Jaro opens the requested pane when it can navigate. `jardctl window hide` hides the workspace and keeps the app and any active capture running.
-
 Run `jardctl onboarding reset` or choose **Replay setup** on the Dictation page to start the tour again. It checks the current microphone access, model, and shortcut. The macOS tour also checks Accessibility, and the Linux tour can guide you through keyboard and clipboard approval on Wayland. Finish any active recording before replaying. `jardctl setup` also opens the tour.
 
 With Jard running, `settings` shows the available dictation preferences and changes them immediately. `settings apply` also works when Jard is closed, and the changes take effect on the next launch. An `apply` document is a JSON object keyed by setting name. A bad key or value leaves the entire batch unapplied. Shortcut labels are read-only. Change the shortcut itself through Dictation settings. `launch-at-login` reads or sets macOS Launch at Login, and `check-for-updates` asks the desktop updater to check now.
@@ -329,3 +327,7 @@ jardctl check-for-updates
 With Jaro running, use `jardctl history clear --yes` to delete every retained dictation and reset Paste Last. To get the number removed as JSON, run `jardctl history clear --yes --json`. Saving a new dictation after clearing follows the current retention setting. History reads use the running app when available and work offline from the saved preference file.
 
 `--grep` matches literal text in the original or final transcript. `--search` ranks both versions and returns each dictation once. Quoted phrases match consecutive words by their stems. A result snippet can show the matching excerpt from either version. `--raw` includes the full original transcript. A date in `--until` includes that entire local day. `history` with just the original `--query` and `--offset` options still returns the 15-entry JSON page.
+
+## Show or hide the desktop workspace with jardctl
+
+On macOS, Windows, and Linux, use `jardctl window show [pane]` to open the workspace for a running Jaro instance. The default pane is General Settings. You can also choose `home`, `dictation`, `history`, `output`, `meetings`, `meeting-library`, or `annotate`. While the active session is busy, Jaro opens the requested pane when it can navigate. `jardctl window hide` hides the workspace and keeps the app and any active capture running.

@@ -45,7 +45,7 @@ positional arguments:
     start               Open Jaro if it is closed.
     quit                Close the running desktop app.
     restart             Reopen the running desktop app at the same path.
-    window              Show or hide the running app's workspace (macOS).
+    window              Show or hide the running app's workspace.
     settings            Read or atomically change running desktop preferences
                         (macOS).
     transforms          Create or check a local transformation configuration.

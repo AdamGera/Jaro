@@ -20,6 +20,7 @@ ONBOARDING_ROUTE = "/api/portable/onboarding/command"
 UPDATE_CHECK_ROUTE = "/api/portable/updates/command/check"
 LOGIN_COMMAND_ROUTE = "/api/portable/login-item/command"
 QUIT_COMMAND_ROUTE = "/api/portable/workspace/command/quit"
+WINDOW_COMMAND_ROUTE = "/api/portable/workspace/command/window"
 REGISTRY = r"Software\Jaro\Dictation"
 
 
@@ -105,6 +106,14 @@ def dispatch_login(root, enabled=None):
 
 def dispatch_quit(root):
     return request_command(root, QUIT_COMMAND_ROUTE, {}, timeout=12)
+
+
+def dispatch_window(root, action, pane=None):
+    if action == "show" and os.name == "nt":
+        from desktop_owner import allow_foreground
+
+        allow_foreground(root / ".desktop-instance" / "window-pid")
+    return request_command(root, WINDOW_COMMAND_ROUTE, {"action": action, "pane": pane}, timeout=5)
 
 
 def request_command(root, route, payload, *, timeout, limit=1024 * 1024):

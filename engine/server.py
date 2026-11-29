@@ -908,7 +908,8 @@ async def lifespan(app: FastAPI):
                                                     onboarding=lambda: run_linux_onboarding_command(state),
                                                     update_check=lambda: run_linux_update_check(state),
                                                     login=lambda enabled: run_linux_login_command(state, enabled),
-                                                    quit_workspace=lambda: run_linux_quit_command(state))
+                                                    quit_workspace=lambda: run_linux_quit_command(state),
+                                                    window_command=lambda payload: run_linux_window_command(state, payload))
                     if dictation and dictation.platform == "wayland":
                         await dictation.restore_command_preference(command_prefix(root), root)
                 except OSError:
@@ -1249,6 +1250,7 @@ async def connect_browser(key: UUID, request: Request):
         onboarding = getattr(state, "portable_onboarding", None) if desktop else None
         last_onboarding = object()
         sent_quit = None
+        sent_navigation = None
         with state.leases.browser_connection(str(key), desktop=desktop) as connection:
             while not state.draining:
                 updated = updater.changed if updater else state.leases.closing
@@ -1259,6 +1261,7 @@ async def connect_browser(key: UUID, request: Request):
                         receipt.touch(mode=0o600)
                         state.workspace_startup_receipt = None
                 onboarding_changed = onboarding.changed if onboarding else None
+                window_changed = getattr(state, "portable_window_changed", None) if desktop else None
                 if desktop and (pending := state.leases.quit_request):
                     token, owner, _ = pending
                     if owner == connection and token != sent_quit:
@@ -1267,6 +1270,10 @@ async def connect_browser(key: UUID, request: Request):
                 if onboarding and onboarding.id != last_onboarding:
                     last_onboarding = onboarding.id
                     yield f"event: onboarding\ndata: {json.dumps({'id': last_onboarding})}\n\n"
+                if desktop and (navigation := getattr(state, "portable_window_navigation", None)):
+                    if navigation["id"] != sent_navigation:
+                        sent_navigation = navigation["id"]
+                        yield f"event: window-navigation\ndata: {json.dumps(navigation)}\n\n"
                 now = time.monotonic()
                 if status != previous:
                     previous = status
@@ -1278,7 +1285,7 @@ async def connect_browser(key: UUID, request: Request):
                 # While an update is ready, refresh the restart guard as the
                 # recording, model, and library jobs finish independently.
                 delay = min(.5 if status and status.get("staged") else 20, max(.01, next_ping - time.monotonic()))
-                notifications = [event for event in (updated, onboarding_changed, quit_changed) if event is not None]
+                notifications = [event for event in (updated, onboarding_changed, quit_changed, window_changed) if event is not None]
                 if len(notifications) == 1:
                     with suppress(TimeoutError):
                         await asyncio.wait_for(updated.wait(), timeout=delay)
@@ -4358,6 +4365,65 @@ def windows_desktop_command_state(request):
     if request.headers.get("origin") != URL:
         raise HTTPException(403, "Open Jaro from its local launcher.")
     return state
+
+
+class PortableWindowCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["show", "hide"]
+    pane: Literal["settings", "general", "dictation", "history", "output", "meetings", "meeting-library", "annotate", "home"] | None = None
+
+
+def run_portable_window_command(state, command):
+    from desktop_owner import replace_private
+    from linux_direct import WINDOW_REQUEST
+
+    tray = os.environ.get("JARO_DESKTOP_TRAY")
+    if not getattr(state, "portable_workspace", False) or not tray or not Path(tray).is_absolute():
+        raise HTTPException(404, "Open Jaro’s desktop app to use this command.")
+    if state.draining:
+        raise HTTPException(409, "Jaro is preparing to close.")
+    if command.action == "hide" and command.pane is not None:
+        raise HTTPException(422, "Choose a pane with window show.")
+    try:
+        replace_private(Path(tray) / WINDOW_REQUEST, command.action.encode("ascii"))
+    except OSError as error:
+        raise HTTPException(503, "The running Jaro desktop could not accept the window command.") from error
+    if command.action == "show":
+        pane = command.pane or "settings"
+        state.portable_window_navigation = {"id": str(uuid4()), "pane": pane}
+        changed = getattr(state, "portable_window_changed", None)
+        state.portable_window_changed = asyncio.Event()
+        if changed is not None:
+            changed.set()
+        return {"status": "showing", "pane": pane}
+    return {"status": "hiding"}
+
+
+@app.post(windows_dictation_commands.WINDOW_COMMAND_ROUTE)
+async def windows_window_command(request: Request, command: PortableWindowCommand):
+    return run_portable_window_command(windows_desktop_command_state(request), command)
+
+
+async def run_linux_window_command(state, payload):
+    from portable_capture import CaptureError
+
+    try:
+        return run_portable_window_command(state, PortableWindowCommand.model_validate(payload))
+    except ValidationError as error:
+        raise CaptureError("Choose window show with a named pane, or window hide.") from error
+    except HTTPException as error:
+        raise CaptureError(error.detail) from error
+
+
+@app.post("/api/portable/workspace/window-navigation/{identifier}", status_code=204)
+async def acknowledge_window_navigation(request: Request, identifier: UUID):
+    if request.headers.get("origin") != URL or not getattr(request.state, "portable_desktop", False):
+        raise HTTPException(403, "Open the Jaro desktop workspace to acknowledge navigation.")
+    state = request.app.state
+    if (navigation := getattr(state, "portable_window_navigation", None)) and navigation["id"] == str(identifier):
+        state.portable_window_navigation = None
+    return Response(status_code=204)
 
 
 @app.post(windows_dictation_commands.ONBOARDING_ROUTE)

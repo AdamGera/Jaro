@@ -842,6 +842,56 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(ValueError):
                     await asyncio.to_thread(dispatch_meeting_trash, root, "latest")
 
+    async def test_window_navigation_is_delivered_and_acknowledged_by_the_desktop_owner(self):
+        from engine_lifecycle import ClientLeases
+        from linux_direct import WINDOW_REQUEST
+        from server import acknowledge_window_navigation, connect_browser, windows_window_command
+        from windows_dictation_commands import WINDOW_COMMAND_ROUTE
+
+        origin = "http://127.0.0.1:43211"
+        app = FastAPI()
+        record = {"port": 43211, "token": "a" * 64}
+        configure_workspace(app, record, origin)
+        app.state.leases = ClientLeases()
+        app.state.draining = False
+        app.state.windows_dictation_control = {"token": "b" * 64}
+        app.post(WINDOW_COMMAND_ROUTE)(windows_window_command)
+        ack = "/api/portable/workspace/window-navigation/"
+        app.post(ack + "{identifier}")(acknowledge_window_navigation)
+        headers = {"Origin": origin}
+        owned = {**headers, "Authorization": "Bearer " + "b" * 64}
+        desktop_request = SimpleNamespace(app=app, state=SimpleNamespace(portable_desktop=True), headers=headers)
+        stream = (await connect_browser(uuid4(), desktop_request)).body_iterator
+        with TemporaryDirectory() as directory, patch("server.URL", origin), patch.dict(os.environ, {"JARO_DESKTOP_TRAY": directory}):
+            launcher_request = Path(directory) / WINDOW_REQUEST
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+                try:
+                    self.assertTrue((await anext(stream)).startswith(":"))
+                    payload = {"action": "show", "pane": "output"}
+                    self.assertEqual((await client.post(WINDOW_COMMAND_ROUTE, headers=headers, json=payload)).status_code, 403)
+                    self.assertEqual((await client.post(WINDOW_COMMAND_ROUTE, headers=owned, json={**payload, "pane": "missing"})).status_code, 422)
+                    self.assertFalse(launcher_request.exists())
+
+                    waiting = asyncio.create_task(anext(stream))
+                    await asyncio.sleep(0)
+                    self.assertEqual((await client.post(WINDOW_COMMAND_ROUTE, headers=owned, json=payload)).json(),
+                                     {"status": "showing", "pane": "output"})
+                    self.assertEqual(launcher_request.read_bytes(), b"show")
+                    update = await asyncio.wait_for(waiting, 1)
+                    self.assertTrue(update.startswith("event: window-navigation\n"))
+                    navigation = json.loads(update.splitlines()[1].removeprefix("data: "))
+                    self.assertEqual(navigation["pane"], "output")
+
+                    for key, status in (("workspaceKey", 403), ("workspaceDesktopKey", 204)):
+                        await client.post(BOOTSTRAP, headers={**headers, "X-Jaro-Workspace-Key": record[key]})
+                        self.assertEqual((await client.post(ack + navigation["id"], headers=headers)).status_code, status)
+                    self.assertIsNone(app.state.portable_window_navigation)
+                    self.assertEqual((await client.post(WINDOW_COMMAND_ROUTE, headers=owned, json={"action": "hide"})).json(),
+                                     {"status": "hiding"})
+                    self.assertEqual(launcher_request.read_bytes(), b"hide")
+                finally:
+                    await stream.aclose()
+
     async def test_windows_meeting_commands_require_the_owner_credential(self):
         from server import windows_meeting_command
         from windows_dictation_commands import MEETING_COMMAND_ROUTE

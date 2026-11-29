@@ -289,12 +289,23 @@ class CliAndMcpTests(unittest.TestCase):
         # macOS-only commands exit cleanly with a clear error on Linux instead of crashing
         errors = io.StringIO()
         with patch.object(jardctl.sys, "platform", "linux"), \
-                patch("sys.argv", ["jardctl", "window", "show"]), \
+                patch("sys.argv", ["jardctl", "settings", "list"]), \
                 patch("sys.stderr", errors):
             with self.assertRaises(SystemExit) as failure:
                 jardctl.main()
         self.assertEqual(failure.exception.code, 2)
         self.assertIn("macOS", errors.getvalue())
+
+    def test_portable_window_commands_use_the_platform_transport(self):
+        for platform, module in (("linux", "wayland_dictation_commands"), ("win32", "windows_dictation_commands")):
+            for args, options in ((["show", "meeting-library"], {"pane": "meeting-library"}), (["hide"], {})):
+                with (self.subTest(platform=platform, args=args), patch.object(jardctl.sys, "platform", platform),
+                      patch.object(jardctl, "library_path", return_value=self.library_root),
+                      patch(f"{module}.dispatch_window", return_value={"status": "accepted"}) as dispatch,
+                      patch("sys.argv", ["jardctl", "window", *args]), patch("sys.stdout", io.StringIO()) as stdout):
+                    jardctl.main()
+                    dispatch.assert_called_once_with(self.library_root, args[0], **options)
+                    self.assertEqual(json.loads(stdout.getvalue()), {"status": "accepted"})
 
     def test_portable_start_uses_the_installed_launcher_and_an_authenticated_library(self):
         launcher = self.root / "jaro"

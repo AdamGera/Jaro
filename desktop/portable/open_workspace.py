@@ -19,8 +19,9 @@ sys.path[:0] = [str(HERE), str(ROOT / "engine")]
 
 from sdk_embedded import owned_service, verify_service
 from engine_paths import library_path
-from linux_direct import APP_ID, STARTUP_ENV, STARTUP_RECEIPT, WINDOW_STARTUP_SECONDS, WORKSPACE_CONNECTED
-from desktop_instance import STARTUP_VARIABLES, claim_desktop, replace_private, startup_environment
+from linux_direct import APP_ID, STARTUP_ENV, STARTUP_RECEIPT, WINDOW_REQUEST, WINDOW_STARTUP_SECONDS, WORKSPACE_CONNECTED
+from desktop_instance import STARTUP_VARIABLES, claim_desktop, startup_environment
+from desktop_owner import read_private, replace_private
 
 
 def desktop_argument(value):
@@ -153,10 +154,24 @@ def run_workspace(instance, host, command, environment, *, background):
             return run_desktop(instance, host, record, engine, tray, background=background)
 
 
-def take_open(instance, tray):
+def take_open(instance, tray, *, window_available=False):
     activation = instance.take_activation()
     if activation is not None:
         return activation
+    claimed = tray / (WINDOW_REQUEST + ".received")
+    try:
+        (tray / WINDOW_REQUEST).replace(claimed)
+    except FileNotFoundError:
+        pass
+    else:
+        try:
+            action = read_private(claimed, 4)
+        finally:
+            claimed.unlink(missing_ok=True)
+        if action == b"show":
+            return b""
+        if action == b"hide" and window_available:
+            return b"\0\0"  # The command tag is removed before forwarding to the host.
     try:
         (tray / "open").unlink()
     except FileNotFoundError:
@@ -246,7 +261,7 @@ def run_window(instance, host, engine, tray, environment, *, update_startup=None
                         update_startup = None
                     elif time.monotonic() >= startup_deadline:
                         return 1
-                if forwarding and not pending and (activation := take_open(instance, tray)) is not None:
+                if forwarding and not pending and (activation := take_open(instance, tray, window_available=True)) is not None:
                     pending = activation[1:] + b"\n"
                 if pending:
                     with suppress(OSError):

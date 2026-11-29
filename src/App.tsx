@@ -252,6 +252,9 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
       connection?.close()
       connection = new EventSource(endpoint + "/stream")
       if (portableDesktop) connection.addEventListener("quit", event => void finishPortableQuit(event))
+      if (portableDesktop) connection.addEventListener("window-navigation", event => {
+        window.dispatchEvent(new CustomEvent("native-sdk:jard-window-navigation", { detail: JSON.parse(event.data) }))
+      })
       if (portableUpdates) connection.addEventListener("update", event => {
         window.dispatchEvent(new CustomEvent("native-sdk:jard-update", { detail: JSON.parse(event.data) }))
       })
@@ -1183,8 +1186,8 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
           {modelSetup?.additional && <PortableModelSetup setup={modelSetup} onStarted={() => setModelStatusRequest(value => value + 1)} />}
           {portableAgentSetup && <AgentSetupSettings />}
         </div>,
-        dictation: hasPortableDictation ? visible => <PortableDictationSettings visible={visible}
-          disabled={updateBusy} languages={languageOptions} /> : undefined,
+        dictation: hasPortableDictation ? (visible, outputRequest) => <PortableDictationSettings visible={visible}
+          disabled={updateBusy} languages={languageOptions} outputRequest={outputRequest} /> : undefined,
         meetings: meetingControls ? <PortableMeetingSettings controls={meetingControls} calls={calls} /> : undefined,
         annotate: hasDesktopAnnotationSettings ? <DesktopAnnotationSettings busy={updateBusy} /> : undefined,
       } : undefined}

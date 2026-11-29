@@ -458,6 +458,7 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
         with TemporaryDirectory() as directory:
             tray = Path(directory)
             (tray / "open").touch()
+            (tray / linux_direct.WINDOW_REQUEST).write_bytes(b"hide")
             activations = iter([b"+startup-token"])
             instance = SimpleNamespace(pid=tray / "instance-pid", set_window=Mock(),
                                        take_activation=lambda: next(activations, None))
@@ -466,6 +467,7 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                        "timer = Timer(5, lambda: os._exit(2))\n"
                        "timer.daemon = True\ntimer.start()\n"
                        "assert sys.stdin.buffer.readline() == b'startup-token\\n'\n"
+                       "assert sys.stdin.buffer.readline() == b'\\0\\n'\n"
                        "assert sys.stdin.buffer.readline() == b'\\n'\n")
 
             def start(_args, **options):
@@ -475,6 +477,7 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(run_window(instance, "host", engine, tray, dict(os.environ)), 0)
             instance.set_window.assert_called_once()
             self.assertFalse((tray / "open").exists())
+            self.assertFalse((tray / linux_direct.WINDOW_REQUEST).exists())
             self.assertFalse((tray / "window-pid").exists())
 
     def test_windows_webview_profile_stays_with_the_library_across_versions(self):

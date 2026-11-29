@@ -240,7 +240,7 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
     return () => cancelAnimationFrame(frame)
   }, [openUpdateSettings, busy, deleting, openPane, onUpdateSettingsOpened])
   useEffect(() => {
-    if (!native) return
+    if (!native && !document.documentElement.hasAttribute("data-jaro-desktop-client")) return
     let active = true
     let receivedEvent = false
     function receive(event: WindowEventMap["native-sdk:jard-window-navigation"]) {
@@ -248,7 +248,7 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
       setWindowNavigation(event.detail)
     }
     window.addEventListener("native-sdk:jard-window-navigation", receive)
-    void native.request("windowNavigation").then(snapshot => {
+    void native?.request("windowNavigation").then(snapshot => {
       if (active && !receivedEvent && snapshot?.navigation) setWindowNavigation(snapshot.navigation)
     }).catch(() => { /* Older desktop hosts have no window navigation. */ })
     return () => {
@@ -261,6 +261,9 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
         handledNavigation.current === windowNavigation.id) return
     const frame = requestAnimationFrame(() => {
       handledNavigation.current = windowNavigation.id
+      if (!native) {
+        void fetch(`/api/portable/workspace/window-navigation/${windowNavigation.id}`, { method: "POST" }).catch(() => {})
+      }
       try {
         if (sessionStorage.getItem("jard.windowNavigation") === windowNavigation.id) return
         sessionStorage.setItem("jard.windowNavigation", windowNavigation.id)
@@ -289,7 +292,7 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
       }
     })
     return () => cancelAnimationFrame(frame)
-  }, [windowNavigation, busy, deleting, openPane, onOpenVocabulary])
+  }, [windowNavigation, busy, deleting, openPane, onOpenVocabulary, native])
   useEffect(() => {
     if (!pane) return
     paneTitle.current?.focus({ preventScroll: true })
