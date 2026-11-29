@@ -149,6 +149,62 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(windows_path.read_bytes(), still)
             self.assertNotIn(windows_path, paths)
 
+    async def test_portable_reveal_uses_the_primary_recording_and_requires_the_desktop(self):
+        from server import reveal_portable_session_media
+
+        origin = "http://127.0.0.1:43722"
+        headers = {"Origin": origin}
+        record = {"port": 43722}
+        app = FastAPI()
+        configure_workspace(app, record, origin)
+        app.post("/api/portable/sessions/{key}/reveal")(reveal_portable_session_media)
+        with TemporaryDirectory() as directory, patch("server.URL", origin):
+            root = Path(directory)
+            app.state.library = library = SessionStore(root / "library")
+            combined = root / "combined.wav"
+            combined.write_bytes(b"both tracks")
+            tracks = {track: root / f"{track}.wav" for track in ("mic", "system")}
+            for track, path in tracks.items():
+                path.write_text(track)
+            options = {"recording": True, "diarization": False, "languageHints": ["en"]}
+            ordinary = root / "ordinary.wav"
+            ordinary.write_bytes(b"single input")
+            ordinary_id, ordinary_path = library.create(ordinary, "Ordinary session", "audio/wav", options, 2)
+            meeting_id, meeting_path = library.create(combined, "Mixed meeting", "audio/wav",
+                                                      {**options, "meeting": True}, 2, tracks=tracks)
+            endpoint = f"/api/portable/sessions/{meeting_id}/reveal"
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+                async def authorize(name):
+                    (await client.post(BOOTSTRAP, headers={**headers, "X-Jaro-Workspace-Key": record[name]})).raise_for_status()
+
+                with patch("desktop_file_dialog.reveal_file", new_callable=AsyncMock) as opener:
+                    await authorize("workspaceKey")
+                    self.assertEqual((await client.post(endpoint, headers=headers)).status_code, 403)
+                    await authorize("workspaceDesktopKey")
+                    self.assertEqual((await client.post(endpoint)).status_code, 403)
+                    opener.assert_not_awaited()
+
+                    self.assertEqual((await client.post(endpoint, headers=headers)).status_code, 204)
+                    opener.assert_awaited_once_with(meeting_path)
+                    self.assertEqual(meeting_path.read_bytes(), b"both tracks")
+                    self.assertEqual((await client.post(
+                        f"/api/portable/sessions/{ordinary_id}/reveal", headers=headers,
+                    )).status_code, 204)
+                    opener.assert_awaited_with(ordinary_path)
+
+                    opener.reset_mock()
+                    meeting_path.unlink()
+                    self.assertTrue((meeting_path.parent / "mic.wav").is_file())
+                    response = await client.post(endpoint, headers=headers)
+                    self.assertEqual((response.status_code, response.json()["detail"]),
+                                     (404, "The recording file is no longer available."))
+                    opener.assert_not_awaited()
+
+                    opener.side_effect = OSError("File manager unavailable")
+                    response = await client.post(f"/api/portable/sessions/{ordinary_id}/reveal", headers=headers)
+                    self.assertEqual((response.status_code, response.json()["detail"]),
+                                     (503, "Could not show the recording in its folder."))
+
     async def test_annotation_row_actions_use_the_saved_session_and_desktop_identity(self):
         from annotation_assets import staged_annotation_paths
         from server import annotation_clipboard, delete_annotation, reveal_portable_annotation

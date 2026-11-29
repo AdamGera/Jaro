@@ -2,8 +2,8 @@ import { useInterfaceLanguage } from "@/interface-language"
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { AlertDialog, Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import { ArrowLeft, ChevronDown, Ellipsis, FileAudio2, House, Mic, PanelLeft, Search, Settings, Trash2, UsersRound } from "lucide-react"
-import type { DesktopBridge, WindowNavigation } from "@/desktop"
-import { canRevealPortableAnnotation, copySavedAnnotation, revealSavedAnnotation } from "@/desktop-annotation"
+import { canRevealPortableFile, type DesktopBridge, type WindowNavigation } from "@/desktop"
+import { copySavedAnnotation, revealSavedAnnotation } from "@/desktop-annotation"
 import { readSession, type SavedSession } from "@/audio"
 import { useSessionList, type SessionSummary } from "@/session-list"
 import { flushWorkspaceDrafts, hasSessionDrafts, readWorkspacePreference, writeWorkspacePreference } from "@/workspace-drafts"
@@ -79,7 +79,7 @@ function AnnotationRowActions({ name, disabled, pending, native, onCopy, onRevea
           confirming.current = false
         }}>
         <DropdownMenu.Item disabled={pending} onSelect={onCopy}>{t("Copy for Agent")}</DropdownMenu.Item>
-        {(native || canRevealPortableAnnotation) && <DropdownMenu.Item disabled={pending} onSelect={onReveal}>
+        {(native || canRevealPortableFile) && <DropdownMenu.Item disabled={pending} onSelect={onReveal}>
           {t(native ? "Show in Finder" : "Show in folder")}
         </DropdownMenu.Item>}
         <DropdownMenu.Separator />

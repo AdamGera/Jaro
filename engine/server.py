@@ -2472,6 +2472,29 @@ def session_audio(request: Request, key: UUID, track: Literal["mic", "system"] |
     return FileResponse(path, media_type=mime, headers=PRIVATE_MEDIA_HEADERS)
 
 
+@app.post("/api/portable/sessions/{key}/reveal", status_code=204)
+async def reveal_portable_session_media(request: Request, key: UUID):
+    if request.headers.get("origin") != URL or not getattr(request.state, "portable_desktop", False):
+        raise HTTPException(403, "Show the recording from Jaro’s desktop workspace.")
+    from desktop_file_dialog import reveal_file
+
+    def saved_media():
+        path, _ = request.app.state.library.media(str(key))
+        if path.parent.is_symlink() or path.parent.is_junction():
+            raise MissingSession(key)
+        return path
+
+    try:
+        await reveal_file(await run_in_threadpool(saved_media))
+    except MissingSession as error:
+        raise HTTPException(404, "The recording file is no longer available.") from error
+    except annotation_storage.Unavailable:
+        raise
+    except OSError as error:
+        raise HTTPException(503, "Could not show the recording in its folder.") from error
+    return Response(status_code=204)
+
+
 @app.get("/api/sessions/{key}/annotation/{kind}")
 def session_annotation_asset(request: Request, key: UUID, kind: str):
     path, mime = request.app.state.library.annotation_asset(str(key), kind)

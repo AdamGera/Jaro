@@ -414,6 +414,17 @@ export function desktopBridge() {
   return typeof window.jardDesktop?.request === "function" ? window.jardDesktop : undefined
 }
 
+export const canRevealPortableFile = document.documentElement.hasAttribute("data-jaro-portable-workspace")
+  && document.documentElement.hasAttribute("data-jaro-desktop-client")
+
+export async function revealPortableFile(collection: "sessions" | "annotations", id: string, failureMessage: string) {
+  const response = await fetch(`/api/portable/${collection}/${encodeURIComponent(id)}/reveal`, { method: "POST" })
+  if (!response.ok) {
+    const body = await response.json().catch(() => null)
+    throw new Error(typeof body?.detail === "string" ? body.detail : failureMessage)
+  }
+}
+
 export function savedRecordingMode(): RecordingMode {
   try {
     const value = localStorage.getItem("jard.recordingMode")

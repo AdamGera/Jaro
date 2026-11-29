@@ -3,7 +3,7 @@ import { useState } from "react"
 import { Check, Download, FileAudio, FileJson, FileVideo, Mic } from "lucide-react"
 import { AlertDialog, DropdownMenu } from "radix-ui"
 
-import { desktopBridge } from "@/desktop"
+import { canRevealPortableFile, desktopBridge, revealPortableFile } from "@/desktop"
 import { copySavedMeetingTranscript } from "@/desktop-meeting"
 import { isSettledMeeting, type SavedSession, type Transcript } from "@/audio"
 import { Button } from "@/components/ui/button"
@@ -79,12 +79,15 @@ export function Downloads({ item, compact = false, onAudioRemoved }: {
   const isVideo = !!item.saved?.annotation && !item.saved.annotation.missingVideo
   const tracks = item.saved?.recordingTracks
   const hasCombinedAudio = !!tracks?.mic && !!tracks.system
-  const revealLabel = t(isVideo ? "Show video in Finder" : hasCombinedAudio ? "Show combined audio in Finder" : "Show audio in Finder")
-  const mediaLabel = bridge ? revealLabel : t(isVideo ? "Download video" : "Download audio")
+  const canReveal = !!bridge || (!!item.saved && canRevealPortableFile)
+  const revealLabel = bridge
+    ? t(isVideo ? "Show video in Finder" : hasCombinedAudio ? "Show combined audio in Finder" : "Show audio in Finder")
+    : t(isVideo ? "Show video in folder" : hasCombinedAudio ? "Show combined audio in folder" : "Show audio in folder")
+  const mediaLabel = canReveal ? revealLabel : t(isVideo ? "Download video" : "Download audio")
   const MediaIcon = isVideo ? FileVideo : FileAudio
   const sessionId = item.id
   const settledMeeting = isSettledMeeting(item.saved)
-  const revealRecording = settledMeeting && !!item.audioUrl && !!bridge
+  const revealRecording = settledMeeting && !!item.audioUrl && canReveal
   const removeRecording = settledMeeting && item.saved?.status === "complete" && !!item.audioUrl && !!onAudioRemoved
   async function exportSaved(kind: "json" | typeof meetingFormats[number][0]) {
     setExportError("")
@@ -96,12 +99,14 @@ export function Downloads({ item, compact = false, onAudioRemoved }: {
   }
 
   async function revealMedia() {
-    if (!bridge) return
+    if (!canReveal) return
+    const failure = t(bridge ? "Could not show the recording in Finder." : "Could not show the recording in its folder.")
     setExportError("")
     try {
-      await bridge.request("revealSessionMedia", { id: sessionId })
+      if (bridge) await bridge.request("revealSessionMedia", { id: sessionId })
+      else await revealPortableFile("sessions", sessionId, failure)
     } catch (error) {
-      setExportError(error instanceof Error ? error.message : t("Could not show the recording in Finder."))
+      setExportError(error instanceof Error ? error.message : failure)
     }
   }
 
@@ -121,7 +126,7 @@ export function Downloads({ item, compact = false, onAudioRemoved }: {
   }
 
   async function revealFiles() {
-    if (!bridge) return
+    if (!bridge) return revealMedia()
     setExportError("")
     try {
       await bridge.request("meetingExports", { action: "revealFiles", id: sessionId })
@@ -147,7 +152,7 @@ export function Downloads({ item, compact = false, onAudioRemoved }: {
       {!compact && <><span className="download-source" aria-hidden="true">{item.recording ? <Mic /> : <FileAudio />}</span>
       <span className="download-name" title={item.audioName || item.name} dir="auto">{item.audioName || item.name}</span></>}
       <div className="download-actions">
-        {bridge && item.audioUrl ? <ActionTooltip label={mediaLabel}>
+        {canReveal && item.audioUrl ? <ActionTooltip label={mediaLabel}>
           <Button variant="ghost" size="icon-sm" aria-label={`${mediaLabel} for ${item.name}`}
             onClick={() => void revealMedia()}><MediaIcon /></Button>
         </ActionTooltip> : item.audioUrl ? <ActionTooltip label={mediaLabel}>
