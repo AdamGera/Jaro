@@ -205,6 +205,49 @@ class MacBridgeLiveToggleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(take.state["meetingTurns"]), 1)
             self.assertTrue(any(args == ("preview",) for args, _ in emitted))
 
+    async def test_empty_recording_distinguishes_stop_from_capture_failure(self):
+        stopped = {"event": "finished", "reason": "Stopped"}
+        missing = "No audio was captured. Check the selected source and its macOS permission."
+        denied = "Microphone access is required."
+        cases = [
+            ([{"event": "openingAbandoned"}], "cancelled", {}),
+            ([stopped], "cancelled", {}),
+            ([], "error", {"message": missing}),
+            ([{"event": "error", "message": denied, "permission": "mic"}],
+             "error", {"message": denied, "permission": "mic"}),
+            ([{"event": "error", "message": "Stopped", "permission": "system"}],
+             "error", {"message": missing, "permission": "system"}),
+        ]
+        for received, event, fields in cases:
+            with self.subTest(received=received), TemporaryDirectory() as temp:
+                folder = Path(temp)
+                bridge = mac_bridge.MacBridge(folder, SimpleNamespace())
+                bridge.api = AsyncMock()
+                bridge.submit = AsyncMock()
+                bridge.live_preview = AsyncMock()
+                bridge.reconcile_warm = AsyncMock()
+                meeting = str(uuid4())
+                path = folder / "capture.wav"
+                path.write_bytes(bytes(44))
+                with (folder / "capture.recording").open("w+b") as marker:
+                    events = asyncio.Queue()
+                    for message in [*received, {"event": "takeEnded"}]:
+                        events.put_nowait(message)
+                    take = mac_bridge.Capture(
+                        child=SimpleNamespace(returncode=0), stage={"id": meeting, "path": str(path)},
+                        marker=marker, settings={}, state={"mode": "both", "meeting": meeting, "warm": True},
+                        global_dictation=False, warm_events=events,
+                    )
+                    bridge.captures["recording"] = take
+                    with patch.object(mac_bridge, "emit") as emit, patch.object(mac_bridge, "write_event"):
+                        await bridge.record_events("recording", take)
+                    emit.assert_called_once_with(event, meeting=meeting, **fields)
+                    self.assertEqual(take.meeting_error, fields.get("message"))
+                    self.assertNotIn("recording", bridge.captures)
+                    self.assertTrue(marker.closed)
+                    bridge.api.assert_awaited_once_with("DELETE", "native/staging/" + meeting)
+                    bridge.submit.assert_not_awaited()
+
     async def test_combined_session_reports_each_missing_source_and_still_saves(self):
         with TemporaryDirectory() as temp:
             path = Path(temp) / str(uuid4())

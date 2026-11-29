@@ -1652,10 +1652,11 @@ class MacBridge:
                 notify("accepted", id=data["id"], **({"interruption": reason} if meeting and reason and reason != "Stopped" else {}))
             else:
                 await self.api("DELETE", "native/staging/" + stage["id"])
-                if reason == "Stopped" and not permission:
+                if not permission and (reason == "Stopped" or (opening_abandoned and not reason)):
                     notify("cancelled")
                 else:
-                    message = reason if reason and reason != "Stopped" else +                        "No audio was captured. Check the selected source and its macOS permission."
+                    message = (reason if reason and reason != "Stopped" else
+                               "No audio was captured. Check the selected source and its macOS permission.")
                     notify("error", message=message, **permission)
         except (httpx.HTTPError, OSError) as e:
             recoverable = {}
