@@ -18,6 +18,9 @@ import linux_direct as direct
 
 
 def build(package, output, signing_key, publisher):
+    architecture = subprocess.check_output(["dpkg-deb", "--field", package, "Architecture"], text=True).strip()
+    if architecture != "amd64":
+        raise ValueError("The signed direct-install format currently requires the Debian amd64 package.")
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".jaro-direct-", dir=output) as directory:
         work = Path(directory)

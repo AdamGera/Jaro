@@ -24,8 +24,11 @@ def model_command(action, *, all_models=False):
         return [helper, action, *([] if all_models else ["--speech-only"])]
     command = [sys.executable, str(WORKSPACE_ROOT / "desktop/build-tools/model_setup.py"), action]
     if all_models:
-        if sys.platform not in ("linux", "win32") or platform.machine().lower() not in ("x86_64", "amd64"):
-            raise RuntimeError("Use the installed macOS app or an x64 Linux or Windows workspace to set up the full local model set.")
+        machine = platform.machine().lower()
+        portable_x64 = sys.platform in ("linux", "win32") and machine in ("x86_64", "amd64")
+        linux_arm64 = sys.platform == "linux" and machine in ("aarch64", "arm64")
+        if not (portable_x64 or linux_arm64):
+            raise RuntimeError("Use an installed macOS, Linux (x64 or ARM64), or Windows (x64) workspace to set up the full local model set.")
         return [*command, "--portable"]
     return [*command, "--speech-only"]
 

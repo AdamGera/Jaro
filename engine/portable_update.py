@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import stat
@@ -55,7 +56,7 @@ def version_key(version):
     return tuple(map(int, version.split(".")))
 
 
-def release_for(data, kind):
+def release_for(data, kind, architecture="amd64"):
     tag = data.get("tag_name")
     if data.get("draft") or data.get("prerelease") or not isinstance(tag, str) or not re.fullmatch("v" + VERSION, tag):
         raise ValueError("Invalid stable release.")
@@ -79,8 +80,11 @@ def release_for(data, kind):
                 continue
             revision = 0
         elif kind in ("debian", "ubuntu"):
+            if architecture not in ("amd64", "arm64"):
+                continue
             target_suffix = r"_ubuntu24\.04" if kind == "ubuntu" else ""
-            matched = re.fullmatch(rf"jaro_{re.escape(version)}-([1-9][0-9]{{0,5}}){target_suffix}_amd64\.deb", name)
+            matched = re.fullmatch(
+                rf"jaro_{re.escape(version)}-([1-9][0-9]{{0,5}}){target_suffix}_{architecture}\.deb", name)
             if not matched:
                 continue
             revision = int(matched[1])
@@ -129,8 +133,9 @@ async def release_json(client, url):
 
 
 async def latest_release(kind):
+    architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
     async with asyncio.timeout(15), httpx.AsyncClient(timeout=10, trust_env=False) as client:
-        version, offer = release_for(await release_json(client, FEED), kind)
+        version, offer = release_for(await release_json(client, FEED), kind, architecture)
         if offer:
             return version, offer
         # A release can ship on another OS while this platform is on an earlier version.
@@ -138,7 +143,7 @@ async def latest_release(kind):
         best = None
         for item in releases:
             with suppress(ValueError, KeyError, TypeError, AttributeError):
-                candidate_version, candidate = release_for(item, kind)
+                candidate_version, candidate = release_for(item, kind, architecture)
                 if (candidate and version_key(candidate_version) <= version_key(version)
                         and (best is None or version_key(candidate_version) > version_key(best.version))):
                     best = candidate

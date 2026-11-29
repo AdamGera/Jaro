@@ -4,7 +4,7 @@ Download the matching x64 package for Debian 13 or Ubuntu 24.04 LTS from [GitHub
 
 ## Build from source
 
-Build on amd64 Ubuntu 24.04 with Python 3.12 or Debian 13 with Python 3.13. Use the target distribution’s Python and pip, Git, desktop-file-utils, pkg-config, a C compiler, GTK4 and WebKitGTK 6.0 development files, `libx11-dev`, `libxext-dev`, `libwayland-dev`, `libwayland-bin`, `libxkbcommon-dev`, `libpulse-dev`, Bun, Node 24, the Native SDK CLI 0.11.1, and Zig 0.16.0.
+Build on Ubuntu 24.04 with Python 3.12 or Debian 13 with Python 3.13. The builder produces an `amd64` or `arm64` package for the machine it runs on. Use the target distribution’s Python and pip, Git, desktop-file-utils, pkg-config, a C compiler, GTK4 and WebKitGTK 6.0 development files, `libx11-dev`, `libxext-dev`, `libwayland-dev`, `libwayland-bin`, `libxkbcommon-dev`, `libpulse-dev`, Bun, Node 24, the Native SDK CLI 0.11.1, and Zig 0.16.0.
 
 On Debian, install `libgtk4-layer-shell-dev`. On Ubuntu, install `curl`, `meson`, `ninja-build`, and `wayland-protocols`. The Ubuntu build verifies the pinned GTK4 layer-shell 1.0.4 source and bundles the compiled library for its overlay helpers. [GTK4 layer-shell source](https://github.com/wmww/gtk4-layer-shell/tree/v1.0.4)
 
@@ -19,7 +19,7 @@ python3 desktop/portable/linux/package.py \
 
 `NATIVE_SDK_PATH` points to the installed `@native-sdk/cli` package directory. The packaging step verifies the Linux CPU wheels against `requirements.txt`. Supply `--wheelhouse /path/to/wheels` for offline Python dependency installation. FFmpeg, the system Python interpreter, and the main desktop libraries come from the target distribution. The app keeps its Python dependencies separate from the user's Python installations.
 
-Install the package for your distribution with `sudo apt install ./jaro_<version>-<revision>_ubuntu24.04_amd64.deb` on Ubuntu or `sudo apt install ./jaro_<version>-<revision>_amd64.deb` on Debian. Launch Jaro from the desktop menu or run `jaro` to open guided setup. It prepares local models, helps enable the shortcut and Wayland paste access, and lets you try dictation. If you already have the pinned assets in a local cache, use `jardctl model install --all --from /path/to/model-cache` to verify and copy them offline.
+Install the package with `sudo apt install ./package.deb`. Pick the file ending in `_amd64.deb` or `_arm64.deb` to match `dpkg --print-architecture`. Ubuntu packages also include `_ubuntu24.04` in the filename. Launch Jaro from the desktop menu or run `jaro` to open guided setup. It prepares local models, helps enable the shortcut and Wayland paste access, and lets you try dictation. If you already have the pinned assets in a local cache, use `jardctl model install --all --from /path/to/model-cache` to verify and copy them offline.
 
 Choose **Settings → Dictation → Replay setup** or run `jardctl onboarding reset` while Jaro is running. The tour checks existing models, approvals, and shortcuts. You can skip practice or finish setup later.
 

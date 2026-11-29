@@ -33,8 +33,17 @@ LLAMA_ARCHIVE = {
     "sha256": "ab8343cb39e17a18f183ce0a35543a6c3dcc15fb287f55909dd182cb975e345e",
     "url": f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_BUILD}/{LLAMA_NAME}",
 }
-LLAMA_REQUIRED = ("llama-server", "libllama-server-impl.so", "libllama-common.so.1",
-                  "libllama.so.1", "libmtmd.so.1", "libggml.so.1", "libggml-base.so.1", "libggml-cpu-x64.so", "LICENSE")
+LINUX_LLAMA_COMMON = ("llama-server", "libllama-server-impl.so", "libllama-common.so.1",
+                      "libllama.so.1", "libmtmd.so.1", "libggml.so.1", "libggml-base.so.1", "LICENSE")
+LLAMA_REQUIRED = (*LINUX_LLAMA_COMMON, "libggml-cpu-x64.so")
+ARM64_LLAMA_NAME = f"llama-{LLAMA_BUILD}-bin-ubuntu-arm64.tar.gz"
+ARM64_LLAMA_ARCHIVE = {
+    "file": f"qwen/{ARM64_LLAMA_NAME}",
+    "size": 19_398_256,
+    "sha256": "58b79679075d275b5708ab5ededecae83b0d806d3678b08745bd83533be00860",
+    "url": f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_BUILD}/{ARM64_LLAMA_NAME}",
+}
+ARM64_LLAMA_REQUIRED = (*LINUX_LLAMA_COMMON, "libggml-cpu-armv8.0_1.so")
 WINDOWS_LLAMA_NAME = f"llama-{LLAMA_BUILD}-bin-win-cpu-x64.zip"
 WINDOWS_LLAMA_ARCHIVE = {
     "file": f"qwen/{WINDOWS_LLAMA_NAME}",
@@ -56,18 +65,34 @@ def model_directory(speech_only, portable=False):
     return Path(alternate).expanduser().resolve() if alternate else directory()
 
 
+def linux_arm64():
+    return sys.platform == "linux" and platform.machine().lower() in ("aarch64", "arm64")
+
+
 def runtime_files_present(runtime):
-    required = WINDOWS_LLAMA_REQUIRED if sys.platform == "win32" else LLAMA_REQUIRED
+    required = LLAMA_REQUIRED
+    if sys.platform == "win32":
+        required = WINDOWS_LLAMA_REQUIRED
+    elif linux_arm64():
+        required = ARM64_LLAMA_REQUIRED
     return (all((runtime / name).is_file() for name in required)
             and (sys.platform == "win32" or os.access(runtime / required[0], os.X_OK)))
 
 
 def runtime_archive():
-    return WINDOWS_LLAMA_ARCHIVE if sys.platform == "win32" else LLAMA_ARCHIVE
+    if sys.platform == "win32":
+        return WINDOWS_LLAMA_ARCHIVE
+    if linux_arm64():
+        return ARM64_LLAMA_ARCHIVE
+    return LLAMA_ARCHIVE
 
 
 def runtime_directory(root):
-    name = f"llama-{LLAMA_BUILD}" + ("-win-x64" if sys.platform == "win32" else "")
+    name = f"llama-{LLAMA_BUILD}"
+    if sys.platform == "win32":
+        name += "-win-x64"
+    elif linux_arm64():
+        name += "-linux-arm64"
     return root / "qwen" / name
 
 
@@ -94,10 +119,11 @@ def install_runtime(root):
                           or (entry == Path(entry).name and entry.startswith("ggml-cpu-") and entry.endswith(".dll"))]
                 archive.extractall(extracted, members=needed)
         else:
+            extracted = stage / f"llama-{LLAMA_BUILD}"
             with tarfile.open(path, "r:gz") as archive:
                 def required(member, destination):
                     filename = Path(member.name)
-                    if filename.parent != Path(target.name):
+                    if filename.parent != Path(extracted.name):
                         return None
                     if filename.name in ("llama-server", "LICENSE") or filename.name.startswith(
                         ("libggml", "libllama.", "libllama-server-impl.", "libllama-common.", "libmtmd.")
@@ -270,8 +296,9 @@ if __name__ == "__main__":
     mode.add_argument("--speech-only", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--portable", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.portable and (sys.platform not in ("linux", "win32") or platform.machine().lower() not in ("x86_64", "amd64")):
-        parser.error("The full local model set is available on x64 Linux and Windows.")
+    portable_x64 = sys.platform in ("linux", "win32") and platform.machine().lower() in ("x86_64", "amd64")
+    if args.portable and not (portable_x64 or linux_arm64()):
+        parser.error("The full local model set is available on x64 and ARM64 Linux, and x64 Windows.")
     try:
         if args.action == "model-status":
             emit(**status(args.speech_only, args.portable))

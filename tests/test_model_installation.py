@@ -118,7 +118,8 @@ class ModelInstallationTests(unittest.TestCase):
                                    "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
         runtime = self.install_dir / "qwen" / f"llama-{installer.LLAMA_BUILD}"
         with (patch.dict(os.environ, {"JARD_MODEL_DIR": str(self.install_dir)}),
-              patch("sys.platform", "linux"), patch.object(installer, "emit")):
+              patch("sys.platform", "linux"), patch("platform.machine", return_value="x86_64"),
+              patch.object(installer, "emit")):
             self.assertFalse(installer.status(portable=True)["ready"])
             with patch.object(installer, "install_runtime", side_effect=RuntimeError("interrupted extraction")):
                 with self.assertRaisesRegex(RuntimeError, "interrupted extraction"):
@@ -142,6 +143,32 @@ class ModelInstallationTests(unittest.TestCase):
                 self.assertEqual(library.read_bytes(), b"a")
                 fetch.assert_not_called()
             self.assertTrue(installer.status(portable=True)["ready"])
+
+    def test_arm64_install_keeps_the_x64_writing_runtime_in_the_same_model_cache(self):
+        spec = importlib.util.spec_from_file_location("model_setup_fixture", self.installer)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        root = self.install_dir
+        x64_runtime = root / "qwen" / f"llama-{installer.LLAMA_BUILD}"
+        x64_runtime.mkdir(parents=True)
+        (x64_runtime / ".verified").write_text(installer.LLAMA_ARCHIVE["sha256"])
+        with patch("sys.platform", "linux"), patch("platform.machine", return_value="aarch64"):
+            asset = installer.runtime_archive()
+            self.assertIs(asset, installer.ARM64_LLAMA_ARCHIVE)
+            with tarfile.open(root / asset["file"], "w:gz") as bundle:
+                for name in (*installer.ARM64_LLAMA_REQUIRED, "llama-cli"):
+                    item = tarfile.TarInfo(f"llama-{installer.LLAMA_BUILD}/{name}")
+                    item.mode = 0o700
+                    item.size = 1
+                    bundle.addfile(item, BytesIO(b"a"))
+            installer.install_runtime(root)
+            runtime = installer.runtime_directory(root)
+            self.assertTrue(runtime.name.endswith("-linux-arm64"))
+            self.assertTrue(installer.runtime_ready(runtime))
+            self.assertFalse((runtime / "llama-cli").exists())
+            self.assertEqual((x64_runtime / ".verified").read_text(), installer.LLAMA_ARCHIVE["sha256"])
+            (runtime / "libggml-cpu-armv8.0_1.so").unlink()
+            self.assertFalse(installer.runtime_ready(runtime))
 
     def test_windows_runtime_uses_its_own_receipt_and_extracts_only_worker_files(self):
         spec = importlib.util.spec_from_file_location("model_setup_fixture", self.installer)

@@ -49,8 +49,8 @@ def linux_layer_shell_flags(output, work):
 
 
 def build(target, output):
-    if target == "linux" and (sys.platform != "linux" or platform.machine() != "x86_64"):
-        raise RuntimeError("Build the Linux shell on an x86-64 Linux system with GTK4 and WebKitGTK 6.0 development libraries.")
+    if target == "linux" and (sys.platform != "linux" or platform.machine() not in ("x86_64", "aarch64")):
+        raise RuntimeError("Build on x86-64 or ARM64 Linux with GTK4 and WebKitGTK 6.0 development libraries.")
     if target == "linux" and not shutil.which("cc"):
         raise RuntimeError("Install a system C compiler for the Linux meeting controls.")
     native = shutil.which("native")

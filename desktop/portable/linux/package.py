@@ -1,4 +1,4 @@
-"""Build the Jaro desktop package for Ubuntu 24.04 LTS / Debian 13 amd64."""
+"""Build the Jaro desktop package for Ubuntu 24.04 LTS or Debian 13."""
 
 import argparse
 import json
@@ -23,6 +23,8 @@ SUPPORTED_TARGETS = {
     ("ubuntu", "24.04"): (3, 12),
     ("debian", "13"): (3, 13),
 }
+ARCHITECTURES = {"x86_64": "amd64", "aarch64": "arm64"}
+ELF_MACHINES = {"amd64": b"\x3e\x00", "arm64": b"\xb7\x00"}
 
 
 def stage_runtime(target, wheelhouse):
@@ -49,28 +51,34 @@ def stage_runtime(target, wheelhouse):
                    check=True, env=environment)
 
 
-def stage_host(target, host):
-    with host.open("rb") as binary:
+def require_native_binary(path, architecture):
+    with path.open("rb") as binary:
         header = binary.read(20)
-        if not header.startswith(b"\x7fELF\x02\x01") or header[18:20] != b"\x3e\x00":
-            raise ValueError("Build the x86-64 Linux Native SDK host before packaging.")
-    install(host, target / "bin/jaro", 0o755)
-    install(host.with_name("jaro-pen"), target / "bin/jaro-pen", 0o755)
-    install(host.with_name("jaro-indicator"), target / "bin/jaro-indicator", 0o755)
-    install(host.with_name("jaro-call-surface"), target / "bin/jaro-call-surface", 0o755)
-    install(host.with_name("jaro-focused-window"), target / "bin/jaro-focused-window", 0o755)
-    install(host.with_name("jaro-wayland-clipboard"), target / "bin/jaro-wayland-clipboard", 0o755)
-    install(host.with_name("jaro-save-video"), target / "bin/jaro-save-video", 0o755)
-    install(host.with_name("jaro-pulse-capture"), target / "bin/jaro-pulse-capture", 0o755)
+    if not header.startswith(b"\x7fELF\x02\x01") or header[18:20] != ELF_MACHINES[architecture]:
+        raise ValueError(f"Build {path.name} for Linux {architecture} before packaging.")
+
+
+def stage_host(target, host, architecture):
+    binaries = {
+        "jaro": host,
+        **{name: host.with_name(name) for name in (
+            "jaro-pen", "jaro-indicator", "jaro-call-surface", "jaro-focused-window",
+            "jaro-wayland-clipboard", "jaro-save-video", "jaro-pulse-capture",
+        )},
+    }
+    for name, path in binaries.items():
+        require_native_binary(path, architecture)
+        install(path, target / "bin" / name, 0o755)
 
 
 def build(host, dist, output, revision, wheelhouse, sdk):
     release = platform.freedesktop_os_release() if sys.platform == "linux" else {}
     target_os = (release.get("ID"), release.get("VERSION_ID"))
     expected_python = SUPPORTED_TARGETS.get(target_os)
-    if (sys.platform != "linux" or platform.machine() != "x86_64"
+    architecture = ARCHITECTURES.get(platform.machine())
+    if (sys.platform != "linux" or architecture is None
             or expected_python is None or sys.version_info[:2] != expected_python):
-        raise ValueError("Build this package on Ubuntu 24.04 amd64 (Python 3.12) or Debian 13 amd64 (Python 3.13) with pip.")
+        raise ValueError("Build on Ubuntu 24.04 (Python 3.12) or Debian 13 (Python 3.13) with amd64 or arm64 and pip.")
     version = json.loads((HERE.parent / "app.json").read_bytes())["version"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("The portable app version must use major.minor.patch.")
@@ -82,12 +90,13 @@ def build(host, dist, output, revision, wheelhouse, sdk):
     with tempfile.TemporaryDirectory(prefix=".jaro-package-", dir=output) as work:
         stage = Path(work) / "package"
         target = stage / PACKAGE_ROOT.removeprefix("/")
-        stage_host(target, host)
+        stage_host(target, host, architecture)
         stage_workspace(target, dist)
         kind = target_os[0]
         layer_shell_dependency = ", libgtk4-layer-shell0" if kind == "debian" else ""
         if kind == "ubuntu":
             library = host.parent.parent / "lib"
+            require_native_binary(library / "libgtk4-layer-shell.so.0", architecture)
             install(library / "libgtk4-layer-shell.so.0", target / "lib/libgtk4-layer-shell.so.0")
             install(library / "gtk4-layer-shell-LICENSE", stage / "usr/share/doc/jaro/gtk4-layer-shell-LICENSE")
         release_metadata(target, kind, version.rsplit("-", 1)[0], revision)
@@ -121,7 +130,7 @@ def build(host, dist, output, revision, wheelhouse, sdk):
         (control / "control").write_text(
             f"""Package: jaro
 Version: {version}
-Architecture: amd64
+Architecture: {architecture}
 Maintainer: Jard <support@jard.ai>
 Section: sound
 Priority: optional
@@ -139,7 +148,7 @@ Description: Local audio recording, transcription, and dictation
 """
         )
         target_suffix = "_ubuntu24.04" if kind == "ubuntu" else ""
-        name = f"jaro_{version}{target_suffix}_amd64.deb"
+        name = f"jaro_{version}{target_suffix}_{architecture}.deb"
         artifact = Path(work) / name
         subprocess.run(["dpkg-deb", "--root-owner-group", "-Zzstd", "-z9", "--build", stage, artifact], check=True)
         result = output / name

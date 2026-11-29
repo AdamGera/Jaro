@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import os
+import platform
 import re
 import signal
 import subprocess
@@ -24,7 +25,12 @@ ROOT = MODEL_DIR.expanduser() / "qwen"
 BUILD = "b12521"
 SERVER_OVERRIDE = os.environ.get("JARD_LLAMA_SERVER")
 WINDOWS = sys.platform == "win32"
-RUNTIME_DIRECTORY = f"llama-{BUILD}-win-x64" if WINDOWS else f"llama-{BUILD}"
+LINUX_ARM64 = sys.platform == "linux" and platform.machine().lower() in ("aarch64", "arm64")
+RUNTIME_DIRECTORY = f"llama-{BUILD}"
+if WINDOWS:
+    RUNTIME_DIRECTORY += "-win-x64"
+elif LINUX_ARM64:
+    RUNTIME_DIRECTORY += "-linux-arm64"
 SERVER = Path(SERVER_OVERRIDE or ROOT / RUNTIME_DIRECTORY / ("llama-server.exe" if WINDOWS else "llama-server"))
 MODEL_NAME = "Qwen3.5-2B"
 WEIGHTS = ROOT / f"{MODEL_NAME}-Q8_0.gguf"
@@ -32,8 +38,9 @@ MODEL_URL = "https://huggingface.co/axteam/Qwen3.5-2B-GGUF/resolve/271502ee0817e
 MODEL_SHA = "be5b6f17394f71bb15629a7e115f3a62d8b3c1de90387770b0d3012bed0c01a5"
 BIN_SHA = "6ebeeea8575081ff968eb1c26f6fffcafe8e3ff2a0fb5d548c0aea7f5575e038"
 LINUX_BIN_SHA = "ab8343cb39e17a18f183ce0a35543a6c3dcc15fb287f55909dd182cb975e345e"
+LINUX_ARM64_BIN_SHA = "58b79679075d275b5708ab5ededecae83b0d806d3678b08745bd83533be00860"
 WINDOWS_BIN_SHA = "bd4e093bce292452248c318d4b176fbfebe1ca43a7f3779ebb3846fe7753653e"
-PORTABLE_BIN_SHA = {"linux": LINUX_BIN_SHA, "win32": WINDOWS_BIN_SHA}
+PORTABLE_BIN_SHA = {"linux": LINUX_ARM64_BIN_SHA if LINUX_ARM64 else LINUX_BIN_SHA, "win32": WINDOWS_BIN_SHA}
 RUNTIME_REVISION = PORTABLE_BIN_SHA.get(sys.platform, BIN_SHA)
 
 

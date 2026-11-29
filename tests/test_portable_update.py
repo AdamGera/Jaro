@@ -192,6 +192,29 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await latest_release("windows"), ("0.0.15", windows_fixture_offer("0.0.15")))
             self.assertEqual(len(requests), 1)
 
+    async def test_deb_updates_match_distribution_and_cpu_architecture(self):
+        def release(version, *packages):
+            return {"tag_name": "v" + version, "assets": [
+                {"name": f"jaro_{version}-{suffix}.deb", "state": "uploaded", "size": 100}
+                for suffix in packages
+            ]}
+
+        current = release("0.0.16", "2_amd64", "7_ubuntu24.04_amd64", "1_ubuntu24.04_arm64")
+        previous = release("0.0.15", "1_arm64", "3_arm64", "5_amd64")
+        feed = AsyncMock(side_effect=lambda _client, url: current if url.endswith("/latest") else [current, previous])
+        with patch("portable_update.release_json", feed), patch("portable_update.platform.machine") as machine:
+            machine.return_value = "aarch64"
+            version, offer = await latest_release("debian")
+            self.assertEqual((version, offer.name), ("0.0.15", "jaro_0.0.15-3_arm64.deb"))
+            version, offer = await latest_release("ubuntu")
+            self.assertEqual((version, offer.name), ("0.0.16", "jaro_0.0.16-1_ubuntu24.04_arm64.deb"))
+
+            machine.return_value = "x86_64"
+            version, offer = await latest_release("debian")
+            self.assertEqual((version, offer.name), ("0.0.16", "jaro_0.0.16-2_amd64.deb"))
+            version, offer = await latest_release("ubuntu")
+            self.assertEqual((version, offer.name), ("0.0.16", "jaro_0.0.16-7_ubuntu24.04_amd64.deb"))
+
     async def test_rate_limited_release_feed_waits_for_github_before_checking_again(self):
         from portable_update import CHECK_INTERVAL
 
