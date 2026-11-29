@@ -289,7 +289,7 @@ class CliAndMcpTests(unittest.TestCase):
         # macOS-only commands exit cleanly with a clear error on Linux instead of crashing
         errors = io.StringIO()
         with patch.object(jardctl.sys, "platform", "linux"), \
-                patch("sys.argv", ["jardctl", "settings", "list"]), \
+                patch("sys.argv", ["jardctl", "update-channel"]), \
                 patch("sys.stderr", errors):
             with self.assertRaises(SystemExit) as failure:
                 jardctl.main()
@@ -306,6 +306,38 @@ class CliAndMcpTests(unittest.TestCase):
                     jardctl.main()
                     dispatch.assert_called_once_with(self.library_root, args[0], **options)
                     self.assertEqual(json.loads(stdout.getvalue()), {"status": "accepted"})
+
+    def test_portable_settings_apply_offline_and_use_the_running_owner_when_locked(self):
+        from desktop_owner import desktop_lock, try_desktop_lock
+
+        history = PortableDictationHistory(self.library_root)
+        changes = {"dictation.sound": False, "dictation.languages": ["es"], "dictation.placement": "bottom"}
+        document = self.root / "settings.json"
+        document.write_text(json.dumps(changes))
+        with (patch.object(jardctl.sys, "platform", "linux"),
+              patch.object(jardctl, "library_path", return_value=self.library_root),
+              patch("sys.argv", ["jardctl", "settings", "apply", str(document)]),
+              patch("sys.stdout", io.StringIO()) as stdout):
+            jardctl.main()
+            self.assertEqual(json.loads(stdout.getvalue()), changes)
+            saved = history.cli_settings()
+            self.assertEqual({key: saved[key] for key in changes}, changes)
+            document.write_text(json.dumps({"dictation.placement": "top", "dictation.soundVolume": True}))
+            with self.assertRaisesRegex(ValueError, "soundVolume"):
+                jardctl.apply_portable_offline_settings(self.library_root, json.loads(document.read_text()))
+            self.assertEqual(history.cli_settings(), saved)
+
+            elsewhere = {"dictation.soundVolume": 30}
+            document.write_text(json.dumps(elsewhere))
+            stdout.seek(0)
+            stdout.truncate()
+            with (desktop_lock(self.library_root) as lock,
+                  patch("wayland_dictation_commands.dispatch_settings", return_value=elsewhere) as send):
+                self.assertTrue(try_desktop_lock(lock))
+                jardctl.main()
+                send.assert_called_once_with(self.library_root, "apply", changes=elsewhere)
+            self.assertEqual(json.loads(stdout.getvalue()), elsewhere)
+            self.assertEqual(history.cli_settings(), saved)
 
     def test_portable_start_uses_the_installed_launcher_and_an_authenticated_library(self):
         launcher = self.root / "jaro"

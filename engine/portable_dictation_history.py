@@ -13,6 +13,7 @@ from uuid import UUID
 
 from saved_dictations import HISTORY_LIMIT, HISTORY_TEXT_BUDGET, RETENTION_LABELS, history_page
 from dictation_output import validate_dictation_vocabulary
+from dictation_settings import PORTABLE_BOOLEANS, PORTABLE_COLUMNS
 from portable_audio_control import AudioBehavior, AudioPreferences
 from portable_dictation_sounds import SoundPreferences, SoundStyle
 
@@ -449,6 +450,32 @@ class PortableDictationHistory:
         with self.connection(write=True, required=True) as db, db:
             return db.execute("UPDATE preferences SET outputProfiles=? WHERE outputProfiles=?", (value, base)).rowcount == 1
 
+    def cli_settings(self):
+        with self.connection(required=True) as db:
+            row = db.execute("SELECT " + ",".join(PORTABLE_COLUMNS.values()) + " FROM preferences").fetchone()
+        values = {key: row[column] for key, column in PORTABLE_COLUMNS.items()}
+        values.update({key: bool(values[key]) for key in PORTABLE_BOOLEANS})
+        language = values["dictation.languages"]
+        values["dictation.languages"] = [language] if language else []
+        return values
+
+    def apply_cli_settings(self, changes):
+        with self.connection(write=True, required=True) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            for key, value in changes.items():
+                if key == "dictation.retention":
+                    continue
+                if key == "dictation.languages":
+                    value = value[0] if value else ""
+                db.execute(f"UPDATE preferences SET {PORTABLE_COLUMNS[key]}=?", (value,))
+            if "dictation.retention" in changes:
+                self._change_retention(db, changes["dictation.retention"])
+
+    def _change_retention(self, db, days):
+        db.execute("""UPDATE preferences SET retention=?, previousRetention=
+            CASE WHEN ?=0 THEN previousRetention ELSE ? END, revision=revision+1""", (days, days, days))
+        self._expire(db, self.preferences(db), time())
+
     def configure(self, *, retention=None, terminal=None, commands=None, microphone=None, language=None,
                   windows_shortcut_mode=None, linux_shortcut_mode=None, noise_cleanup=None, boost_microphone=None,
                   indicator_position=None):
@@ -457,10 +484,7 @@ class PortableDictationHistory:
         with self.connection(write=True, required=True) as db, db:
             db.execute("BEGIN IMMEDIATE")
             if retention is not None:
-                db.execute("""UPDATE preferences SET retention=?, previousRetention=
-                    CASE WHEN ?=0 THEN previousRetention ELSE ? END, revision=revision+1""",
-                    (retention, retention, retention))
-                self._expire(db, self.preferences(db), time())
+                self._change_retention(db, retention)
             if terminal is not None:
                 db.execute("UPDATE preferences SET terminal=?", (int(terminal),))
             if commands is not None:

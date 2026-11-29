@@ -331,3 +331,9 @@ With Jaro running, use `jardctl history clear --yes` to delete every retained di
 ## Show or hide the desktop workspace with jardctl
 
 On macOS, Windows, and Linux, use `jardctl window show [pane]` to open the workspace for a running Jaro instance. The default pane is General Settings. You can also choose `home`, `dictation`, `history`, `output`, `meetings`, `meeting-library`, or `annotate`. While the active session is busy, Jaro opens the requested pane when it can navigate. `jardctl window hide` hides the workspace and keeps the app and any active capture running.
+
+## Change Windows and Linux dictation settings with jardctl
+
+Use `jardctl settings list` to see which settings and values your running desktop supports. `settings get dictation.` reads all listed values, and `settings set dictation.sound off` changes one. Use `settings apply FILE` or `settings apply -` to apply a JSON object as one batch. With Jaro closed, `settings apply` saves the settings for the next launch.
+
+The portable settings include feedback, microphone processing, a language hint, playback behavior, paste style, and History retention. Use an empty `dictation.languages` array for automatic detection or a one-item array such as `["es"]`. Shortcuts, device selection, and desktop permission grants are managed in Jaro. History retention is applied immediately, including when you set it from the CLI.

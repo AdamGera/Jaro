@@ -46,8 +46,7 @@ positional arguments:
     quit                Close the running desktop app.
     restart             Reopen the running desktop app at the same path.
     window              Show or hide the running app's workspace.
-    settings            Read or atomically change running desktop preferences
-                        (macOS).
+    settings            Read or atomically change supported desktop settings.
     transforms          Create or check a local transformation configuration.
     vocabulary          Manage the shared dictation vocabulary.
     launch-at-login     Read or change Launch at Login.

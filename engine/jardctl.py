@@ -43,9 +43,7 @@ from saved_meetings import (
 from session_store import MissingSession, SessionStore
 
 CONTROL_LIMIT = 4 * 1024 * 1024
-MACOS_ONLY_COMMANDS = frozenset({
-    "settings", "update-channel",
-})
+MACOS_ONLY_COMMANDS = frozenset({"update-channel"})
 
 
 class DesktopUnavailable(RuntimeError):
@@ -240,14 +238,39 @@ def apply_offline_settings(encoded):
     return result
 
 
+def apply_portable_offline_settings(root, changes):
+    from desktop_owner import desktop_lock, try_desktop_lock, unlock_desktop
+    from dictation_settings import portable_catalog, validate_portable_changes
+    from portable_dictation_history import PortableDictationHistory
+
+    validate_portable_changes(changes, portable_catalog())
+    with desktop_lock(root, create=True) as lock:
+        if not try_desktop_lock(lock):
+            return None
+        try:
+            history = PortableDictationHistory(root)
+            history.initialize()
+            history.apply_cli_settings(changes)
+            return changes
+        finally:
+            unlock_desktop(lock)
+
+
 def desktop_settings(root, args):
+    portable = sys.platform in ("win32", "linux")
+
+    def send(action, **options):
+        if portable:
+            return _portable_commands().dispatch_settings(root, action, **options)
+        return desktop(root, "settings-" + action, **options)
+
     match args.action:
         case "list":
-            return desktop(root, "settings-list")
+            return send("list")
         case "get":
-            return desktop(root, "settings-get", key=args.key)
+            return send("get", key=args.key)
         case "set":
-            metadata = desktop(root, "settings-list").get(args.key)
+            metadata = send("list").get(args.key)
             if not metadata or metadata.get("readOnly"):
                 raise ValueError(f"Unknown or read-only setting: {args.key}")
             kind = metadata["type"]
@@ -272,10 +295,13 @@ def desktop_settings(root, args):
             if not isinstance(changes, dict) or not changes:
                 raise ValueError("Provide a nonempty JSON object of settings.")
     encoded = validate_changes(changes)
+    if portable and args.action == "apply":
+        if (saved := apply_portable_offline_settings(root, changes)) is not None:
+            return saved
     try:
-        return desktop(root, "settings-apply", changes=changes)
+        return send("apply", changes=changes)
     except DesktopUnavailable:
-        if args.action != "apply":
+        if portable or args.action != "apply":
             raise
         return apply_offline_settings(encoded)
 
@@ -712,7 +738,7 @@ def build_parser():
                              choices=("settings", "general", "dictation", "history", "output", "meetings", "meeting-library", "annotate", "home"))
     window_actions.add_parser("hide", parents=[json_parent])
 
-    settings = actions.add_parser("settings", help="Read or atomically change running desktop preferences (macOS).")
+    settings = actions.add_parser("settings", help="Read or atomically change supported desktop settings.")
     settings_actions = settings.add_subparsers(dest="action", required=True)
     settings_actions.add_parser("list", parents=[json_parent])
     settings_actions.add_parser("get", parents=[json_parent]).add_argument("key")

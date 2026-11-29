@@ -892,6 +892,59 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     await stream.aclose()
 
+    async def test_windows_settings_batch_adopts_preferences_and_rejects_partial_writes(self):
+        from portable_audio_control import AudioPreferences
+        from portable_dictation_history import PortableDictationHistory
+        from portable_dictation_sounds import SoundPreferences
+        from server import windows_settings_command
+        from windows_dictation_commands import SETTINGS_COMMAND_ROUTE
+
+        origin = "http://127.0.0.1:43211"
+        app = FastAPI()
+        configure_workspace(app, {"port": 43211, "token": "a" * 64}, origin)
+        app.state.windows_dictation_control = {"token": "b" * 64}
+        app.state.draining = False
+        app.state.jobs = set()
+        app.post(SETTINGS_COMMAND_ROUTE)(windows_settings_command)
+        owned = {"Origin": origin, "Authorization": "Bearer " + "b" * 64}
+
+        with TemporaryDirectory() as directory, patch("server.URL", origin):
+            history = PortableDictationHistory(directory)
+            history.initialize()
+            dictation = app.state.portable_dictation = SimpleNamespace(
+                history=history, control=asyncio.Lock(), busy=False, enabled=True, shortcut="Left Alt", platform="windows",
+                audio_control=SimpleNamespace(modes=["none", "lower"]), audio_preferences=AudioPreferences(),
+                sound=SoundPreferences(), sounds=SimpleNamespace(stop=AsyncMock()), indicator_position="top", language="",
+            )
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+                async def command(action, **options):
+                    return await client.post(SETTINGS_COMMAND_ROUTE, headers=owned, json={"action": action, **options})
+
+                self.assertEqual((await client.post(SETTINGS_COMMAND_ROUTE, json={"action": "list"})).status_code, 403)
+                catalog = (await command("list")).json()
+                self.assertEqual(catalog["dictation.audioWhileDictating"]["choices"], ["none", "lower"])
+                self.assertTrue(catalog["dictation.shortcutLabel"]["readOnly"])
+                before = history.cli_settings()
+                for key, value in (("dictation.soundVolume", False), ("dictation.languages", ["es", "en"]),
+                                   ("dictation.audioWhileDictating", "pause"), ("dictation.shortcutLabel", "Q")):
+                    changes = {"dictation.placement": "bottom", key: value}
+                    self.assertEqual((await command("apply", changes=changes)).status_code, 400)
+                    self.assertEqual(history.cli_settings(), before)
+                    self.assertEqual(dictation.indicator_position, "top")
+                changes = {"dictation.placement": "bottom", "dictation.sound": False, "dictation.languages": ["es"],
+                           "dictation.audioWhileDictating": "lower", "dictation.lowerAudioPercent": 23,
+                           "dictation.retention": 30}
+                dictation.busy = True
+                self.assertEqual((await command("apply", changes=changes)).status_code, 409)
+                self.assertEqual(history.cli_settings(), before)
+                dictation.busy = False
+                self.assertEqual((await command("apply", changes=changes)).json(), changes)
+                self.assertEqual((await command("get", key="dictation.retention")).json(), {"dictation.retention": 30})
+                self.assertEqual((await command("get", key="dictation.sound")).json(), {"dictation.sound": False})
+                self.assertEqual((dictation.indicator_position, dictation.language, dictation.sound.enabled), ("bottom", "es", False))
+                self.assertEqual(dictation.audio_preferences, AudioPreferences("lower", 23))
+                dictation.sounds.stop.assert_awaited_once()
+
     async def test_windows_meeting_commands_require_the_owner_credential(self):
         from server import windows_meeting_command
         from windows_dictation_commands import MEETING_COMMAND_ROUTE

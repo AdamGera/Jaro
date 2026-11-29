@@ -40,6 +40,7 @@ from managed_preferences import (ManagedFeatureError, annotate_managed, meetings
 from dictation_output import (MAX_PROFILE_CORRECTIONS, MAX_PROFILE_DOCUMENT, MAX_REWRITE_DEADLINE, MAX_VOCABULARY, correction_rules,
                               parse_portable_profiles, profile_for, rewrite_deadline, rewrite_locally, validate_dictation_vocabulary,
                               vocabulary_terms)
+from dictation_settings import portable_catalog, validate_portable_changes
 from meeting_rolling import MIXED_SPEAKERS, SOURCE_LABELS, append_rolling, read_rolling, rolling_path
 from meeting_echo import reduce_mixed_echo
 from meeting_retention import readable_source
@@ -909,7 +910,8 @@ async def lifespan(app: FastAPI):
                                                     update_check=lambda: run_linux_update_check(state),
                                                     login=lambda enabled: run_linux_login_command(state, enabled),
                                                     quit_workspace=lambda: run_linux_quit_command(state),
-                                                    window_command=lambda payload: run_linux_window_command(state, payload))
+                                                    window_command=lambda payload: run_linux_window_command(state, payload),
+                                                    settings_command=lambda payload: run_linux_settings_command(state, payload))
                     if dictation and dictation.platform == "wayland":
                         await dictation.restore_command_preference(command_prefix(root), root)
                 except OSError:
@@ -4424,6 +4426,91 @@ async def acknowledge_window_navigation(request: Request, identifier: UUID):
     if (navigation := getattr(state, "portable_window_navigation", None)) and navigation["id"] == str(identifier):
         state.portable_window_navigation = None
     return Response(status_code=204)
+
+
+class PortableSettingsCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    action: Literal["list", "get", "apply"]
+    key: str = Field(default="", max_length=120)
+    changes: dict = Field(default_factory=dict, max_length=64)
+
+
+async def run_portable_settings_command(state, command):
+    dictation = getattr(state, "portable_dictation", None)
+    if dictation is None:
+        raise HTTPException(404, "System dictation is unavailable on this desktop.")
+    catalog = portable_catalog(dictation.audio_control.modes)
+    if dictation.platform == "wayland" and not dictation.keyboard_allowed:
+        catalog["dictation.terminalPaste"]["readOnly"] = True
+    if command.action == "list":
+        return catalog
+    if command.action == "get":
+        try:
+            values = await run_in_threadpool(dictation.history.cli_settings)
+        except (OSError, ValueError, sqlite3.Error) as error:
+            raise HTTPException(503, "Could not read dictation settings.") from error
+        values.update({"dictation.shortcutLabel": dictation.shortcut, "dictation.enabled": dictation.enabled})
+        if command.key in values:
+            return {command.key: values[command.key]}
+        selected = {key: value for key, value in values.items() if command.key and key.startswith(command.key)}
+        if not selected:
+            raise HTTPException(400, "No settings match that key or prefix.")
+        return selected
+
+    changes = command.changes
+    try:
+        validate_portable_changes(changes, catalog)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+
+    async def apply():
+        async with dictation.control:
+            if state.draining or dictation.busy:
+                raise HTTPException(409, "Finish the current dictation before changing settings.")
+            if ("dictation.terminalPaste" in changes and dictation.platform == "wayland"
+                    and not dictation.keyboard_allowed):
+                raise HTTPException(409, "Allow automatic paste before changing the paste shortcut.")
+            try:
+                await run_in_threadpool(dictation.history.apply_cli_settings, changes)
+            except (OSError, ValueError, sqlite3.Error) as error:
+                raise HTTPException(503, "Could not save dictation settings.") from error
+            for key, attribute in (("placement", "indicator_position"), ("noiseCleanup", "noise_cleanup"),
+                                   ("boostMicrophone", "boost_microphone"), ("terminalPaste", "terminal")):
+                if (field := "dictation." + key) in changes:
+                    setattr(dictation, attribute, changes[field])
+            if (languages := changes.get("dictation.languages")) is not None:
+                dictation.language = languages[0] if languages else ""
+            sound = dictation.sound
+            dictation.sound = replace(sound, enabled=changes.get("dictation.sound", sound.enabled),
+                                      style=changes.get("dictation.soundSet", sound.style),
+                                      volume=changes.get("dictation.soundVolume", sound.volume))
+            audio = dictation.audio_preferences
+            dictation.audio_preferences = replace(audio, behavior=changes.get("dictation.audioWhileDictating", audio.behavior),
+                                                  percent=changes.get("dictation.lowerAudioPercent", audio.percent))
+            if changes.get("dictation.noiseCleanup") is True:
+                stupase_cleanup(state).prepare(retry=True)
+            if dictation.sound != sound and (not dictation.sound.enabled or not dictation.sound.volume):
+                await dictation.sounds.stop()
+        return changes
+
+    return await asyncio.shield(start_job(state, apply()))
+
+
+@app.post(windows_dictation_commands.SETTINGS_COMMAND_ROUTE)
+async def windows_settings_command(request: Request, command: PortableSettingsCommand):
+    return await run_portable_settings_command(windows_desktop_command_state(request), command)
+
+
+async def run_linux_settings_command(state, payload):
+    from portable_capture import CaptureError
+
+    try:
+        return await run_portable_settings_command(state, PortableSettingsCommand.model_validate(payload))
+    except ValidationError as error:
+        raise CaptureError("Choose settings list, get, or apply.") from error
+    except HTTPException as error:
+        raise CaptureError(error.detail) from error
 
 
 @app.post(windows_dictation_commands.ONBOARDING_ROUTE)

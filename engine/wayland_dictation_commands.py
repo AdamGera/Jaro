@@ -23,6 +23,7 @@ TRASH_MEETING = "trash-meeting "
 MEETING_COMMAND = "meeting "
 ANNOTATION_COMMAND = "annotation "
 WINDOW_COMMAND = "window "
+SETTINGS_COMMAND = "settings "
 LOGIN_ACTIONS = {"launch-at-login": None, "launch-at-login on": True, "launch-at-login off": False}
 
 
@@ -53,7 +54,7 @@ def same_user(connection):
 
 
 async def listen(root, perform, *, trash_meeting=None, meeting_command=None, annotation_command=None, onboarding=None,
-                 update_check=None, login=None, quit_workspace=None, window_command=None):
+                 update_check=None, login=None, quit_workspace=None, window_command=None, settings_command=None):
     from linux_capture import CaptureError
 
     async def request(reader, writer):
@@ -85,6 +86,8 @@ async def listen(root, perform, *, trash_meeting=None, meeting_command=None, ann
                     result = await quit_workspace()
                 elif action.startswith(WINDOW_COMMAND) and window_command is not None:
                     result = await window_command(json.loads(action.removeprefix(WINDOW_COMMAND)))
+                elif action.startswith(SETTINGS_COMMAND) and settings_command is not None:
+                    result = await settings_command(json.loads(action.removeprefix(SETTINGS_COMMAND)))
                 elif action == PRINT_ACTION or action in ACTIONS or action in GNOME_ACTIONS or action in RAW_ACTIONS:
                     if perform is None:
                         raise CaptureError("System dictation is unavailable on this desktop.")
@@ -166,6 +169,11 @@ def dispatch_quit(root):
 def dispatch_window(root, action, pane=None):
     command = WINDOW_COMMAND + json.dumps({"action": action, "pane": pane})
     return request_command(root, command, timeout=5, limit=2048, purpose="control its workspace window")
+
+
+def dispatch_settings(root, action, **options):
+    command = SETTINGS_COMMAND + json.dumps({"action": action, **options})
+    return request_command(root, command, timeout=10, limit=8192, purpose="access its dictation settings")
 
 
 def request_command(root, action, *, timeout, limit, purpose):

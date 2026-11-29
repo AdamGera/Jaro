@@ -21,6 +21,7 @@ UPDATE_CHECK_ROUTE = "/api/portable/updates/command/check"
 LOGIN_COMMAND_ROUTE = "/api/portable/login-item/command"
 QUIT_COMMAND_ROUTE = "/api/portable/workspace/command/quit"
 WINDOW_COMMAND_ROUTE = "/api/portable/workspace/command/window"
+SETTINGS_COMMAND_ROUTE = "/api/portable/dictation/command/settings"
 REGISTRY = r"Software\Jaro\Dictation"
 
 
@@ -114,6 +115,10 @@ def dispatch_window(root, action, pane=None):
 
         allow_foreground(root / ".desktop-instance" / "window-pid")
     return request_command(root, WINDOW_COMMAND_ROUTE, {"action": action, "pane": pane}, timeout=5)
+
+
+def dispatch_settings(root, action, **options):
+    return request_command(root, SETTINGS_COMMAND_ROUTE, {"action": action, **options}, timeout=10)
 
 
 def request_command(root, route, payload, *, timeout, limit=1024 * 1024):
