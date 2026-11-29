@@ -3,6 +3,7 @@
 
 static NSString *const connectedKey = @"JardCalendarConnected";
 static NSString *const remindersKey = @"JardCalendarReminders";
+static NSString *const menuBarKey = @"JardCalendarMenuBar";
 static NSString *const leadKey = @"JardCalendarLead";
 static NSString *const exclusionsKey = @"JardCalendarExclusions";
 static const NSTimeInterval calendarMatchLead = 15 * 60;
@@ -136,8 +137,8 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
 @property(nonatomic, copy) NSArray<JardCalendarMeeting *> *snapshot;
 @property(nonatomic, copy) NSArray<NSDictionary *> *calendars;
 @property(nonatomic, strong) NSMutableSet<NSString *> *exclusions;
-@property(nonatomic, strong) NSDate *nextRead;
-@property(nonatomic) BOOL requesting, grantedHere, deniedHere, connected, reminders, reading, closed;
+@property(nonatomic, strong) NSDate *nextRead, *snapshotDate;
+@property(nonatomic) BOOL requesting, grantedHere, deniedHere, connected, reminders, menuBar, reading, closed;
 @property(nonatomic) NSInteger lead;
 @property(nonatomic) NSUInteger generation;
 @end
@@ -153,6 +154,7 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     _connected = [defaults boolForKey:connectedKey];
     _reminders = [defaults objectForKey:remindersKey] ? [defaults boolForKey:remindersKey] : YES;
+    _menuBar = [defaults boolForKey:menuBarKey];
     _lead = [defaults objectForKey:leadKey] ? [defaults integerForKey:leadKey] : 1;
     if (![@[@0, @1, @2, @5] containsObject:@(_lead)]) _lead = 1;
     _exclusions = [NSMutableSet setWithArray:[defaults stringArrayForKey:exclusionsKey] ?: @[]];
@@ -174,22 +176,37 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
     }]];
 }
 
+- (NSArray<JardCalendarMeeting *> *)upcomingAt:(NSDate *)now limit:(NSUInteger)limit {
+    NSMutableArray<JardCalendarMeeting *> *upcoming = NSMutableArray.array;
+    for (JardCalendarMeeting *event in self.meetings) {
+        if ([event.availableUntil compare:now] != NSOrderedDescending) continue;
+        [upcoming addObject:event];
+        if (upcoming.count == limit) break;
+    }
+    return upcoming;
+}
+
+- (NSArray<JardCalendarMeeting *> *)menuMeetingsAt:(NSDate *)now {
+    if (!self.menuBar || self.closed || !self.connected || !self.snapshotDate || ![[self access] isEqual:@"granted"]) return nil;
+    NSTimeInterval age = [now timeIntervalSinceDate:self.snapshotDate];
+    if (age < 0 || age >= 10 * 60) return nil;
+    return [self upcomingAt:now limit:5];
+}
+
 - (NSDictionary *)statusAt:(NSDate *)now {
     NSString *access = [self access];
     BOOL visible = self.connected && [access isEqual:@"granted"];
     NSMutableArray *upcoming = NSMutableArray.array, *calendars = NSMutableArray.array;
-    for (JardCalendarMeeting *event in self.meetings) {
-        if ([event.availableUntil compare:now] != NSOrderedDescending) continue;
+    for (JardCalendarMeeting *event in [self upcomingAt:now limit:3]) {
         [upcoming addObject:@{@"id": event.identifier, @"title": event.title, @"start": @(event.start.timeIntervalSince1970),
             @"end": @(event.end.timeIntervalSince1970), @"provider": event.provider ?: @"", @"canJoin": @(event.link != nil)}];
-        if (upcoming.count == 3) break;
     }
     if (visible) for (NSDictionary *entry in self.calendars) {
         [calendars addObject:@{@"id": entry[@"id"], @"title": entry[@"title"], @"source": entry[@"source"],
             @"included": @(![self.exclusions containsObject:entry[@"id"]])}];
     }
     return @{@"access": access, @"connected": @(visible), @"reminders": @(self.reminders), @"lead": @(self.lead),
-        @"upcoming": upcoming, @"calendars": calendars};
+        @"upcoming": upcoming, @"calendars": calendars, @"menuBar": @(self.menuBar)};
 }
 
 - (void)clearReader {
@@ -229,6 +246,7 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
     self.generation++;
     [NSUserDefaults.standardUserDefaults setBool:NO forKey:connectedKey];
     self.snapshot = @[];
+    self.snapshotDate = nil;
     self.calendars = @[];
     self.nextRead = nil;
     [self clearReader];
@@ -238,6 +256,12 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
 - (void)setReminders:(BOOL)enabled {
     _reminders = enabled;
     [NSUserDefaults.standardUserDefaults setBool:enabled forKey:remindersKey];
+    if (self.changed) self.changed();
+}
+
+- (void)setMenuBar:(BOOL)enabled {
+    _menuBar = enabled;
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:menuBarKey];
     if (self.changed) self.changed();
 }
 
@@ -262,6 +286,7 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
         if (self.snapshot.count || self.calendars.count || self.nextRead) {
             self.generation++;
             self.snapshot = @[];
+            self.snapshotDate = nil;
             self.calendars = @[];
             self.nextRead = nil;
             [self clearReader];
@@ -318,6 +343,7 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
                 if (self.closed || generation != self.generation || !self.connected || ![[self access] isEqual:@"granted"]) return;
                 self.calendars = calendars;
                 self.snapshot = meetings;
+                self.snapshotDate = now;
                 if (self.changed) self.changed();
             });
         }

@@ -1,6 +1,8 @@
 #import <AppKit/AppKit.h>
 #import "system_dictation.h"
 
+@class JardCalendarMeeting;
+
 typedef void (^JardMeetingStart)(NSDictionary *options, BOOL requestPermissions, JardDictationReply reply);
 
 @interface JardMeetings : NSObject
@@ -16,6 +18,7 @@ typedef void (^JardMeetingStart)(NSDictionary *options, BOOL requestPermissions,
 - (BOOL)sharesMicrophone;
 - (BOOL)canPaste;
 - (NSDictionary *)status;
+- (NSArray<JardCalendarMeeting *> *)calendarMenuMeetingsAt:(NSDate *)now;
 - (void)preparePaste:(JardPasteExcerpt)ready;
 - (void)startWithEstablishedPermissionsTitle:(NSString *)title reply:(JardDictationReply)reply;
 - (void)copyLatestTranscript:(JardDictationReply)reply;

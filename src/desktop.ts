@@ -125,7 +125,7 @@ export type DesktopUpdate = {
 
 export type DesktopMeetingCalendar = {
   access: "granted" | "notDetermined" | "denied"
-  connected: boolean; reminders: boolean; lead: number
+  connected: boolean; reminders: boolean; lead: number; menuBar?: boolean
   calendars: { id: string; title: string; source: string; included: boolean }[]
   upcoming: { id: string; title: string; start: number; end: number; provider: string; canJoin: boolean }[]
 }
@@ -191,6 +191,7 @@ export type DesktopMeetingAction =
   | { action: "showLiveTranscript" }
   | { action: "keepRecording" | "calendarConnect" | "calendarDisconnect" | "calendarSettings" }
   | { action: "calendarReminders"; enabled: boolean }
+  | { action: "calendarMenuBar"; enabled: boolean }
   | { action: "noiseCleanup" | "boostMicrophone"; enabled: boolean }
   | { action: "calendarLead"; minutes: number }
   | { action: "calendarInclude"; enabled: boolean; id: string }

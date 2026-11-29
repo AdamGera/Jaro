@@ -43,6 +43,53 @@
 - (void)connect:(void (^)(NSString *))reply { self.requests++; reply(nil); }
 @end
 
+static void exerciseCalendarMenu(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *key = @"JardCalendarMenuBar";
+    id saved = [defaults objectForKey:key];
+    [defaults removeObjectForKey:key];
+    NSDate *now = NSDate.date;
+    TestCalendar *calendar = [[TestCalendar alloc] initWithChanged:nil];
+    calendar.requests = 1;
+    calendar.remindersOff = YES;
+    TestMeetings *meeting = [[TestMeetings alloc] initWithManaged:NO start:nil send:nil changed:nil];
+    meeting.calendar = calendar;
+    assert(!calendar.menuBar && ![meeting calendarMenuMeetingsAt:now]);
+
+    [meeting request:@{@"action": @"calendarMenuBar", @"enabled": @1} reply:^(id result, NSString *error) {
+        assert(!result && error);
+    }];
+    [meeting request:@{@"action": @"calendarMenuBar", @"enabled": @YES} reply:^(id result, NSString *error) {
+        assert(!error && [result[@"calendar"][@"menuBar"] boolValue] && ![result[@"calendar"][@"reminders"] boolValue]);
+    }];
+    assert([[JardCalendar alloc] initWithChanged:nil].menuBar && ![meeting calendarMenuMeetingsAt:now]);
+
+    NSMutableArray *events = NSMutableArray.array;
+    for (NSInteger offset = -1; offset < 6; offset++) {
+        NSDate *start = [now dateByAddingTimeInterval:60 * offset];
+        [events addObject:JardCalendarOccurrence([@(offset) stringValue], @"Sync", @"work", start,
+            [start dateByAddingTimeInterval:30], NO, @[], @[@"https://meet.google.com/abc-defg-hij"])];
+    }
+    calendar.events = events;
+    [calendar setValue:now forKey:@"snapshotDate"];
+    NSArray *rows = [meeting calendarMenuMeetingsAt:now];
+    assert(rows.count == 5 && rows.firstObject == events[1] && rows.lastObject == events[5]);
+    assert([[calendar statusAt:now][@"upcoming"] count] == 3);
+    assert(![meeting calendarMenuMeetingsAt:[now dateByAddingTimeInterval:600]]);
+    NSArray *empty = [meeting calendarMenuMeetingsAt:[now dateByAddingTimeInterval:400]];
+    assert(empty && empty.count == 0);
+    calendar.requests = 0;
+    assert(![meeting calendarMenuMeetingsAt:now]);
+    calendar.requests = 1;
+    [meeting request:@{@"action": @"calendarMenuBar", @"enabled": @NO} reply:^(id result, NSString *error) {
+        assert(!error && ![result[@"calendar"][@"menuBar"] boolValue]);
+    }];
+    assert(![meeting calendarMenuMeetingsAt:now]);
+    [meeting shutdown];
+    if (saved) [defaults setObject:saved forKey:key];
+    else [defaults removeObjectForKey:key];
+}
+
 static void exerciseCalendar(void) {
     NSDate *now = NSDate.date;
     JardCalendarMeeting *event = JardCalendarOccurrence(@"repeat", @"Design sync", @"work", [now dateByAddingTimeInterval:100],
@@ -507,6 +554,7 @@ static void exerciseProviderSettings(void) {
 int main(void) {
     @autoreleasepool {
         exerciseCalendar();
+        exerciseCalendarMenu();
         exercisePointCalendarEvent();
         exerciseBrowserTitles();
         exerciseSwitchMemory();

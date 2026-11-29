@@ -18,6 +18,7 @@
 #import "jard_annotation_access.h"
 #import "jard_annotation_result_panel.h"
 #import "jard_meetings.h"
+#import "jard_calendar.h"
 #import "jard_meeting_audio_access.h"
 #import "jard_interface_language.h"
 #import "jard_permission_return.h"
@@ -25,6 +26,7 @@
 #define SDK_BYTES(text) (text).UTF8String, [(text) lengthOfBytesUsingEncoding:NSUTF8StringEncoding]
 
 static char statusItemVisibilityContext;
+static const NSInteger upcomingMeetingMenuTag = 100;
 static NSString *const updatesManagedMessage = @"Updates managed by your organization";
 static NSString *const annotationManagedMessage = @"Screen annotation is managed by your organization.";
 static NSString *const updateRollbackMessage = @"The update could not start. Jaro restored the previous version.";
@@ -1312,8 +1314,67 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     [self.meetingStatusItem addObserver:self forKeyPath:@"visible" options:0 context:&statusItemVisibilityContext];
 }
 
+- (void)updateUpcomingMeetingItems:(NSMenu *)menu {
+    for (NSMenuItem *item in menu.itemArray) {
+        if (item.tag == upcomingMeetingMenuTag) [menu removeItem:item];
+    }
+    NSDate *now = NSDate.date;
+    NSArray<JardCalendarMeeting *> *events = [self.meetings calendarMenuMeetingsAt:now];
+    if (!self.showingApp || !events) return;
+
+    NSMenuItem *heading = [menu insertItemWithTitle:JardLocalized(@"Upcoming meetings") action:NULL keyEquivalent:@"" atIndex:0];
+    heading.tag = upcomingMeetingMenuTag;
+    heading.enabled = NO;
+    NSInteger index = 1;
+    if (!events.count) {
+        NSMenuItem *empty = [menu insertItemWithTitle:JardLocalized(@"No upcoming meetings.") action:NULL keyEquivalent:@"" atIndex:index++];
+        empty.tag = upcomingMeetingMenuTag;
+        empty.enabled = NO;
+    } else {
+        NSCalendar *calendar = NSCalendar.currentCalendar;
+        NSDate *tomorrow = [calendar dateByAddingUnit:NSCalendarUnitDay value:1 toDate:now options:0];
+        NSDateIntervalFormatter *times = NSDateIntervalFormatter.new;
+        times.dateStyle = NSDateIntervalFormatterNoStyle;
+        times.timeStyle = NSDateIntervalFormatterShortStyle;
+        NSDateFormatter *weekday = NSDateFormatter.new;
+        weekday.locale = [NSLocale localeWithLocaleIdentifier:JardInterfaceLanguageStatus()[@"resolved"]];
+        [weekday setLocalizedDateFormatFromTemplate:@"EEE"];
+        for (JardCalendarMeeting *event in events) {
+            NSString *time = [times stringFromDate:event.start toDate:event.end];
+            if ([event.start compare:now] != NSOrderedDescending) {
+                time = [NSString stringWithFormat:@"%@ · %@", JardLocalized(@"Now"), time];
+            } else if (![calendar isDate:event.start inSameDayAsDate:now]) {
+                NSString *day = [calendar isDate:event.start inSameDayAsDate:tomorrow] ? JardLocalized(@"Tomorrow") :
+                    [weekday stringFromDate:event.start];
+                time = [NSString stringWithFormat:@"%@ %@", day, time];
+            }
+            NSString *title = [[event.title componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
+            NSMenuItem *item = [menu insertItemWithTitle:[NSString stringWithFormat:@"%@  %@", time, title]
+                action:@selector(joinUpcomingMeeting:) keyEquivalent:@"" atIndex:index++];
+            item.tag = upcomingMeetingMenuTag;
+            item.target = self;
+            item.enabled = event.link != nil;
+            item.representedObject = event.identifier;
+        }
+    }
+    NSMenuItem *separator = NSMenuItem.separatorItem;
+    separator.tag = upcomingMeetingMenuTag;
+    [menu insertItem:separator atIndex:index];
+}
+
+- (void)joinUpcomingMeeting:(NSMenuItem *)sender {
+    NSString *identifier = sender.representedObject;
+    NSArray<JardCalendarMeeting *> *events = [self.meetings calendarMenuMeetingsAt:NSDate.date];
+    if (![[events valueForKey:@"identifier"] containsObject:identifier]) return;
+    [self.meetings request:@{@"action": @"calendarEvent", @"id": identifier, @"choice": @"join"}
+        reply:^(id result, NSString *error) {
+            if (error) [self showUpdateNotice:@"Meeting action unavailable" detail:error];
+        }];
+}
+
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     if (menu != self.meetingStatusItem.menu) return;
+    [self updateUpcomingMeetingItems:menu];
     [self.systemDictation configurePasteLastMenuItem:self.meetingMenuItems[@"pasteLast"]];
     NSMenuItem *vocabulary = self.meetingMenuItems[@"vocabulary"];
     if (vocabulary && !vocabulary.hidden) {
@@ -1361,7 +1422,8 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     BOOL canCopyLatest = self.showingApp && [status[@"hasSavedMeeting"] boolValue];
     BOOL dockRequested = [self showDockIcon] && !self.hiddenLaunchRequested;
     BOOL vocabularyMenu = self.showingApp && self.systemDictation.vocabularyMenuEnabled;
-    if (!meetingControls && !dictationEnabled && !vocabularyMenu && !canCopyLatest && dockRequested) {
+    BOOL upcomingMeetings = self.showingApp && [self.meetings calendarMenuMeetingsAt:NSDate.date] != nil;
+    if (!meetingControls && !dictationEnabled && !vocabularyMenu && !upcomingMeetings && !canCopyLatest && dockRequested) {
         [self setDockIconVisible:YES];
         [self removeMeetingMenu];
         [self updateWindowClosePolicy];

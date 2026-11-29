@@ -13,6 +13,8 @@ Meeting-only behavior belongs in metadata, policy, or controls. Examples include
 
 With an empty **Meetings** list, **Before your first meeting** puts call detection and default call behavior next to **Record Meeting**. On macOS, the same panel offers system audio permission and calendar connection. These controls share their settings with **Open Meeting Settings**. When macOS refuses recording, open its privacy settings and retry from the Meetings pane.
 
+On macOS, connect Calendar and turn on **Settings → Meetings → Calendar → Show upcoming meetings in the menu bar** to see the next five meetings from your included calendars in the Jaro menu. Selecting a meeting with a call link joins the call. The menu switch and Calendar reminders work independently.
+
 Choose **Meetings → Import audio…** to turn an existing audio file into a meeting. Jaro keeps the original file in its local library and uses the same transcription, speaker labels, notes, exports, and retention as a recorded meeting. If processing is interrupted after Jaro accepts the file, it resumes from the saved audio. **Open audio** on Home imports an ordinary Session.
 
 Open a saved Session or Meeting while it is processing from the sidebar, Meetings, or search. You can play the saved audio, read available text, and continue writing in **My Notes** as the transcript finishes. Copying from the Meetings list and moving the item to Trash become available after finalization.

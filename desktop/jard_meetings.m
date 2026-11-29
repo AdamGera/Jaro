@@ -172,7 +172,14 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
 }
 
 - (BOOL)busy { return self.recordingID != nil || self.recovering; }
-- (BOOL)keepsRunning { return self.busy || self.completionSession || self.detection || (self.calendar.connected && self.calendar.reminders); }
+- (BOOL)keepsRunning {
+    return self.busy || self.completionSession || self.detection ||
+        (self.calendar.connected && (self.calendar.reminders || self.calendar.menuBar));
+}
+
+- (NSArray<JardCalendarMeeting *> *)calendarMenuMeetingsAt:(NSDate *)now {
+    return [self.calendar menuMeetingsAt:now];
+}
 
 - (BOOL)recording { return [@[@"recording", @"callEnded"] containsObject:self.phase]; }
 - (BOOL)sharesMicrophone { return self.recording && self.captureUsesSharedMicrophone; }
@@ -1226,12 +1233,14 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
         }
         [self answerCalendar:identifier choice:choice reply:reply];
         return;
-    } else if ([action isEqual:@"calendarReminders"] || [action isEqual:@"calendarInclude"] || [action isEqual:@"autoStop"]) {
+    } else if ([action isEqual:@"calendarReminders"] || [action isEqual:@"calendarMenuBar"] ||
+        [action isEqual:@"calendarInclude"] || [action isEqual:@"autoStop"]) {
         NSNumber *enabled = request[@"enabled"];
         if (enabled != (__bridge NSNumber *)kCFBooleanTrue && enabled != (__bridge NSNumber *)kCFBooleanFalse) {
             reply(nil, @"Choose whether to enable this meeting setting."); return;
         }
         if ([action isEqual:@"calendarReminders"]) [self.calendar setReminders:enabled.boolValue];
+        else if ([action isEqual:@"calendarMenuBar"]) [self.calendar setMenuBar:enabled.boolValue];
         else if ([action isEqual:@"calendarInclude"]) {
             NSString *identifier = request[@"id"];
             if (![identifier isKindOfClass:NSString.class] || ![self.calendar setIncluded:enabled.boolValue calendar:identifier]) {

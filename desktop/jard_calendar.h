@@ -16,14 +16,16 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
 
 @interface JardCalendar : NSObject
 - (instancetype)initWithChanged:(void (^)(void))changed;
-@property(nonatomic, readonly) BOOL connected, reminders;
+@property(nonatomic, readonly) BOOL connected, reminders, menuBar;
 @property(nonatomic, readonly) NSInteger lead;
 @property(nonatomic, readonly) NSArray<JardCalendarMeeting *> *meetings;
 - (NSDictionary *)statusAt:(NSDate *)now;
+- (NSArray<JardCalendarMeeting *> *)menuMeetingsAt:(NSDate *)now;
 - (void)refreshAt:(NSDate *)now;
 - (void)connect:(void (^)(NSString *error))reply;
 - (void)disconnect;
 - (void)setReminders:(BOOL)enabled;
+- (void)setMenuBar:(BOOL)enabled;
 - (void)setLead:(NSInteger)minutes;
 - (BOOL)setIncluded:(BOOL)included calendar:(NSString *)identifier;
 - (void)shutdown;

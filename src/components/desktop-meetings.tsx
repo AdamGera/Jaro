@@ -356,6 +356,10 @@ function MeetingCalendar({ calendar, act, pending, busy }: {
           </select>
         )}
       </SettingRow>}
+      <SettingRow icon={CalendarDays} title="Show upcoming meetings in the menu bar">
+        {labels => <input {...labels} type="checkbox" role="switch" checked={!!calendar.menuBar} disabled={pending}
+          onChange={event => void act({ action: "calendarMenuBar", enabled: event.target.checked })} />}
+      </SettingRow>
       {calendar.calendars.length > 0 && <SettingDisclosure icon={CalendarDays} title={`Calendars (${calendar.calendars.filter(item => item.included).length} of ${calendar.calendars.length})`}>
         {calendar.calendars.map(item => <SettingRow icon={CalendarDays} title={item.title} context={item.source} key={item.id} find={false}>
           {labels => (
@@ -365,7 +369,7 @@ function MeetingCalendar({ calendar, act, pending, busy }: {
         </SettingRow>)}
       </SettingDisclosure>}
       <section className="meeting-upcoming" aria-labelledby="meeting-upcoming-title">
-        <h4 id="meeting-upcoming-title">Upcoming meetings</h4>
+        <h4 id="meeting-upcoming-title">{t("Upcoming meetings")}</h4>
         {calendar.upcoming.length ? <ul>{calendar.upcoming.map(event => <li key={event.id} className="meeting-calendar-event">
           <div><strong dir="auto">{event.title}</strong>
             <small>{eventTime.format(event.start * 1000)}{event.provider && ` · ${event.provider}`}</small></div>
