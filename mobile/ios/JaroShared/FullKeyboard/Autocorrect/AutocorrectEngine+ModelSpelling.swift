@@ -14,10 +14,9 @@ extension AutocorrectEngine {
     }
 
     func modelCandidateSpelling(_ word: String, typed token: String) -> String? {
-        if addsCapitals, !token.dropFirst().contains(where: \.isUppercase), let spelling = modelSpelling(of: word) {
-            return spelling
-        }
-        guard language == .english, let name = properNoun(for: word) else { return nil }
-        return Self.matchCase(of: token, onto: name)
+        guard addsCapitals, !token.dropFirst().contains(where: \.isUppercase) else { return nil }
+        if let spelling = modelSpelling(of: word) { return spelling }
+        guard let capitalised = nounCapitalised(for: word, typed: token) else { return nil }
+        return Self.matchCase(of: token, onto: capitalised)
     }
 }

@@ -1263,7 +1263,7 @@ final class AutocorrectEngine {
     /// `typed` is what you typed, which finds the word before it when a correction changed
     /// `word`. Words the list doesn't know, and every other language, keep the dictionary's
     /// rule.
-    private func nounCapitalised(for word: String, typed token: String) -> String? {
+    func nounCapitalised(for word: String, typed token: String) -> String? {
         guard language == .german, let capitals = germanNouns,
               let capitalise = capitals.capitalises(word, after: Self.previousWord(beforeInput ?? "", token: token)),
               capitalise, let first = word.first

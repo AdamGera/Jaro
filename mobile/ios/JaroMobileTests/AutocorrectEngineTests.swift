@@ -1402,6 +1402,32 @@ final class AutocorrectEngineTests: XCTestCase {
         XCTAssertNil(engine.autocorrect.modelSpelling(of: "iphone"), "a mismatched model must not supply spellings")
     }
 
+    func testModelCompletionsUseGermanNounCapitalization() throws {
+        let model = try XCTUnwrap(TypingDecoderModel.bundled("de"))
+        let autocorrect = stubbed { $0.valid = ["das", "haus"] }
+        autocorrect.setLanguage(.german, available: ["de"])
+        autocorrect.germanCapitals = GermanCapitals(percentages: ["haus": 99])
+        autocorrect.isEnabled = false
+
+        func completion() -> String? {
+            autocorrect.suggestions(beforeInput: "das hau", field: .text, autocorrectionType: .default,
+                                    predictionModel: model).dropFirst().first?.replacement
+        }
+        XCTAssertEqual(completion(), "Haus")
+        autocorrect.addsCapitals = false
+        XCTAssertEqual(completion(), "haus")
+    }
+
+    func testModelStripCapitalizesDictionaryNamesInFrenchAndSpanish() {
+        for (language, word, name) in [(KeyboardLanguage.french, "paris", "Paris"), (.spanish, "madrid", "Madrid")] {
+            let autocorrect = stubbed { $0.capitalised = [name] }
+            autocorrect.setLanguage(language, available: [language.rawValue])
+            XCTAssertEqual(autocorrect.modelCandidateSpelling(word, typed: String(word.prefix(3))), name)
+            autocorrect.addsCapitals = false
+            XCTAssertNil(autocorrect.modelCandidateSpelling(word, typed: String(word.prefix(3))))
+        }
+    }
+
     func testSentenceStartSpellingsApplyAfterSpatialCorrection() throws {
         try useDecoder()
         target.autocapitalizationType = .sentences
@@ -1409,12 +1435,13 @@ final class AutocorrectEngineTests: XCTestCase {
         typeTaps("chatgpy")
         XCTAssertEqual(target.text, "ChatGPT ")
 
-        let points = try "sigma".map { letter in
+        XCTAssertEqual(engine.autocorrect.modelSpelling(of: "Mig"), "MiG")
+        let points = try "mug".map { letter in
             let frame = try XCTUnwrap(engine.layout.key(.character(String(letter)))).frame
             return CGPoint(x: frame.midX, y: frame.midY)
         }
         engine.autocorrect.decoderTaps = points
-        XCTAssertEqual(fix(engine.autocorrect, "Figma"), "Sigma", "spelling must follow a confident decoder decision")
+        XCTAssertEqual(fix(engine.autocorrect, "Mig"), "Mug", "spelling must follow a confident decoder decision")
     }
 
     func testSentenceStartSpellingSurvivesDictionaryCorrection() {
