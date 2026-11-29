@@ -80,9 +80,9 @@ INPUT keyboard_input(WORD key, DWORD flags, HKL layout) {
 }
 
 bool dictation_activity_name(const char *token, char name[64]) {
-    (void)token;
-    (void)name;
-    return false;
+    if (strcmp(token, "00112233445566778899aabbccddeeff")) return false;
+    snprintf(name, 64, "Local\\JaroPasteFixture-%lu", (unsigned long)GetCurrentProcessId());
+    return true;
 }
 
 static int attempt_with_activity(PasteClipboard *clipboard, DictationTarget target, const volatile LONG *activity) {
@@ -203,6 +203,35 @@ int main(void) {
         DestroyWindow(shell_window);
         shell_window = NULL;
     }
+
+    const char payload[] = "take without a window";
+    PasteRequest request = {.revision = 10, .length = sizeof(payload) - 1};
+    frontend = (DictationTarget){0};
+    previous_attempts = input_attempts;
+    put_text(external_owner, L"original copy");
+    assert(paste_request(&clipboard, &request, payload) == 2);
+    memcpy(request.channel, "00112233445566778899aabbccddeeff", sizeof(request.channel));
+    assert(paste_request(&clipboard, &request, payload) == PASTE_CONTINUATION_CHANGED);
+    char name[64];
+    assert(dictation_activity_name("00112233445566778899aabbccddeeff", name));
+    HANDLE activity_mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof(LONG), name);
+    assert(activity_mapping);
+    LONG *activity = MapViewOfFile(activity_mapping, FILE_MAP_WRITE, 0, 0, sizeof(LONG));
+    assert(activity);
+    *activity = 11;
+    assert(paste_request(&clipboard, &request, payload) == PASTE_CONTINUATION_CHANGED);
+    *activity = 10;
+    frontend = (DictationTarget){owner, owner, GetCurrentProcessId()};
+    assert(paste_request(&clipboard, &request, payload) == PASTE_TARGET_LOST);
+    expect_text(owner, L"original copy");
+    frontend = (DictationTarget){0};
+    assert(paste_request(&clipboard, &request, payload) == PASTE_COPIED);
+    assert(input_attempts == previous_attempts && !clipboard.restore_at);
+    expect_text(owner, L"take without a window");
+    assert_private_copy(owner, L"CanIncludeInClipboardHistory");
+    assert_private_copy(owner, L"CanUploadToCloudClipboard");
+    UnmapViewOfFile(activity);
+    CloseHandle(activity_mapping);
 
     DestroyWindow(external_owner);
     DestroyWindow(owner);

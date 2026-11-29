@@ -61,6 +61,7 @@ typedef struct {
     DWORD since;
     HWND object_window;
     LONG object, child;
+    bool no_foreground;
 } FocusWatch;
 
 static FocusWatch dictation_focus, recovery_focus;
@@ -189,9 +190,17 @@ static void emit(const char *event) {
     fflush(stdout);
 }
 
+static bool watching_focus(const FocusWatch *watch) {
+    return watch->target.window || watch->no_foreground;
+}
+
+static bool focus_matches(const FocusWatch *watch, DictationTarget current) {
+    return watch->no_foreground ? !current.window : same_target(watch->target, current);
+}
+
 static void lose_focus(FocusWatch *watch, const char *message) {
-    if (watch->target.window) {
-        watch->target = (DictationTarget){0};
+    if (watching_focus(watch)) {
+        *watch = (FocusWatch){0};
         emit(message);
     }
 }
@@ -510,11 +519,11 @@ static LRESULT CALLBACK mouse_hook(int code, WPARAM event, LPARAM payload) {
 }
 
 static bool watching_event(const FocusWatch *watch, DWORD occurred) {
-    return watch->target.window && (int32_t)(occurred - watch->since) >= 0;
+    return watching_focus(watch) && (int32_t)(occurred - watch->since) >= 0;
 }
 
 static bool focus_event_changed(const FocusWatch *watch, DictationTarget current, DWORD occurred) {
-    return watching_event(watch, occurred) && !same_target(watch->target, current);
+    return watching_event(watch, occurred) && !focus_matches(watch, current);
 }
 
 static bool focus_object_changed(FocusWatch *watch, HWND window, LONG object, LONG child, DWORD occurred) {
@@ -538,9 +547,11 @@ static void CALLBACK focus_event(HWINEVENTHOOK hook, DWORD event, HWND window, L
         foreground_rearm_window = window;
         foreground_rearm_at = GetTickCount();
     }
-    if (!dictation_focus.target.window && !recovery_focus.target.window) return;
+    if (!watching_focus(&dictation_focus) && !recovery_focus.target.window) return;
     DictationTarget current = active_target();
     bool changed = focus_event_changed(&dictation_focus, current, occurred);
+    if (dictation_focus.no_foreground && event == EVENT_SYSTEM_FOREGROUND && window &&
+        watching_event(&dictation_focus, occurred)) changed = true;
     bool recovery_changed = focus_event_changed(&recovery_focus, current, occurred);
     bool object_changed = false, recovery_object_changed = false;
     if (event == EVENT_OBJECT_FOCUS) {
@@ -572,27 +583,39 @@ static void print_target(const char *event, DictationTarget target, bool include
     fflush(stdout);
 }
 
-static DictationTarget posted_target(WPARAM window, LPARAM revision) {
-    DictationTarget target = active_target();
-    if (target.window != (HWND)window || (activity && *activity != (LONG)revision))
-        return (DictationTarget){0};
-    return target;
+static bool posted_target(WPARAM window, LPARAM revision, DictationTarget *target) {
+    *target = active_target();
+    if (target->window == (HWND)window && (!activity || *activity == (LONG)revision)) return true;
+    *target = (DictationTarget){0};
+    return false;
 }
 
-static void assign_dictation_focus(DictationTarget target) {
-    if (!same_target(dictation_focus.target, target)) {
-        if (dictation_focus.target.window) {
+static void assign_dictation_focus(DictationTarget target, bool no_foreground) {
+    if (dictation_focus.no_foreground != no_foreground || !focus_matches(&dictation_focus, target)) {
+        if (watching_focus(&dictation_focus)) {
             input_activity();
             lose_focus(&dictation_focus, "focus-lost");
         }
         watch_focus(&dictation_focus, target);
+        dictation_focus.no_foreground = no_foreground;
+    }
+}
+
+static void print_capture_target(const char *event, DictationTarget target, bool no_foreground) {
+    if (no_foreground) {
+        printf("%s 0 0 0 no-foreground %lu\n", event, (unsigned long)(DWORD)*activity);
+        fflush(stdout);
+    } else {
+        print_target(event, target, true);
     }
 }
 
 static void announce_start(WPARAM window, LPARAM revision, bool raw) {
-    DictationTarget target = posted_target(window, revision);
-    assign_dictation_focus(target);
-    print_target(raw ? "start-raw" : "start", target, true);
+    DictationTarget target;
+    bool current = posted_target(window, revision, &target);
+    bool no_foreground = current && !target.window && activity;
+    assign_dictation_focus(target, no_foreground);
+    print_capture_target(raw ? "start-raw" : "start", target, no_foreground);
 }
 
 static void command_target(DWORD request, bool recovery) {
@@ -601,16 +624,18 @@ static void command_target(DWORD request, bool recovery) {
         close_paste_picker();
         if (reset_recovery_focus()) emit("paste-focus-lost");
     }
+    char event[32];
+    snprintf(event, sizeof(event), "command-focus %lu", (unsigned long)request);
     if (recovery) {
         recovery_pending = false;
         recovery_window = NULL;
         watch_focus(&recovery_focus, target);
+        print_target(event, target, false);
     } else {
-        assign_dictation_focus(target);
+        bool no_foreground = !target.window && activity;
+        assign_dictation_focus(target, no_foreground);
+        print_capture_target(event, target, no_foreground);
     }
-    char event[32];
-    snprintf(event, sizeof(event), "command-focus %lu", (unsigned long)request);
-    print_target(event, target, !recovery);
 }
 
 static void request_paste_picker(void) {
@@ -624,9 +649,9 @@ static void request_paste_picker(void) {
 }
 
 static void poll_gesture(void) {
-    if (dictation_focus.target.window || recovery_focus.target.window) {
+    if (watching_focus(&dictation_focus) || recovery_focus.target.window) {
         DictationTarget current = active_target();
-        bool changed = dictation_focus.target.window && !same_target(dictation_focus.target, current);
+        bool changed = watching_focus(&dictation_focus) && !focus_matches(&dictation_focus, current);
         bool recovery_changed = recovery_focus.target.window && (!same_target(recovery_focus.target, current) ||
             (picker_guard && recovery_focus.target.focus != current.focus));
         if (changed || recovery_changed) input_activity();
@@ -810,8 +835,11 @@ static int monitor(void) {
             else if (message.message == EVENT_CANCEL) emit("cancel");
             else if (message.message == EVENT_ESCAPE) emit("escape");
             else if (message.message == EVENT_RECOVERY_TARGET) {
-                if (recovery_pending && recovery_window && (HWND)message.wParam == recovery_window)
-                    watch_focus(&recovery_focus, posted_target(message.wParam, message.lParam));
+                if (recovery_pending && recovery_window && (HWND)message.wParam == recovery_window) {
+                    DictationTarget target;
+                    posted_target(message.wParam, message.lParam, &target);
+                    watch_focus(&recovery_focus, target);
+                }
             }
             else if (message.message == EVENT_PASTE_FOCUS_LOST) {
                 if (!active_picker) close_paste_picker();

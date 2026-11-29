@@ -128,13 +128,29 @@ int main(void) {
     puts("The Windows gesture poll finishes on modifier release and cancels on a conflicting modifier.");
 
     focus_queries = 0;
+    DictationTarget posted;
     start_dictation(true);
     assert(!focus_queries);
     assert(PeekMessageW(&message, NULL, EVENT_START, EVENT_START, PM_REMOVE));
-    assert(same_target(posted_target(message.wParam, message.lParam), frontend) && focus_queries == 1);
+    assert(posted_target(message.wParam, message.lParam, &posted));
+    assert(same_target(posted, frontend) && focus_queries == 1);
     ++revision;
-    assert(!posted_target(message.wParam, message.lParam).window);
+    assert(!posted_target(message.wParam, message.lParam, &posted) && !posted.window);
     puts("Shortcut callbacks defer focus inspection and reject a stale target.");
+
+    DictationTarget previous_frontend = frontend;
+    frontend = (DictationTarget){0};
+    announce_start(0, revision - 1, false);
+    assert(!watching_focus(&dictation_focus));
+    announce_start(0, revision, false);
+    assert(dictation_focus.no_foreground && focus_matches(&dictation_focus, frontend));
+    dictation_focus.since = 300;
+    focus_event(NULL, EVENT_SYSTEM_FOREGROUND, previous_frontend.window, OBJID_WINDOW, 0, 1, 299);
+    assert(dictation_focus.no_foreground);
+    focus_event(NULL, EVENT_SYSTEM_FOREGROUND, previous_frontend.window, OBJID_WINDOW, 0, 1, 301);
+    assert(!watching_focus(&dictation_focus));
+    frontend = previous_frontend;
+    puts("A no-foreground start loses its watch even if a briefly foregrounded app already closed.");
 
     keys[VK_LCONTROL] = keys[VK_LSHIFT] = false;
     recording = locked = false;

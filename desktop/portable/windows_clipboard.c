@@ -172,6 +172,7 @@ static bool shell_without_editor(DictationTarget target) {
 
 static bool can_send(DictationTarget target, bool exact_focus) {
     DictationTarget current = active_target();
+    if (!target.window) return !current.window;
     if (!same_target(target, current) || (exact_focus && target.focus != current.focus)) return false;
     const int keys[] = {VK_MENU, VK_SHIFT, VK_CONTROL, VK_LWIN, VK_RWIN};
     for (size_t index = 0; index < sizeof(keys) / sizeof(keys[0]); ++index) {
@@ -243,19 +244,21 @@ static void serve_clipboard(DWORD duration) {
 
 static int paste_dictation(PasteClipboard *clipboard, HGLOBAL *text, DictationTarget target, bool terminal,
                            const volatile LONG *activity, DWORD expected) {
+    bool no_foreground = !target.window;
+    if (no_foreground && !activity) return PASTE_TARGET_LOST;
     for (int attempt = 0; attempt < 25 && !can_send(target, false); ++attempt) {
         if (!same_target(target, active_target())) break;
         serve_clipboard(12);
     }
     if (!can_send(target, false)) return PASTE_TARGET_LOST;
     if (activity && (DWORD)*activity != expected) return PASTE_CONTINUATION_CHANGED;
-    bool elevated = target_is_elevated(target);
-    bool shell = shell_without_editor(target);
-    bool copy_only = elevated || shell;
+    bool elevated = !no_foreground && target_is_elevated(target);
+    bool shell = !no_foreground && shell_without_editor(target);
+    bool copy_only = no_foreground || elevated || shell;
     // A shell window can acquire an editor without changing its top-level handle.
     if (!can_send(target, shell)) return PASTE_TARGET_LOST;
     // Copy the current take by itself. A guarded request may include the previous take.
-    if (copy_only && activity) return PASTE_CONTINUATION_CHANGED;
+    if (copy_only && activity && !no_foreground) return PASTE_CONTINUATION_CHANGED;
     int unavailable = elevated ? PASTE_TARGET_ELEVATED : PASTE_CLIPBOARD_UNAVAILABLE;
     if (!open_clipboard(clipboard->owner)) return unavailable;
     bool retain = owns_clipboard(clipboard);
@@ -308,7 +311,9 @@ static int paste_dictation(PasteClipboard *clipboard, HGLOBAL *text, DictationTa
 }
 
 static int paste_request(PasteClipboard *clipboard, const PasteRequest *request, const char *payload) {
-    if (!request->window || !request->process || request->terminal > 1) return 2;
+    bool valid_target = request->window ? request->process != 0
+        : !request->focus && !request->process && request->channel[0];
+    if (!valid_target || request->terminal > 1) return 2;
     char token[33] = {0}, name[64];
     HANDLE mapping = NULL;
     const volatile LONG *activity = NULL;

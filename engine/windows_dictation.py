@@ -26,6 +26,7 @@ PASTE_COPIED_MESSAGE = "Windows couldn’t complete the paste. Dictation was cop
 PASTE_CONTINUATION_CHANGED = 6
 PASTE_TARGET_ELEVATED = 7
 PASTE_COPIED = 8
+NO_FOREGROUND = ("0", "0", "0")
 PASTE_REQUEST = Struct("<QQIIII32s")
 FOCUS_REQUEST = Struct("<cI")
 MOUSE_RECORD_REQUEST = Struct("<cII")
@@ -468,11 +469,17 @@ class WindowsDictation(PortableDictation):
             self.reset_gesture()
         await super().clear_capture(keep_focus=keep_focus)
 
-    def set_capture_target(self, focus, application):
+    def set_capture_target(self, fields, application):
+        focus = self.event_target(fields)
+        revision = self.input_revision
+        if tuple(fields) == NO_FOREGROUND and application.startswith("no-foreground "):
+            stamp = application.removeprefix("no-foreground ")
+            if stamp.isascii() and stamp.isdecimal() and len(stamp) <= 10 and int(stamp) <= 0xFFFFFFFF:
+                focus, application, revision = NO_FOREGROUND, "", int(stamp)
         if self.focus != focus:
             self.clear_focus()
             self.focus = focus
-        self.take_input_revision = self.input_revision
+        self.take_input_revision = revision
         self.application = application.removesuffix(".exe")[:256]
 
     async def output_context(self, read_site, *, annotation=False):
@@ -581,11 +588,10 @@ class WindowsDictation(PortableDictation):
             if self.command_focus is not None and len(fields) >= 5:
                 sequence, recovery, reply = self.command_focus
                 if fields[1] == str(sequence) and not reply.done():
-                    focus = self.event_target(fields[2:5])
                     if recovery:
-                        self.recovery_focus = focus
+                        self.recovery_focus = self.event_target(fields[2:5])
                     else:
-                        self.set_capture_target(focus, fields[5] if len(fields) == 6 else "")
+                        self.set_capture_target(fields[2:5], fields[5] if len(fields) == 6 else "")
                     reply.set_result(True)
         elif action == "paste-picker":
             fields = event.split()
@@ -616,13 +622,12 @@ class WindowsDictation(PortableDictation):
                 fields = event.split(" ", 4)
                 if len(fields) < 4 or not all(part.isascii() and part.isdecimal() for part in fields[1:4]):
                     return
-                focus = self.event_target(fields[1:4])
                 if action == "paste-last":
-                    self.recovery_focus = focus
+                    self.recovery_focus = self.event_target(fields[1:4])
                     self.phase = "pasting"
                     self.action = asyncio.create_task(self.paste_last())
                     return
-                self.set_capture_target(focus, fields[4] if len(fields) == 5 else "")
+                self.set_capture_target(fields[1:4], fields[4] if len(fields) == 5 else "")
                 self.gesture_accepted = True
                 self.schedule(raw=action == "start-raw")
             elif starting and not self.gesture_accepted:
@@ -740,24 +745,29 @@ class WindowsDictation(PortableDictation):
     def prepare_delivery(self, *, raw=False):
         focus, revision, terminal = self.focus, self.focus_revision, self.terminal
         input_revision = self.take_input_revision
+        channel = self.activity_channel
+
+        def allowed():
+            return self.focus_revision == revision and (focus != NO_FOREGROUND or channel == self.activity_channel)
 
         async def deliver(text):
-            return await self.paste_to(text, focus, lambda: self.focus_revision == revision, terminal, input_revision, raw=raw)
+            return await self.paste_to(text, focus, allowed, terminal, input_revision, raw=raw)
 
         return deliver
 
     async def paste_to(self, text, focus, allowed, terminal, revision, *, raw=False):
         channel = self.activity_channel
-        can_continue = not raw and channel is not None and self.input_revision == revision
+        no_foreground = focus == NO_FOREGROUND
+        can_continue = not no_foreground and not raw and channel is not None and self.input_revision == revision
         previous, self.last_insertion = self.last_insertion, None
         inserted = text
-        if focus is None or not allowed():
+        if focus is None or (no_foreground and not channel) or not allowed():
             return COPY_LAST
         if can_continue and previous and previous[:2] == (focus, revision):
             inserted = join_dictation(previous[2], text)
-        guard = (channel, str(revision)) if inserted != text else ()
+        guard = (channel, str(revision)) if no_foreground or inserted != text else ()
         status = await self.paste_attempt(inserted, focus, allowed, terminal, guard)
-        if status == PASTE_CONTINUATION_CHANGED and guard:
+        if status == PASTE_CONTINUATION_CHANGED and guard and not no_foreground:
             inserted = text
             if not allowed():
                 return COPY_LAST

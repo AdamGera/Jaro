@@ -11,7 +11,7 @@ from portable_dictation_history import DEFAULT, PortableDictationHistory
 from portable_capture import CaptureError
 from portable_dictation import OutputContext
 from windows_dictation import (
-    COPY_LAST, ELEVATED_COPY_LAST, FOCUS_REQUEST, MOUSE_RECORD_REQUEST, PASTE_CONTINUATION_CHANGED, PASTE_COPIED, PASTE_COPIED_MESSAGE, PASTE_REQUEST,
+    COPY_LAST, ELEVATED_COPY_LAST, FOCUS_REQUEST, MOUSE_RECORD_REQUEST, NO_FOREGROUND, PASTE_CONTINUATION_CHANGED, PASTE_COPIED, PASTE_COPIED_MESSAGE, PASTE_REQUEST,
     PASTE_TARGET_ELEVATED, PICKER_HEADER,
     WindowsDictation, join_dictation, windows_shortcut_parts,
 )
@@ -57,6 +57,41 @@ class WindowsDictationTests(unittest.IsolatedAsyncioTestCase):
         self.dictation.schedule.assert_called_with(released_at=12.5)
         self.assertEqual(self.dictation.focus, ("12", "34", "56"))
         self.dictation.cancel_capture.assert_not_awaited()
+
+    async def test_explicit_no_foreground_take_copies_only_with_its_input_revision(self):
+        controller = self.dictation
+        controller.activity_channel = "b" * 32
+        controller.paste_attempt = AsyncMock(side_effect=[PASTE_COPIED, PASTE_CONTINUATION_CHANGED])
+        controller.show_paste_notice = AsyncMock()
+        await controller.handle_event("start 0 0 0 no-foreground 17")
+        self.assertEqual(controller.focus, NO_FOREGROUND)
+        self.assertEqual(controller.application, "")
+        delivery = controller.prepare_delivery()
+        self.assertEqual(await delivery("Keep this take."), PASTE_COPIED_MESSAGE)
+        self.assertEqual(controller.paste_attempt.await_args.args[0:2], ("Keep this take.", NO_FOREGROUND))
+        self.assertEqual(controller.paste_attempt.await_args.args[4], (controller.activity_channel, "17"))
+        controller.show_paste_notice.assert_awaited_once()
+        self.assertIsNone(controller.last_insertion)
+        self.assertEqual(await delivery("Input has changed."), COPY_LAST)
+        self.assertEqual(controller.paste_attempt.await_count, 2)
+
+    async def test_lost_or_unverified_no_foreground_target_leaves_clipboard_alone(self):
+        controller = self.dictation
+        controller.activity_channel = "b" * 32
+        controller.paste_attempt = AsyncMock()
+        for event in ("start 0 0 0", "start-raw 0 0 0 no-foreground 4294967296"):
+            await controller.handle_event(event)
+            self.assertIsNone(controller.focus)
+            self.assertEqual(await controller.prepare_delivery()("Keep in History."), COPY_LAST)
+        await controller.handle_event("start 0 0 0 no-foreground 17")
+        lost = controller.prepare_delivery()
+        await controller.handle_event("focus-lost")
+        await controller.handle_event("start 0 0 0 no-foreground 18")
+        self.assertEqual(await lost("Focus left."), COPY_LAST)
+        old_listener = controller.prepare_delivery()
+        controller.activity_channel = "a" * 32
+        self.assertEqual(await old_listener("The old listener stopped."), COPY_LAST)
+        controller.paste_attempt.assert_not_awaited()
 
     async def test_command_target_discards_stale_replies_and_tracks_the_original_field(self):
         controller = self.dictation
