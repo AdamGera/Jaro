@@ -131,6 +131,8 @@ html[data-native-window] .workspace-actions { height: var(--window-header-height
 .workspace-settings[data-pane="meetings"] h1 { margin-bottom: .85rem; }
 .meetings-workspace { display: grid; gap: .9rem; }
 .meeting-workspace-setup { max-inline-size: 44rem; }
+.meeting-workspace-retention { display: flex; align-items: flex-start; gap: .4rem; margin-block: .6rem 0; color: var(--quiet); font-size: .8rem; }
+.meeting-workspace-retention svg { width: .85rem; height: .85rem; flex: none; margin-block-start: .2em; }
 .meeting-workspace-controls { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; }
 .meeting-workspace-controls p, .meeting-workspace-list p { color: var(--quiet); font-size: .85rem; }
 .meeting-live-time { display: inline-flex; align-items: center; gap: .5rem; font-variant-numeric: tabular-nums; }

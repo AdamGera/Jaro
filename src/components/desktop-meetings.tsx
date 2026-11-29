@@ -1,7 +1,7 @@
 import { TranscriptEditingPreference } from "./meeting-transcript-edit"
 import { useInterfaceLanguage } from "@/interface-language"
 import { useEffect, useEffectEvent, useState } from "react"
-import { Activity, AudioLines, Bell, BookOpen, CalendarDays, Clock, FileText, Folder, HardDrive, History, Monitor, Pencil, SlidersHorizontal, Sparkles, Square, Video } from "lucide-react"
+import { Activity, AudioLines, Bell, BookOpen, CalendarDays, Clock, FileText, Folder, HardDrive, History, Lock, Monitor, Pencil, SlidersHorizontal, Sparkles, Square, Video } from "lucide-react"
 import { AlertDialog } from "radix-ui"
 import { meetingAudioWarning, meetingTimeFormat, useDesktopMeeting } from "@/desktop-meeting"
 import type { DesktopBridge, DesktopMeetingAction, DesktopMeetingCalendar, DesktopMeetingOutput, MeetingIndicatorCorner } from "@/desktop"
@@ -326,6 +326,20 @@ export function MeetingCalendarAccess({ calendar, act, pending }: {
   </SettingRow>
 }
 
+export function MeetingCalendarReminders({ calendar, act, pending }: {
+  calendar: DesktopMeetingCalendar; act: (action: DesktopMeetingAction) => Promise<void>; pending: boolean
+}) {
+  const { t } = useInterfaceLanguage()
+  if (!calendar.connected) return null
+  return <SettingRow icon={Bell} title={t("Remind me before meetings")}
+    detail={t("Record from a reminder, or join and record if the event has a meeting link.")}>
+    {labels => (
+      <input {...labels} type="checkbox" role="switch" checked={calendar.reminders} disabled={pending}
+        onChange={event => void act({ action: "calendarReminders", enabled: event.target.checked })} />
+    )}
+  </SettingRow>
+}
+
 function MeetingCalendar({ calendar, act, pending, busy }: {
   calendar: DesktopMeetingCalendar; act: (action: DesktopMeetingAction) => Promise<void>; pending: boolean; busy: boolean
 }) {
@@ -333,13 +347,8 @@ function MeetingCalendar({ calendar, act, pending, busy }: {
   const eventTime = meetingTimeFormat(locale, "short")
   return <SettingGroup id="meeting-calendar-title" title={t("Calendar")}>
     <MeetingCalendarAccess calendar={calendar} act={act} pending={pending} />
+    <MeetingCalendarReminders calendar={calendar} act={act} pending={pending} />
     {!!calendar.connected && <>
-      <SettingRow icon={Bell} title={t("Remind me before meetings")}>
-        {labels => (
-          <input {...labels} type="checkbox" role="switch" checked={calendar.reminders} disabled={pending}
-            onChange={event => void act({ action: "calendarReminders", enabled: event.target.checked })} />
-        )}
-      </SettingRow>
       {!!calendar.reminders && <SettingRow icon={Clock} title="Reminder time">
         {labels => (
           <select {...labels} value={calendar.lead} disabled={pending} onChange={event => void act({ action: "calendarLead", minutes: Number(event.target.value) })}>
@@ -487,26 +496,42 @@ function MeetingWritingPreference({ portable = false }: { portable?: boolean }) 
   </>
 }
 
+const meetingRetentionEndpoint = "/api/meetings/retention"
+
+function useRetentionDays(endpoint: string) {
+  const [days, setDays] = useState<number | null>()
+  useEffect(() => {
+    const controller = new AbortController()
+    void fetch(endpoint, { cache: "no-store", signal: controller.signal }).then(async response => {
+      if (!response.ok) return
+      const result = await response.json()
+      if (!controller.signal.aborted && (result.days === null || Number.isInteger(result.days))) setDays(result.days)
+    }).catch(() => {})
+    return () => controller.abort()
+  }, [endpoint])
+  return [days, setDays] as const
+}
+
+export function MeetingRetentionNotice() {
+  const { t } = useInterfaceLanguage()
+  const [days] = useRetentionDays(meetingRetentionEndpoint)
+  if (days === undefined) return null
+  const message = days === 0 ? t("New meeting transcripts and notes stay on this device until you delete them.")
+    : t("New meeting transcripts and notes stay on this device for {duration}, then move to Trash.",
+      { duration: t(days === null || days === 1 ? "24 hours" : `${days} days`) })
+  return <p className="meeting-workspace-retention"><Lock aria-hidden="true" />{message}</p>
+}
+
 function RetentionPreference({ kind, portable = false }: { kind: "meeting" | "audio"; portable?: boolean }) {
   const { t } = useInterfaceLanguage()
   const audio = kind === "audio"
-  const endpoint = audio ? "/api/meetings/audio-retention" : "/api/meetings/retention"
-  const [days, setDays] = useState<number | null>()
+  const endpoint = audio ? "/api/meetings/audio-retention" : meetingRetentionEndpoint
+  const [days, setDays] = useRetentionDays(endpoint)
   const [choice, setChoice] = useState<number>()
   const [pending, setPending] = useState(false)
   const [error, setError] = useState("")
   const duration = choice === 1 ? "24 hours" : `${choice} days`
   const trash = portable ? "the system Trash" : "the macOS Trash"
-
-  useEffect(() => {
-    const controller = new AbortController()
-    void fetch(endpoint, { signal: controller.signal }).then(async response => {
-      if (!response.ok) return
-      const result = await response.json()
-      if (!controller.signal.aborted) setDays(result.days)
-    }).catch(() => {})
-    return () => controller.abort()
-  }, [endpoint])
 
   async function change(next: number) {
     setPending(true)

@@ -7,7 +7,7 @@ import { useInterfaceLanguage } from "@/interface-language"
 import type { PortableCallControls } from "@/portable-calls"
 import { useSessionList, type SessionSummary } from "@/session-list"
 import { clock } from "@/speaker-activity"
-import { MeetingCalendarAccess, MeetingPermissionActions } from "./desktop-meetings"
+import { MeetingCalendarAccess, MeetingCalendarReminders, MeetingPermissionActions, MeetingRetentionNotice } from "./desktop-meetings"
 import { MeetingAudioAccess } from "./meeting-audio-access"
 import { MeetingCallStart } from "./meeting-calls"
 import { SettingGroup } from "./settings-rows"
@@ -111,8 +111,12 @@ export function MeetingsWorkspace({ native, options, portable, calls, busy, curr
           onChange={request => void act(request)} /> :
           calls?.status ? <MeetingCallStart detection={calls.status.enabled} policy={calls.status.defaultPolicy} pending={calls.pending}
             onChange={request => void calls.update(request)} /> : null}
-        {meeting?.calendar ? <MeetingCalendarAccess calendar={meeting.calendar} act={act} pending={pending} /> : null}
+        {meeting?.calendar ? <>
+          <MeetingCalendarAccess calendar={meeting.calendar} act={act} pending={pending} />
+          <MeetingCalendarReminders calendar={meeting.calendar} act={act} pending={pending} />
+        </> : null}
       </SettingGroup>
+      <MeetingRetentionNotice />
     </div> : null}
     <label className="meeting-workspace-search">
       <Search aria-hidden="true" />
