@@ -426,7 +426,7 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
       {list.error ? <button className="sidebar-retry" onClick={list.refresh}>Couldn’t load sessions. Retry</button>
         : !list.rows.length && <p>{list.loading ? t("Loading sessions…") : t("No saved sessions yet.")}</p>}
       {list.rows.map(row => <div key={row.id} className="sidebar-row" data-current={!pane && row.id === currentId}>
-        <button className="library-open" disabled={busy || row.status === "processing"}
+        <button className="library-open" disabled={busy}
           aria-current={!pane && row.id === currentId ? "page" : undefined} title={row.name + " · " + date.format(new Date(row.created))}
           onClick={() => void select(row.id)}>
           {row.meeting ? <UsersRound aria-label="Meeting" /> : <FileAudio2 aria-hidden="true" />}<span dir="auto">{row.name}</span>

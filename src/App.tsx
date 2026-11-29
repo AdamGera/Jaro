@@ -705,6 +705,10 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
   // While a recording is processing, refresh its readable transcript whenever coverage advances.
   const processingId = current && (current.saved?.status === "processing" || waitingForFinalization) ? current.id : null
   const processingMeeting = !!current?.saved?.meeting
+  const showFinalizedSession = useEffectEvent((saved: SavedSession) => {
+    const route = readSessionRoute()
+    if (route.id === saved.id) showSession(saved, saved.annotation ? route.tab : tabRef.current === "notes" ? "notes" : "transcript")
+  })
   useEffect(() => {
     if (!processingId || phase !== "idle") return
     const abort = new AbortController()
@@ -722,13 +726,12 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
           } else if (found.status !== "processing" && !found.finalizationPending) {
             if (abort.signal.aborted || readSessionRoute().id !== processingId) return
             const saved = await readSession(found.id, abort.signal)
-            const route = readSessionRoute()
-            if (!abort.signal.aborted && route.id === saved.id) showSession(saved, saved.annotation ? route.tab : tabRef.current === "notes" ? "notes" : "transcript")
+            if (!abort.signal.aborted) showFinalizedSession(saved)
             return
           } else if ((found.processed !== processed || found.status !== lastState) && readSessionRoute().id === processingId) {
             const saved = await readSession(found.id, abort.signal)
             if (!abort.signal.aborted && readSessionRoute().id === saved.id) {
-              if (saved.status !== "processing" && !saved.finalizationPending) { showSession(saved, tabRef.current === "notes" ? "notes" : "transcript"); return }
+              if (saved.status !== "processing" && !saved.finalizationPending) { showFinalizedSession(saved); return }
               setCurrent({ ...saved, saved })
               setResult(previous => saved.transcript.text ? saved.transcript : previous)
               setFeedback(saved.transcript.interruption ?? "")
@@ -747,7 +750,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
   function changeTab(tab: string) {
     setActiveTab(tab)
     setJump(undefined)
-    if (current && (viewingSession || current.saved?.status === "processing")) writeSessionRoute(current.id, tab)
+    if (viewingSession && current) writeSessionRoute(current.id, tab)
   }
 
   function sessionMediaRemoved(id: string, audioRemovedAt: string) {
@@ -1099,7 +1102,8 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     </div>
   )
 
-  const viewingSession = phase === "idle" && (current?.saved?.status === "complete" || Boolean(current?.saved?.annotation) ||
+  const viewingSession = phase === "idle" && !!current?.saved
+  const canDownload = viewingSession && (current?.saved?.status === "complete" || !!current?.saved?.annotation ||
     isSettledMeeting(current?.saved))
   function newSession() {
     restoreRequest.current?.abort()
@@ -1211,7 +1215,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         </div>
         <nav ref={workspaceActions} className="workspace-actions" aria-label="Session actions">
           <div ref={setSessionToolbar} className="session-toolbar-slot" />
-          {viewingSession && <Downloads key={current?.id} item={current} compact onAudioRemoved={sessionMediaRemoved} />}
+          {canDownload && <Downloads key={current?.id} item={current} compact onAudioRemoved={sessionMediaRemoved} />}
           {hasPortableScreenRecording && <PortableScreenRecording disabled={!canRecord} hiddenWhenIdle={viewingSession} onBusy={setScreenBusy}
             languageCodes={selectedLanguages.map(language => language.code)} onSave={openAcceptedSession} />}
           <ActionTooltip label={t("New session")}>

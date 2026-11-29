@@ -166,12 +166,15 @@ export function MeetingsWorkspace({ native, options, portable, calls, busy, curr
         <ul>{rows.map(row => {
           const settled = isSettledMeeting(row)
           return <li key={row.id} className="meeting-workspace-row" data-current={currentId === row.id}>
-            <button className="meeting-workspace-open" type="button" disabled={busy || row.status === "processing"}
+            <button className="meeting-workspace-open" type="button" disabled={busy}
               onClick={() => onOpen(row.id)}>
               <strong dir="auto">{row.name}</strong>
-              <small>{[row.meetingProvider && t(row.meetingProvider), row.status === "processing" || row.finalizationPending ? t("Processing") :
-                row.status === "interrupted" ? t("Interrupted") : "", row.duration == null ? "" : clock(row.duration)]
-                .filter(Boolean).join(" · ")}</small>
+              <small>
+                {row.status !== "complete" && <span className="session-status-pill" data-status={row.status}>
+                  {t(row.status === "processing" ? "Processing" : "Interrupted")}
+                </span>}
+                {[row.meetingProvider && t(row.meetingProvider), row.duration == null ? "" : clock(row.duration)].filter(Boolean).join(" · ")}
+              </small>
             </button>
             <time dateTime={meetingStart(row)}>{timeFormat.format(new Date(meetingStart(row)))}</time>
             <Button size="icon-sm" variant="ghost" disabled={!settled || busy || !!copying} onClick={() => void copyTranscript(row)}

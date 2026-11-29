@@ -61,19 +61,30 @@
       }
     }
     if (!one(".session-heading h1")) {
-      const rows = await fetch("/api/sessions", { cache: "no-store" }).then(response => response.json())
-      if (rows[0]?.status === "processing") {
-        history.pushState(null, "", `?session=${rows[0].id}&tab=transcript`)
-        window.dispatchEvent(new PopStateEvent("popstate"))
-      } else {
-        await click(".library-open")
-      }
+      await until(() => one(".library-open")?.disabled === false, "Saved session can open while processing")
+      await click(".library-open")
     }
     await until(()=>audio()?.readyState>=1,"Audio metadata")
-    if (!one(".session-heading h1")) {
+    const overviewTab = '[role="tab"][id$="-trigger-overview"]'
+    if (!one(overviewTab)) {
       // Transition the open processing session to complete without reloading or switching sessions.
+      await until(() => one('.session-heading [data-status="processing"]'), "Processing session title and status")
+      await click('[role="tab"][id$="-trigger-notes"]')
+      const editor = '.personal-note-document[contenteditable="true"]'
+      await click(editor)
+      const documentBeforeCompletion = one(editor)
+      const note = "Keep this note when transcription finishes."
+      if (!document.execCommand("insertText", false, note)) throw Error("Could not enter the processing note")
       await fetch("/__parity/complete",{method:"POST",headers:{"x-parity-token":token}})
-      await until(()=>one(".session-heading h1") && audio()?.readyState>=1,"Audio ready after completion transition")
+      await until(()=>one(overviewTab) && audio()?.readyState>=1,"Audio ready after completion transition")
+      await until(() => one('[role="tab"][data-state="active"]')?.textContent === "My Notes" &&
+        one(editor) === documentBeforeCompletion && one(editor).textContent.includes(note), "My Notes stays open through completion")
+      await until(() => [...document.querySelectorAll('[role="status"]')].some(node => node.textContent === "Saved locally"),
+        "Processing note saved after completion")
+      const session = new URL(location.href).searchParams.get("session")
+      const savedNotes = await fetch(`/api/sessions/${session}/personal-notes`).then(response => response.json())
+      if (!JSON.stringify(savedNotes.document).includes(note)) throw Error("Processing note was not persisted")
+      results.notesAfterCompletion = true
       await click(".audio-launcher")
       await click('.play-button[aria-label="Play"]')
       await until(()=>!audio().paused && audio().currentTime>.25 && Math.max(...levels().filter(Number.isFinite),0)>.45,"Immediate playback after completion")

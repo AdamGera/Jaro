@@ -15,6 +15,8 @@ With an empty **Meetings** list, **Before your first meeting** puts call detecti
 
 Choose **Meetings → Import audio…** to turn an existing audio file into a meeting. Jaro keeps the original file in its local library and uses the same transcription, speaker labels, notes, exports, and retention as a recorded meeting. If processing is interrupted after Jaro accepts the file, it resumes from the saved audio. **Open audio** on Home imports an ordinary Session.
 
+Open a saved Session or Meeting while it is processing from the sidebar, Meetings, or search. You can play the saved audio, read available text, and continue writing in **My Notes** as the transcript finishes. Copying from the Meetings list and moving the item to Trash become available after finalization.
+
 Under **Settings → Meetings → Recording**, enable **Choose meeting audio** to limit computer audio to one playback device. The switch starts off. You can change the device during a meeting. If it disconnects, Jaro records silence on the computer-audio track and keeps the microphone on the same recording clock. On macOS, choosing a specific device requires System Audio Recording permission.
 
 On macOS, Windows 11, and Linux with PipeWire and `pipewire-bin`, you can also select an app under **Apps playing audio**. Start playback in the app so it appears in the list. Jaro keeps the selection if the app pauses or quits and resumes capture when that app plays audio again.

@@ -41,9 +41,9 @@ function SearchContent({ onChoose }: { onChoose: (id: string) => void }) {
   const { rows, loading, error, refresh } = useSessionList(true, query, "", meetingsOnly)
   const recent = !query.trim() && !meetingsOnly
   const visible = recent ? rows.slice(0, 8) : rows
-  const enabled = visible.filter(row => row.status !== "processing").map(row => row.id)
-  if (recent) enabled.unshift(newSession)
-  const active = enabled.includes(highlight) ? highlight : enabled[0]
+  const choices = visible.map(row => row.id)
+  if (recent) choices.unshift(newSession)
+  const active = choices.includes(highlight) ? highlight : choices[0]
 
   useEffect(() => {
     if (active) document.getElementById(list + active)?.scrollIntoView({ block: "nearest" })
@@ -57,22 +57,21 @@ function SearchContent({ onChoose }: { onChoose: (id: string) => void }) {
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault()
       const step = event.key === "ArrowDown" ? 1 : -1
-      setHighlight(enabled[(enabled.indexOf(active) + step + enabled.length) % enabled.length])
+      setHighlight(choices[(choices.indexOf(active) + step + choices.length) % choices.length])
     } else {
-      const index = pagedSearchIndex(event, scroll.current, enabled.indexOf(active))
-      if (index !== undefined) setHighlight(enabled[index])
+      const index = pagedSearchIndex(event, scroll.current, choices.indexOf(active))
+      if (index !== undefined) setHighlight(choices[index])
     }
   }
 
-  function option(id: string, disabled = false) {
+  function option(id: string) {
     return {
       id: list + id,
       role: "option",
       "aria-selected": active === id,
-      "aria-disabled": disabled || undefined,
-      onPointerMove: () => { if (!disabled) setHighlight(id) },
+      onPointerMove: () => setHighlight(id),
       onMouseDown: (event: React.MouseEvent) => event.preventDefault(),
-      onClick: () => { if (!disabled) onChoose(id) },
+      onClick: () => onChoose(id),
     }
   }
 
@@ -97,11 +96,11 @@ function SearchContent({ onChoose }: { onChoose: (id: string) => void }) {
         </div>}
         {visible.length > 0 && <div role="group" aria-label={recent ? "Recent sessions" : "Matching sessions"}>
           {recent && <div aria-hidden="true" className="session-search-label">Recent sessions</div>}
-          {visible.map(row => <div key={row.id} className="session-search-option" {...option(row.id, row.status === "processing")}>
+          {visible.map(row => <div key={row.id} className="session-search-option" {...option(row.id)}>
             {row.meeting ? <UsersRound aria-label="Meeting" /> : <AudioLines aria-hidden="true" />}
             <span dir="auto" className="session-search-name">{row.name}</span>
             <small>{row.status === "processing" ? t("Processing") :
-              [row.meetingProvider, row.status === "interrupted" ? "Interrupted" : "", date.format(new Date(row.created)),
+              [row.meetingProvider && t(row.meetingProvider), row.status === "interrupted" ? t("Interrupted") : "", date.format(new Date(row.created)),
                 row.duration == null ? "" : clock(row.duration)].filter(Boolean).join(" · ")}</small>
           </div>)}
         </div>}

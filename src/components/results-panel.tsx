@@ -614,13 +614,16 @@ export function ResultsPanel({ result, session, source, captureId, notesKey, not
         onClick={() => setEditing({ ...version, editRevision })}><Pencil aria-hidden="true" /></Button>
     </ActionTooltip>}
   </>
-  return <div className={reviewable ? "session-sheet" : "capture-sheet"}>
+  return <div className={session ? "session-sheet" : "capture-sheet"}>
     {reviewable && toolbar && createPortal(toolbarActions, toolbar)}
-    {reviewable && session ? <header className="session-heading">
+    {session ? <header className="session-heading">
       {complete && session.meeting ? <MeetingTitle id={session.id} title={meetingTitle} onRenamed={onMeetingRenamed} /> :
         <h1 dir="auto">{meetingTitle}</h1>}
       <div className="session-meta">
-        {session.meeting && <span><UsersRound aria-hidden="true" />{session.meetingProvider || "Meeting"}</span>}
+        {session.status !== "complete" && <span className="session-status-pill" data-status={session.status}>
+          {t(session.status === "processing" ? "Processing" : "Interrupted")}
+        </span>}
+        {session.meeting && <span><UsersRound aria-hidden="true" />{t(session.meetingProvider || "Meeting")}</span>}
         {complete && !!session.meetingRetentionDays && <span>Moves to Trash after {session.meetingRetentionDays === 1 ? t("24 hours") : `${session.meetingRetentionDays} days`}</span>}
         {session.audioRemovedAt && <span>Audio removed</span>}
         <span><CalendarDays aria-hidden="true" />{date.format(new Date(session.created))}</span>
