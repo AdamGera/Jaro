@@ -93,17 +93,31 @@ extension KeyboardLayout {
             drawn.append((kind, row, CGRect(x: x, y: rowY(row), width: w, height: m.keyHeight), label, shifted, flick))
         }
 
-        // On the numbers page, a flick types the corresponding key from the symbols page.
-        let alternates: ([String], [String], [String])
+        func letterFlicks(_ keys: [String?], _ symbols: String) -> [String?] {
+            let letters = keys.indices.filter { keys[$0]?.first?.isLetter == true }
+            guard letters.count == symbols.count else { return [] }
+            var flicks = [String?](repeating: nil, count: keys.count)
+            for (index, symbol) in zip(letters, symbols) {
+                flicks[index] = String(symbol)
+            }
+            return flicks
+        }
+
+        // A letter row gets a complete set of alternates for its layout. On
+        // the numbers page a flick types the corresponding symbols-page key.
+        let alternates: ([String?], [String?], [String?])
         switch layer {
         case .letters:
-            let french = language.isFrench && language.offered(letters) == .azerty
+            let arrangement = language.offered(letters)
+            let french = language.isFrench && arrangement == .azerty
             let englishOrGerman = language == .english || language == .german
-            // German's own layout has extra umlaut keys after the usual letters.
-            let digits = rows.top.count == 10 || (language == .german && rows.top.count > 10) ? "1234567890" : ""
-            let middle = french ? #"@#&"$(!)-*"# : englishOrGerman && rows.middle.count >= 9 ? #"@#$&*()'""# : ""
-            let bottom = french ? "%_+=/;" : englishOrGerman && rows.bottom.count == 9 ? "%-+=/;:" : ""
-            alternates = (digits.map(String.init), middle.map(String.init), bottom.map(String.init))
+            let middle = french ? #"@#&"$(!)-*"# : englishOrGerman ? #"@#$&*()'""# : ""
+            let bottom = french ? "%_+=/;" : englishOrGerman ? "%-+=/;:" : ""
+            alternates = (
+                letterFlicks(rows.top, "1234567890"),
+                letterFlicks(rows.middle, middle),
+                letterFlicks(rows.bottom.map { $0.1 == nil ? $0.0 : nil }, bottom)
+            )
         case .numbers:
             let symbols = padRows(layer: .symbols, language: language, letters: letters)
             alternates = ([], symbols.middle, symbols.bottom.map { $0.0 })
@@ -114,7 +128,7 @@ extension KeyboardLayout {
         // Row 1: the top row, then delete to the edge.
         var x = left
         for (index, ch) in rows.top.enumerated() {
-            let flick = ch.first?.isLetter == true && alternates.0.indices.contains(index) ? alternates.0[index] : nil
+            let flick = alternates.0.indices.contains(index) ? alternates.0[index] : nil
             add(.character(ch), 0, x, lw, ch, flick: flick)
             x += pitch
         }

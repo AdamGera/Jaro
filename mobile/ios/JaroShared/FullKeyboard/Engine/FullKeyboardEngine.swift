@@ -964,8 +964,7 @@ final class FullKeyboardEngine {
     }
 
     private func reachesFlickAlternate(_ touch: ActiveTouch, at point: CGPoint) -> Bool {
-        let dy = point.y - touch.startPoint.y
-        return dy >= 18 && dy > abs(point.x - touch.startPoint.x)
+        point.y - touch.startPoint.y >= 18
     }
 
     private func commitHeldCharacter(_ touch: ActiveTouch) {

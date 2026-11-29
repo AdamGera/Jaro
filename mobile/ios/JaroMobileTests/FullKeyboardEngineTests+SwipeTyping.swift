@@ -80,12 +80,17 @@ extension FullKeyboardEngineTests {
         let key = try XCTUnwrap(plane.engine.layout.key(.character("q")))
         let start = CGPoint(x: key.frame.midX, y: key.frame.midY)
         let pulled = CGPoint(x: start.x + 2, y: start.y + 52)
+        let drift = CGPoint(x: start.x + 43, y: start.y + 22)
 
         plane.began(id: 1, sample: sample(start))
+        XCTAssertFalse(plane.engine.claimsFlick(id: 1, toward: drift))
         plane.moved(id: 1, sample: sample(pulled))
         XCTAssertFalse(plane.swipe?.owns(1) ?? true)
         XCTAssertTrue(plane.engine.showsFlickAlternate(for: key))
-        plane.ended(id: 1, sample: sample(pulled))
+        // Once a downward flick owns the touch, drifting sideways keeps its alternate.
+        plane.moved(id: 1, sample: sample(drift))
+        XCTAssertTrue(plane.engine.showsFlickAlternate(for: key))
+        plane.ended(id: 1, sample: sample(drift))
         XCTAssertEqual(field.text, "1")
 
         swipe("type", on: plane)

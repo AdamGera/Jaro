@@ -31,16 +31,26 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(english.key(.character("z"))?.flick, "%")
         XCTAssertNil(english.key(.character(","))?.flick)
 
-        let german = KeyboardLayout(width: 744, language: .german, pad: pad)
+        let german = KeyboardLayout(width: 744, language: .german, letters: .own, pad: pad)
+        XCTAssertEqual(german.letters, .qwertz, "the docked German layout uses accents on its base keys")
         XCTAssertEqual(german.key(.character("q"))?.flick, "1")
+        XCTAssertEqual(german.key(.character("u"))?.flick, "7")
+        XCTAssertEqual(german.key(.character("o"))?.flick, "9")
         XCTAssertEqual(german.key(.character("p"))?.flick, "0")
-        XCTAssertNil(german.key(.character("ü"))?.flick)
+        XCTAssertEqual(AccentCatalog.options(for: "u", uppercase: false, language: .german, letters: german.letters)?.prefix(2), ["u", "ü"])
         XCTAssertEqual(german.key(.character("a"))?.flick, "@")
 
         let french = KeyboardLayout(width: 744, language: .french, letters: .azerty, pad: pad)
         XCTAssertEqual(french.key(.character("a"))?.flick, "1")
         XCTAssertEqual(french.key(.character("q"))?.flick, "@")
         XCTAssertEqual(french.key(.character("x"))?.flick, "_")
+        XCTAssertEqual(french.keys.filter { $0.row == 1 }.compactMap(\.flick).count, 10)
+        XCTAssertEqual(french.keys.filter { $0.row == 2 }.compactMap(\.flick).count, 6)
+
+        let azerty = KeyboardLayout(width: 744, letters: .azerty, pad: pad)
+        XCTAssertEqual(azerty.keys.compactMap(\.flick).joined(), "1234567890")
+        let dvorak = KeyboardLayout(width: 744, letters: .dvorak, pad: pad)
+        XCTAssertTrue(dvorak.keys.compactMap(\.flick).isEmpty)
 
         let numbers = KeyboardLayout(width: 744, layer: .numbers, pad: pad)
         XCTAssertEqual(numbers.key(.character("@"))?.flick, "€")
