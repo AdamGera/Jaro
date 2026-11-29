@@ -85,6 +85,7 @@ struct FullKeyboardSettings {
         static let hapticStrength = "settings.keyboardHapticStrength"
         static let suggestSwearWords = "settings.keyboardSuggestSwearWords"
         static let emoji = "experiments.emoji"
+        static let emojiSuggestions = "settings.keyboardEmojiSuggestions"
         static let emojiLettersUnderEmojiKey = "experiments.emojiLettersUnderEmojiKey"
         static let keyboardThemes = "experiments.keyboardThemes"
         static let keyboardTheme = "settings.keyboardTheme"
@@ -212,14 +213,22 @@ struct FullKeyboardSettings {
         nonmutating set { defaults?.set(newValue.rawValue, forKey: Key.hapticStrength) }
     }
 
-    /// Settings › Keyboard › Emoji: an emoji key whose panel suggests emoji for what you just
-    /// typed, from what the words mean and what you use. On by default. Stored as
-    /// `experiments.emoji`, from when it was an experiment (off by default) that only its
-    /// switch ever wrote: unset or true is on and false off, so testers who turned it off
-    /// keep it off.
-    var emoji: Bool {
+    /// Keep the old shared preference as the emoji key's setting.
+    var emojiKey: Bool {
         get { defaults?.object(forKey: Key.emoji) as? Bool ?? true }
-        nonmutating set { defaults?.set(newValue, forKey: Key.emoji) }
+        nonmutating set {
+            // Preserve the previous value of suggestions on the first independent key change.
+            if defaults?.object(forKey: Key.emojiSuggestions) == nil {
+                defaults?.set(emojiKey, forKey: Key.emojiSuggestions)
+            }
+            defaults?.set(newValue, forKey: Key.emoji)
+        }
+    }
+
+    /// An upgrade reads the old combined choice until the user changes either switch.
+    var emojiSuggestions: Bool {
+        get { defaults?.object(forKey: Key.emojiSuggestions) as? Bool ?? emojiKey }
+        nonmutating set { defaults?.set(newValue, forKey: Key.emojiSuggestions) }
     }
 
     /// Settings › Experiments › ABC under the emoji key: the emoji panel's ABC sits where the
@@ -417,7 +426,8 @@ struct FullKeyboardSettings {
             }
         }
         if arguments.contains(Self.emojiLaunchArgument) {
-            emoji = true
+            emojiKey = true
+            emojiSuggestions = true
         }
         if arguments.contains(Self.emojiLettersLaunchArgument) {
             emojiLettersUnderEmojiKey = true

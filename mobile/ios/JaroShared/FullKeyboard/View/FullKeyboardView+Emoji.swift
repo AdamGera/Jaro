@@ -1,18 +1,12 @@
 import QuartzCore
 import UIKit
 
-/// Settings › Keyboard › Emoji in the full keyboard: the emoji key, its panel, the emoji search
-/// (the letter keys type into it while the results sit above), and an emoji in the empty
-/// strip for the word just finished ("pizza " offers 🍕).
+/// The emoji key opens the picker. The separate suggestions preference controls the strip.
 ///
 /// The index (`EmojiLibrary`, a memory-mapped file and about 0.7 MB of offsets) loads on
 /// the first emoji key press or finished word and stays while the keyboard runs, apart
 /// from memory warnings; the panel, its grid and the search go when the panel closes.
 extension FullKeyboardView {
-    var emojiEnabled: Bool {
-        emojiOverride ?? FullKeyboardSettings().emoji
-    }
-
     /// Emoji in text fields that take any text: not web addresses, email addresses or
     /// ASCII-only fields.
     func refreshEmojiKey() {
@@ -21,11 +15,17 @@ extension FullKeyboardView {
             guard KeyboardFieldRouting.route(for: document.keyboardType).field.takesWords else { return false }
             return document.keyboardType != .asciiCapable
         }()
-        let shows = emojiEnabled && takesEmoji
-        guard engine.showsEmoji != shows else { return }
-        engine.showsEmoji = shows
-        plane.setNeedsDisplay()
-        setNeedsLayout()
+        let settings = FullKeyboardSettings()
+        let showsKey = takesEmoji && (emojiOverride ?? settings.emojiKey)
+        let showsSuggestions = takesEmoji && (emojiSuggestionsOverride ?? emojiOverride ?? settings.emojiSuggestions)
+        let suggestionsChanged = showsSuggestions != showsEmojiSuggestions
+        showsEmojiSuggestions = showsSuggestions
+        if engine.showsEmoji != showsKey {
+            engine.showsEmoji = showsKey
+            plane.setNeedsDisplay()
+            setNeedsLayout()
+        }
+        if suggestionsChanged { refreshStrip() }
     }
 
     var isShowingEmoji: Bool { emojiPanel != nil }
@@ -131,11 +131,11 @@ extension FullKeyboardView {
     // MARK: - Shortcodes (Settings › Experiments; EmojiShortcode)
 
     /// A shortcode, or a typed word's emoji, works where the finished word's emoji does: a text
-    /// field that takes emoji (the emoji key shows), with autocorrect on and no secure entry,
+    /// field that takes emoji, with autocorrect on and no secure entry,
     /// and not one for a password, a one-time code, a username, an email address or a web
     /// address. The emoji search types into its own query, so the keys there are not a field's
     /// either.
-    var allowsEmojiShortcodes: Bool {
+    var allowsEmojiSuggestions: Bool {
         let refused: Set<UITextContentType> = [.password, .newPassword, .oneTimeCode, .username, .emailAddress, .URL]
         return engine.target.autocorrectionType != .no && engine.target.isSecureTextEntry != true
             && !(engine.target.textContentType.map(refused.contains) ?? false)
@@ -145,8 +145,8 @@ extension FullKeyboardView {
     /// it always does) when the experiment is off, the field keeps emoji or autocorrect away,
     /// no token is being typed, or none matches.
     func emojiShortcodeSuggestions() -> [KeyboardSuggestion]? {
-        guard emojiShortcodesEnabled, engine.showsEmoji, !routedTarget.isSearching,
-              emojiPanel == nil, allowsEmojiShortcodes,
+        guard emojiShortcodesEnabled, showsEmojiSuggestions, !routedTarget.isSearching,
+              emojiPanel == nil, allowsEmojiSuggestions,
               let before = engine.typingContext ?? engine.textBefore,
               let token = EmojiShortcode.token(before: before) else { return nil }
         guard let library = loadEmojiLibrary() else { return nil }
@@ -170,7 +170,7 @@ extension FullKeyboardView {
     /// finished word's own emoji, or a chip that no longer matches the token.
     @discardableResult
     func acceptEmojiShortcode(_ suggestion: KeyboardSuggestion) -> Bool {
-        guard emojiShortcodesEnabled,
+        guard emojiShortcodesEnabled, showsEmojiSuggestions, allowsEmojiSuggestions,
               let token = EmojiShortcode.token(before: engine.typingContext ?? engine.textBefore),
               let library = loadEmojiLibrary(),
               let entry = library.entryByEmoji[suggestion.replacement] else { return false }
@@ -193,8 +193,8 @@ extension FullKeyboardView {
 
     /// The engine's closing ":" hook: a name typed in full (":pizza") types its emoji instead.
     func emojiShortcodeReplacement(before text: String?) -> EmojiShortcode.Replacement? {
-        guard emojiShortcodesEnabled, engine.showsEmoji, !routedTarget.isSearching,
-              emojiPanel == nil, allowsEmojiShortcodes,
+        guard emojiShortcodesEnabled, showsEmojiSuggestions, !routedTarget.isSearching,
+              emojiPanel == nil, allowsEmojiSuggestions,
               let text, EmojiShortcode.token(before: text) != nil,
               let library = loadEmojiLibrary() else { return nil }
         let usage = makeEmojiUsage()
@@ -330,8 +330,8 @@ extension FullKeyboardView {
 
     /// Up to three emoji for the word just finished, when the strip would be empty.
     func emojiForFinishedWord() -> [KeyboardSuggestion] {
-        guard engine.showsEmoji, emojiPanel == nil, !routedTarget.isSearching,
-              engine.target.autocorrectionType != .no else { return [] }
+        guard showsEmojiSuggestions, emojiPanel == nil, !routedTarget.isSearching,
+              allowsEmojiSuggestions else { return [] }
         let before = routedTarget.document.documentContextBeforeInput
         guard let before, before.hasSuffix(" "), !before.hasSuffix("  ") else { return [] }
         guard let library = loadEmojiLibrary() else { return [] }
@@ -366,11 +366,11 @@ extension FullKeyboardView {
     /// runner-up word, else the centre's; never in place of what you typed, a revert, the
     /// word space will put in, or your own words, and never while space would put in another
     /// word. Whole words only, as the finished word's emoji (`EmojiSuggester.forWord`), in a
-    /// field that takes them (`allowsEmojiShortcodes`), not for a swiped word (the strip
+    /// field that takes them (`allowsEmojiSuggestions`), not for a swiped word (the strip
     /// shows its readings). Nil leaves the strip as it is. A tap puts the emoji in the word's
     /// place (`FullKeyboardEngine.acceptEmoji`).
     func withTypedWordEmoji(_ suggestions: [KeyboardSuggestion]) -> [KeyboardSuggestion]? {
-        guard engine.showsEmoji, emojiPanel == nil, !routedTarget.isSearching, allowsEmojiShortcodes,
+        guard showsEmojiSuggestions, emojiPanel == nil, !routedTarget.isSearching, allowsEmojiSuggestions,
               !suggestions.contains(where: { $0.kind == .swiped }),
               let token = AutocorrectEngine.currentToken(in: engine.typingContext ?? engine.textBefore),
               token.count >= 2, token.allSatisfy(\.isLetter),

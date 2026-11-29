@@ -135,8 +135,10 @@ final class FullKeyboardView: UIView {
 
     /// The keys' target: the field, or the emoji search while you search.
     let routedTarget: EmojiRoutedTarget
-    /// Fixtures turn the emoji experiment on or off; otherwise the App Group's switch.
+    /// Fixtures can override both choices, or only suggestions with the separate override.
     var emojiOverride: Bool? { didSet { refreshEmojiKey() } }
+    var emojiSuggestionsOverride: Bool? { didSet { refreshEmojiKey() } }
+    var showsEmojiSuggestions = false
     /// Fixtures and tests turn the ABC experiment on or off; otherwise the App Group's switch.
     var emojiLettersUnderEmojiKeyOverride: Bool? { didSet { setNeedsLayout() } }
     /// Where emoji use is kept; fixtures give a seeded store.
@@ -693,10 +695,10 @@ final class FullKeyboardView: UIView {
         if routeField != field {
             plane.cancelAllTouches()
             engine.configureForField()
-            refreshEmojiKey()
         } else {
             engine.textDidChange()
         }
+        refreshEmojiKey()
         // Moved somewhere it can't take the dictation back from: no button that does nothing.
         if let undo = lastDictation, undoPlan(undo) == nil {
             hideUndo()

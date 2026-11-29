@@ -630,12 +630,42 @@
         }
       }
     },
-    "Emoji key and suggestions": {
+    "Emoji key": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "表情符号键和建议"
+            "value": "表情符号键"
+          }
+        }
+      }
+    },
+    "Opens the emoji picker": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开表情符号选择器"
+          }
+        }
+      }
+    },
+    "Emoji suggestions": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "表情符号建议"
+          }
+        }
+      }
+    },
+    "Suggests emoji for words you type": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "根据输入的词语推荐表情符号"
           }
         }
       }

@@ -157,6 +157,37 @@ final class EmojiSuggesterTests: XCTestCase {
         XCTAssertEqual(try word("sun"), ["☀️"])
         XCTAssertEqual(try word("heart"), ["❤️"], "a chat word, though 45 emoji share it")
         XCTAssertEqual(try word("heart", "de"), ["❤️"], "English chat words on every layout")
+        for language in ["en", "de", "es", "nb"] {
+            XCTAssertEqual(try word("sob", language), ["😭"])
+        }
+    }
+
+    func testEmojiKeyAndSuggestionsWorkIndependently() {
+        let literal = KeyboardSuggestion(displayText: "sob", replacement: "sob", kind: .keepLiteral)
+        for key in [true, false] {
+            for suggestions in [true, false] {
+                let target = FixtureTextTarget(text: "we sob")
+                let view = FullKeyboardView(model: KeyboardViewModel(), target: target)
+                view.languageOverride = .english
+                view.emojiOverride = key
+                view.emojiSuggestionsOverride = suggestions
+                view.prepareForField()
+                XCTAssertEqual(view.engine.layout.key(.emoji) != nil, key)
+                XCTAssertEqual(view.withTypedWordEmoji([literal])?.last?.replacement == "😭", suggestions)
+                target.insertText(" ")
+                view.textDidChange()
+                XCTAssertEqual(view.emojiForFinishedWord().contains { $0.replacement == "😭" }, suggestions)
+
+                target.keyboardType = .asciiCapable
+                view.textDidChange()
+                XCTAssertNil(view.engine.layout.key(.emoji))
+                XCTAssertTrue(view.emojiForFinishedWord().isEmpty)
+                target.keyboardType = .default
+                target.textContentType = .username
+                view.textDidChange()
+                XCTAssertTrue(view.emojiForFinishedWord().isEmpty)
+            }
+        }
     }
 
     /// X and TestFlight: Apple's keyboard offers the emoji as you type its name; Jaro offered it

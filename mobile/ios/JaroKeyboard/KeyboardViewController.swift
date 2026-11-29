@@ -476,7 +476,8 @@ final class KeyboardViewController: UIInputViewController {
                 TypingLogField("autocorrect", .bool(FullKeyboardSettings().autocorrect)),
                 TypingLogField("spatialAutocorrect", .bool(FullKeyboardSettings().spatialAutocorrect)),
                 TypingLogField("swipeTyping", .bool(FullKeyboardSettings().swipeTyping)),
-                TypingLogField("emoji", .bool(FullKeyboardSettings().emoji)),
+                TypingLogField("emoji", .bool(FullKeyboardSettings().emojiKey)),
+                TypingLogField("emoji_suggestions", .bool(FullKeyboardSettings().emojiSuggestions)),
                 TypingLogField("key_popups", .bool(FullKeyboardSettings().keyPopups)),
                 TypingLogField("haptics", .bool(FullKeyboardSettings().haptics)),
                 TypingLogField("learnHowIType", .bool(TypingJournalSettings().isEnabled)),
@@ -1433,7 +1434,7 @@ final class KeyboardViewController: UIInputViewController {
             guard KeyboardFieldRouting.route(for: textDocumentProxy.keyboardType).field.takesWords else { return false }
             return textDocumentProxy.keyboardType != .asciiCapable
         }()
-        let showsEmoji = FullKeyboardSettings().emoji && takesEmoji
+        let showsEmoji = FullKeyboardSettings().emojiKey && takesEmoji
         if viewModel.showsEmojiKey != showsEmoji {
             viewModel.showsEmojiKey = showsEmoji
         }

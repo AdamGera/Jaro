@@ -3614,23 +3614,53 @@ final class FullKeyboardSettingsTests: XCTestCase {
 
         let fresh = FullKeyboardSettings(defaults: defaults)
         XCTAssertTrue(fresh.swipeTyping)
-        XCTAssertTrue(fresh.emoji)
+        XCTAssertTrue(fresh.emojiKey)
+        XCTAssertTrue(fresh.emojiSuggestions)
         XCTAssertNil(defaults.object(forKey: "experiments.swipeTyping"), "reading writes nothing")
         XCTAssertNil(defaults.object(forKey: "experiments.emoji"))
         XCTAssertTrue(FullKeyboardSettings(defaults: nil).swipeTyping, "without the App Group")
-        XCTAssertTrue(FullKeyboardSettings(defaults: nil).emoji)
+        XCTAssertTrue(FullKeyboardSettings(defaults: nil).emojiKey)
+        XCTAssertTrue(FullKeyboardSettings(defaults: nil).emojiSuggestions)
 
         defaults.set(false, forKey: "experiments.swipeTyping")
         defaults.set(false, forKey: "experiments.emoji")
         XCTAssertFalse(FullKeyboardSettings(defaults: defaults).swipeTyping, "an upgrade that turned it off")
-        XCTAssertFalse(FullKeyboardSettings(defaults: defaults).emoji)
+        XCTAssertFalse(fresh.emojiKey)
+        XCTAssertFalse(fresh.emojiSuggestions)
         fresh.applyLaunchArguments(["Jaro"])
         XCTAssertFalse(fresh.swipeTyping, "no launch argument leaves a stored off")
         fresh.applyLaunchArguments(["Jaro", FullKeyboardSettings.swipeLaunchArgument, FullKeyboardSettings.emojiLaunchArgument])
         XCTAssertTrue(fresh.swipeTyping)
-        XCTAssertTrue(fresh.emoji)
+        XCTAssertTrue(fresh.emojiKey)
+        XCTAssertTrue(fresh.emojiSuggestions)
         fresh.swipeTyping = false
         XCTAssertEqual(defaults.object(forKey: "experiments.swipeTyping") as? Bool, false)
+    }
+
+    func testUpgradingAndChangingOneEmojiSettingPreservesTheOther() throws {
+        let suite = "EmojiPreferencesTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = FullKeyboardSettings(defaults: defaults)
+
+        defaults.set(false, forKey: "experiments.emoji")
+        XCTAssertFalse(settings.emojiKey)
+        XCTAssertFalse(settings.emojiSuggestions)
+        XCTAssertNil(defaults.object(forKey: "settings.keyboardEmojiSuggestions"))
+        settings.emojiKey = true
+        XCTAssertTrue(settings.emojiKey)
+        XCTAssertFalse(settings.emojiSuggestions)
+        settings.emojiSuggestions = true
+        settings.emojiKey = false
+        XCTAssertFalse(FullKeyboardSettings(defaults: defaults).emojiKey)
+        XCTAssertTrue(FullKeyboardSettings(defaults: defaults).emojiSuggestions)
+
+        defaults.removePersistentDomain(forName: suite)
+        settings.emojiKey = false
+        XCTAssertTrue(settings.emojiSuggestions)
+        settings.emojiSuggestions = false
+        XCTAssertFalse(settings.emojiKey)
+        XCTAssertFalse(settings.emojiSuggestions)
     }
 
     /// Settings › Keyboard › Number row is off by default, and `--number-row on|off` sets it.

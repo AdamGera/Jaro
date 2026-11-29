@@ -87,9 +87,9 @@ struct KeyboardSettingsPage: View {
         return settings.haptics
     }
 
-    private var emoji: Bool {
+    private var showsEmojiHistory: Bool {
         _ = revision
-        return settings.emoji
+        return settings.emojiKey || (fullKeyboard && settings.emojiSuggestions)
     }
 
     private func binding<T>(_ keyPath: WritableKeyPath<FullKeyboardSettings, T>) -> Binding<T> {
@@ -312,14 +312,23 @@ struct KeyboardSettingsPage: View {
                 SettingsDivider()
 
                 SettingsToggleRow(
-                    title: String(localized: "Emoji"),
+                    title: String(localized: "Emoji key"),
                     detail: fullKeyboard
-                        ? String(localized: "Emoji key and suggestions")
+                        ? String(localized: "Opens the emoji picker")
                         : String(localized: "An emoji key on the dictation bar"),
-                    isOn: binding(\.emoji)
+                    isOn: binding(\.emojiKey)
                 )
 
-                if emoji {
+                if fullKeyboard {
+                    SettingsDivider()
+                    SettingsToggleRow(
+                        title: String(localized: "Emoji suggestions"),
+                        detail: String(localized: "Suggests emoji for words you type"),
+                        isOn: binding(\.emojiSuggestions)
+                    )
+                }
+
+                if showsEmojiHistory {
                     SettingsDivider()
                     Button {
                         confirmingClearEmoji = true
@@ -356,7 +365,7 @@ struct KeyboardSettingsPage: View {
         .animation(JaroMotion.settleAnimation(reduceMotion: reduceMotion), value: fullKeyboard)
         .animation(JaroMotion.settleAnimation(reduceMotion: reduceMotion), value: autocorrect)
         .animation(JaroMotion.settleAnimation(reduceMotion: reduceMotion), value: haptics)
-        .animation(JaroMotion.settleAnimation(reduceMotion: reduceMotion), value: emoji)
+        .animation(JaroMotion.settleAnimation(reduceMotion: reduceMotion), value: showsEmojiHistory)
         .onAppear {
             emojiHistoryEmpty = EmojiUsageStore().isEmpty
             revision += 1
