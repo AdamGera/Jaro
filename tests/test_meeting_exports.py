@@ -318,39 +318,46 @@ class MeetingExportTests(unittest.TestCase):
                 self.assertIn("A later summary.", other_file.read_text())
 
                 self.age(key)
+                companion = other_file.read_bytes()
                 trash = self.root / key
                 trash.mkdir()
                 self.assertEqual(self.store.expire_meetings(lambda path: shutil.move(path, trash / path.name)), [])
                 self.assertEqual(saved_file.read_bytes(), contents)
-                self.assertFalse(other_file.exists())
-                self.assertTrue((trash / other_file.name).exists())
+                self.assertEqual(other_file.read_bytes(), companion)
+                self.assertEqual([path.name for path in trash.iterdir()], [archive_path(self.store.root, key).name])
                 self.assertEqual(list(self.folder.glob(".jard-export-*")), [])
 
-    def test_expiry_keeps_manual_copy_even_when_it_replaces_the_original_bytes(self):
+    def test_expiry_keeps_managed_exports_and_manual_copies(self):
         key, transcript, notes = self.pair()
         saved = transcript.read_bytes()
         copy = self.folder / "My copy.md"
         copy.write_bytes(saved)
         copy.replace(transcript)
         manual_notes = self.folder / "Copied Notes.md"
-        manual_notes.write_bytes(notes.read_bytes())
+        saved_notes = notes.read_bytes()
+        manual_notes.write_bytes(saved_notes)
         self.summarize(key, "Timeline", "The decision was confirmed.", regenerate=True)
         meeting_exports.flush(self.store)
         self.assertEqual(transcript.read_bytes(), saved)
+        managed_notes = notes.read_bytes()
+        self.assertIn(b"The decision was confirmed.", managed_notes)
         self.age(key)
         trash = self.root / "Trash"
         trash.mkdir()
         self.assertEqual(self.store.expire_meetings(lambda item: shutil.move(item, trash / item.name)), [])
         self.assertEqual(transcript.read_bytes(), saved)
-        self.assertTrue(manual_notes.exists())
-        self.assertFalse(notes.exists())
-        self.assertIn("The decision was confirmed.", (trash / notes.name).read_text())
+        self.assertEqual(manual_notes.read_bytes(), saved_notes)
+        self.assertEqual(notes.read_bytes(), managed_notes)
+        archive, = trash.iterdir()
+        self.assertEqual((archive / "Audio" / "source.wav").read_bytes(), b"fixture")
+        self.assertEqual(self.store.list("", meetings_only=True), [])
 
-    def test_expiry_retries_one_unmoved_file_after_restart_and_preserves_edited_companion(self):
+    def test_expiry_pass_retries_markdown_queued_by_manual_trash(self):
         key, transcript, notes = self.pair()
         archived = transcript.read_bytes()
         notes.write_text("My private meeting edits.")
-        self.age(key)
+        with self.store.connection() as db:
+            db.execute("UPDATE overviews SET status='ready' WHERE id=?", (key,))
         trash = self.root / "Trash"
         trash.mkdir()
 
@@ -359,7 +366,7 @@ class MeetingExportTests(unittest.TestCase):
                 raise OSError("Finder Trash temporarily unavailable")
             shutil.move(item, trash / item.name)
 
-        self.assertEqual(self.store.expire_meetings(unavailable), [key])
+        self.assertTrue(self.store.delete(key, trash=unavailable))
         captured, = self.folder.glob(f".jard-trash-*/{transcript.name}")
         self.assertEqual(captured.read_bytes(), archived)
         self.assertEqual(notes.read_text(), "My private meeting edits.")

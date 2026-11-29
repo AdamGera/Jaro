@@ -562,7 +562,7 @@ function RetentionPreference({ kind, portable = false }: { kind: "meeting" | "au
   return <>
     <SettingRow icon={audio ? HardDrive : FileText} title={audio ? "Keep meeting audio" : t("Keep meetings")} find="Meeting retention and expiry"
       detail={audio ? "Move expired audio to Trash. Transcripts and notes remain until the meeting expires."
-        : `Expired meetings move to ${trash} with their audio, transcripts, and notes.`}>
+        : `Expired meetings move to ${trash} with their audio, transcripts, and notes. Exported Markdown stays in its folder.`}>
       {labels => (
         <select {...labels} value={days ?? (audio ? 0 : "default")} disabled={pending} onChange={event => {
           const next = Number(event.target.value)
@@ -584,7 +584,7 @@ function RetentionPreference({ kind, portable = false }: { kind: "meeting" | "au
           <AlertDialog.Title>{audio ? "Set meeting audio retention?" : "Set meeting retention?"}</AlertDialog.Title>
           <AlertDialog.Description>{audio
             ? `Audio from completed meetings older than ${duration} moves to ${trash}. Transcripts and notes stay in Sessions while the meeting is kept.`
-            : `Completed meetings older than ${duration}, including existing meetings, will move to ${trash} with their audio, transcripts, and notes.`}</AlertDialog.Description>
+            : `Completed meetings older than ${duration}, including existing meetings, will move to ${trash} with their audio, transcripts, and notes. Exported Markdown stays in its folder.`}</AlertDialog.Description>
           <div className="note-language-actions">
             <AlertDialog.Cancel asChild><Button variant="outline" disabled={pending}>{t("Cancel")}</Button></AlertDialog.Cancel>
             <Button variant="destructive" disabled={pending} onClick={() => { if (choice !== undefined) void change(choice) }}>Set retention</Button>

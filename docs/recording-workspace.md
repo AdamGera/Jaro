@@ -31,6 +31,8 @@ When Nemotron assigns a mixed meeting a single speaker, Jaro can use the origina
 
 Jaro preserves external edits to managed Markdown. If an editor saves while a descriptive filename is changing, both filenames may remain so the edited copy stays available.
 
+Automatic meeting expiry moves the library recording to Trash and keeps exported transcripts and notes in their folders. Choosing **Move to Trash** on a finished meeting also moves its unchanged automatic exports.
+
 ## Platform entry points
 
 | Platform | Capture and save |

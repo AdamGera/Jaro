@@ -173,7 +173,7 @@ Use **Meeting exports → Reveal files** to open the retained recording and sour
 
 Managed transcripts include the short summary once it is ready. Turn on **Separate notes file** to export a `.transcript.md` file and a matching `.notes.md` file with a link to the transcript. Jard preserves changes you make to either file and respects a deleted notes file.
 
-Use **Rename meeting** beside a saved meeting's title. Your title takes precedence over calendar and generated titles. Turn on **Descriptive meeting filenames** in **Settings → Meetings** to update the managed filenames when the title changes. The original date and time stay in the filename. If the meeting expires, Jard moves unchanged managed exports to macOS Trash and keeps your edited files and manually saved copies.
+Use **Rename meeting** beside a saved meeting's title. Your title takes precedence over calendar and generated titles. Turn on **Descriptive meeting filenames** in **Settings → Meetings** to update the managed filenames when the title changes. The original date and time stay in the filename. When a meeting expires automatically, Jaro moves the library recording to Trash. Exported Markdown, including separate notes files, stays in its folder.
 
 To move a finished meeting to the macOS Trash, use its delete button in **Sessions** and choose **Move to Trash**. Jaro archives the meeting and moves unchanged automatic Markdown exports with it. Edited exports and manually saved copies stay in their original folders.
 

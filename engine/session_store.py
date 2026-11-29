@@ -457,7 +457,7 @@ class SessionStore:
 
             if can_archive and not has_speech_evidence(result):
                 row = db.execute("SELECT * FROM sessions WHERE id=?", (key,)).fetchone()
-                self._archive_meeting(db, row, silent=True)
+                self._archive_meeting(db, row, trash_exports=True, silent=True)
                 return True
             if not error:
                 session_notes.initialize(db, key, refinalize=True)
@@ -852,10 +852,10 @@ class SessionStore:
             row = db.execute("SELECT * FROM sessions WHERE id=? AND id IN (SELECT id FROM expired_meetings)", (key,)).fetchone()
             if row is None:
                 return False
-            self._archive_meeting(db, row)
+            self._archive_meeting(db, row, trash_exports=False)
             return True
 
-    def _archive_meeting(self, db, row, *, silent=False):
+    def _archive_meeting(self, db, row, *, trash_exports, silent=False):
         from saved_meetings import meeting_detail, render_export
 
         key = row["id"]
@@ -872,7 +872,8 @@ class SessionStore:
                                          render_export(detail, "md", use_24_hour=use_24_hour),
                                          render_export(detail, "notes", use_24_hour=use_24_hour))
         db.execute("INSERT INTO meeting_trash(id,silent) VALUES(?,?)", (key, silent))
-        meeting_exports.queue_trash(db, key)
+        if trash_exports:
+            meeting_exports.queue_trash(db, key)
         db.execute("DELETE FROM sessions WHERE id=?", (key,))
 
     def _deliver_meeting_archive(self, key, trash):
@@ -906,7 +907,7 @@ class SessionStore:
                         return False
                     if not db.execute("SELECT 1 FROM archivable_meetings WHERE id=?", (key,)).fetchone():
                         raise ValueError("Wait for the meeting and its notes or exports to finish before moving it to the Trash.")
-                    self._archive_meeting(db, row)
+                    self._archive_meeting(db, row, trash_exports=True)
             try:
                 self._deliver_meeting_archive(key, trash)
             except (OSError, sqlite3.Error):
