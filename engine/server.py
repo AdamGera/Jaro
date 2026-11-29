@@ -3592,24 +3592,35 @@ async def playback(request: Request, saved: UUID | None = None, track: Literal["
 async def transcribe_file(
     request: Request, recording: bool = False, diarization: bool = False, session: UUID | None = None,
     name: str = "", mime: str = "", live: bool = False, progress_only: bool = False,
-    notes_draft: UUID | None = None,
+    notes_draft: UUID | None = None, import_meeting: bool = False,
 ):
     check_audio_request(request)
+    state = request.app.state
+    if import_meeting:
+        if request.headers.get("origin") != URL or not getattr(request.state, "portable_desktop", False):
+            raise HTTPException(403, "Import meetings from Jaro’s desktop workspace.")
+        require_meetings()
+        if recording or live or session or notes_draft:
+            raise HTTPException(400, "A meeting import requires an existing audio file.")
+        if portable_recording_busy(state):
+            raise HTTPException(409, "Finish the current recording or restart before importing a meeting.")
     languages = transcription_languages(request)
     if session:
-        _pop_live_speakers(request.app.state, session)
-    with tempfile.TemporaryDirectory(prefix=".upload-", dir=request.app.state.library.root) as folder:
+        _pop_live_speakers(state, session)
+    with tempfile.TemporaryDirectory(prefix=".upload-", dir=state.library.root) as folder:
         source = Path(folder) / "audio"
         await save_upload(request, source)
-        return await accept_audio(request.app.state, source, name, mime, languages, recording, diarization, live, progress_only,
-                                  notes_draft=str(notes_draft) if notes_draft else None)
+        if import_meeting and portable_recording_busy(state):
+            raise HTTPException(409, "Finish the current recording or restart before importing a meeting.")
+        return await accept_audio(state, source, name, mime, languages, recording, diarization, live, progress_only,
+                                  notes_draft=str(notes_draft) if notes_draft else None, imported_meeting=import_meeting)
 
 
 async def accept_audio(state, source, name, mime, languages, recording, diarization, live, progress_only, stage_id=None, *,
                        notes_draft=None, tracks=None, meeting_provider=None, meeting_calendar=None, meeting_started=None,
                        rolling=(), applies_retention=True, annotation=None, annotation_location=None,
                        provisional_title=None, meeting_title=None,
-                       meeting_microphone_warning=None, meeting_voice_input=None):
+                       meeting_microphone_warning=None, meeting_voice_input=None, imported_meeting=False):
     library = state.library
     if state.draining:
         raise HTTPException(409, "Jaro is preparing to restart.")
@@ -3624,6 +3635,9 @@ async def accept_audio(state, source, name, mime, languages, recording, diarizat
         limit = MAX_AUDIO_SECONDS + int(recording)
         if duration is not None and duration > limit:
             raise ValueError(DURATION_ERROR)
+        if imported_meeting:
+            meeting_provider = "Imported audio"
+            provisional_title = Path(name).stem.strip()[:240] or "Imported audio"
         meeting = bool(meeting_provider)
         identify_speakers = not video_only and (diarization or meeting) and diarization_ready(state)
         options = dict(recording=recording, live=live, diarization=identify_speakers,
@@ -3633,7 +3647,7 @@ async def accept_audio(state, source, name, mime, languages, recording, diarizat
         if meeting:
             options.update(meeting=True, meetingProvider=meeting_provider, retentionApplies=int(applies_retention),
                            audioChunking=PAUSE_AWARE_CHUNKING, meetingSpeakerMode=MIXED_SPEAKERS)
-            if recording and stage_id is not None:
+            if imported_meeting or (recording and stage_id is not None):
                 options["archiveSilentMeeting"] = True
             if provisional_title:
                 options["provisionalTitle"] = provisional_title
@@ -3668,7 +3682,7 @@ async def accept_audio(state, source, name, mime, languages, recording, diarizat
         return JSONResponse({"id": key}, status_code=202)
 
     queue = asyncio.Queue()
-    connected = stage_id is None
+    connected = stage_id is None and not imported_meeting
 
     def emit(**payload):
         if connected:
@@ -3680,7 +3694,7 @@ async def accept_audio(state, source, name, mime, languages, recording, diarizat
     ))
     job.add_done_callback(lambda _: queue.put_nowait(None))
 
-    if stage_id is not None:
+    if stage_id is not None or imported_meeting:
         return JSONResponse({"id": key}, status_code=202)
 
     async def stream():
@@ -5898,20 +5912,26 @@ async def abandon_stage(request: Request, key: UUID, dictation: bool = False, di
 @app.post("/api/native/staging/{key}/submit")
 async def submit_stage(request: Request, key: UUID, recording: bool = False, diarization: bool = False,
                        name: str = "", mime: str = "audio/wav", live: bool = False, recover: bool = False,
-                       notes_draft: UUID | None = None, annotation: bool = False, annotation_location: UUID | None = None):
+                       notes_draft: UUID | None = None, annotation: bool = False, annotation_location: UUID | None = None,
+                       import_meeting: bool = False):
     check_native(request)
     return await submit_staged_audio(request.app.state, key, transcription_languages(request, require_ready=False), recording=recording,
                                     diarization=diarization, name=name, mime=mime, live=live, recover=recover,
                                     notes_draft=notes_draft, annotation=annotation,
+                                    imported_meeting=import_meeting,
                                     annotation_location=str(annotation_location) if annotation_location else None)
 
 
 async def submit_staged_audio(state, key, languages, *, recording, diarization, name, mime, live, recover,
-                              notes_draft=None, annotation=False, annotation_location=None):
+                              notes_draft=None, annotation=False, annotation_location=None, imported_meeting=False):
     if annotation:
         require_annotation()
     if annotation_location is not None and not annotation:
         raise HTTPException(400, "An annotation folder requires a staged annotation.")
+    if imported_meeting:
+        require_meetings()
+        if recording or live or recover or notes_draft or annotation:
+            raise HTTPException(400, "A meeting import requires an existing audio file.")
     if meetings_managed() and await run_in_threadpool(is_meeting_stage, state.staging / str(key)):
         require_meetings()
     if state.draining:
@@ -5986,10 +6006,11 @@ async def submit_staged_audio(state, key, languages, *, recording, diarization, 
         result = await accept_audio(state, source, name, mime, languages, recording, diarization, live, True, str(key),
                                     notes_draft=str(notes_draft) if notes_draft else None, tracks=tracks,
                                     meeting_provider=meeting_provider, meeting_calendar=meeting_calendar,
-                                    meeting_started=meeting_started, rolling=rolling, applies_retention=applies_retention,
+                                    meeting_started=meeting_started, rolling=rolling, applies_retention=applies_retention or imported_meeting,
                                     annotation=annotation_info, annotation_location=annotation_location, meeting_title=meeting_title,
                                     meeting_microphone_warning=meeting_microphone_warning,
                                     meeting_voice_input=meeting_voice_input,
+                                    imported_meeting=imported_meeting,
                                     provisional_title=read_meeting_title(source) if meeting_provider else None)
         clear_recording_stage(source)
         return result

@@ -105,6 +105,7 @@ type Props = {
   native?: DesktopBridge
   meetingOptions?: MeetingWorkspaceOptions
   portableMeeting?: PortableMeetingControls
+  onImportMeeting?: (file?: File) => Promise<boolean>
   callBar?: PortableCallBarProps
   dictation?: (onSettings: () => void, navigationId?: string) => ReactNode
   update?: ReactNode
@@ -114,7 +115,7 @@ type Props = {
   children: ReactNode
 }
 
-export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSelect, onDelete, onSaveNotesBeforeArchive, settings, native, meetingOptions, portableMeeting, callBar, dictation, update, openUpdateSettings, onUpdateSettingsOpened, installedVersion, children }: Props) {
+export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSelect, onDelete, onSaveNotesBeforeArchive, settings, native, meetingOptions, portableMeeting, onImportMeeting, callBar, dictation, update, openUpdateSettings, onUpdateSettingsOpened, installedVersion, children }: Props) {
   const { t } = useInterfaceLanguage()
   const [compact, setCompact] = useState(() => matchMedia(compactWindow).matches)
   const [pinned, setPinned] = useState(() => readWorkspacePreference("jard.sidebar") !== "collapsed")
@@ -502,6 +503,9 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
       {pane === "meetings" && (meetingOptions || portableMeeting) &&
         <MeetingsWorkspace native={native} options={meetingOptions} portable={portableMeeting} calls={callBar?.calls}
           onShowLive={() => { portableMeeting?.showLive(); openPane(undefined) }}
+          onImport={onImportMeeting && (async file => {
+            if (await onImportMeeting(file)) setPane(current => current === "meetings" ? undefined : current)
+          })}
         busy={busy} currentId={currentId} query={meetingQuery} onQuery={setMeetingQuery} onOpen={id => void select(id)}
         onTrash={confirmTrash} onSettings={() => { setSettingsPage("meetings"); openPane("settings"); setSettingsFrom("meetings") }} />}
       {pane === "settings" && settings && <Tabs value={settingsPage} onValueChange={setSettingsPage} className="workspace-settings-tabs">

@@ -26,7 +26,7 @@ from meeting_rolling import append_rolling, read_rolling
 from native_recordings import recording_marker, source_tracks
 from personal_notes import NoteEdit, save
 from portable_workspace import BOOTSTRAP, WorkspaceAccess
-from server import URL, app, connect_browser, process_mixed_audio, quiesce_update, renew_client
+from server import URL, app, connect_browser, process_mixed_audio, quiesce_update, recover_pending_recording, renew_client
 from session_store import RECOVERY_LIMIT, SHUTDOWN_INTERRUPTION, SessionStore
 
 
@@ -619,6 +619,87 @@ class NativeEngineTests(unittest.TestCase):
         self.assertEqual(model_distinct["segments"], recognized["segments"])
         self.assertEqual(model_distinct["words"], recognized["words"])
         self.assertEqual({row["speaker"] for row in model_distinct["speakerActivity"]}, {3, 6})
+
+    def test_file_imports_share_meeting_finalization_and_keep_original_audio(self):
+        endpoint, native_id = self.new_stage()
+        source = app.state.staging / native_id
+        original = source.read_bytes()
+        params = {"import_meeting": True, "name": "Design review.wav", "mime": "audio/wav", "language": "en"}
+        headers = {"Content-Type": "application/octet-stream", "Origin": URL}
+        upload = "/api/transcribe-file"
+        self.assertEqual(self.client.post(upload, headers=headers, params=params, content=original).status_code, 403)
+
+        desktop_key = "fixture-desktop-key"
+        workspace = WorkspaceAccess(app, origin=URL, port=int(URL.rsplit(":", 1)[1]), desktop_key=desktop_key)
+        portable = TestClient(workspace, base_url=URL, cookies={workspace.cookie: desktop_key})
+        portable.portal = self.client.portal
+        self.addCleanup(portable.close)
+        with patch("managed_preferences.meetings_managed", return_value=True):
+            for response in (
+                portable.post(upload, headers=headers, params=params, content=original),
+                self.client.post(endpoint + "/submit", headers=self.header, params=params),
+            ):
+                self.assertEqual(response.status_code, 403)
+                self.assertEqual(response.json()["detail"], MEETINGS_MANAGED)
+        self.assertEqual(portable.post(upload, headers=headers, params=params, content=b"not audio").status_code, 400)
+        self.assertFalse(list(self.root.glob(".upload-*")))
+        with patch.object(app.state, "portable_recording", object()):
+            self.assertEqual(portable.post(upload, headers=headers, params=params, content=original).status_code, 409)
+        self.assertTrue(source.is_file())
+
+        entered = Event()
+
+        async def pause_transcription(*args, **kwargs):
+            entered.set()
+            await asyncio.Future()
+
+        async def interrupt_finalization():
+            [job] = [job for job in app.state.jobs if job.get_coro().__name__ == "process_saved_audio"]
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+
+        with patch("server.decode_pcm", side_effect=pause_transcription):
+            accepted = self.client.post(endpoint + "/submit", headers=self.header, params=params)
+            self.assertEqual(accepted.status_code, 202, accepted.text)
+            self.assertEqual(accepted.json(), {"id": native_id})
+            self.assertTrue(entered.wait(5))
+            self.client.portal.call(interrupt_finalization)
+        interrupted = self.client.get(f"/api/sessions/{native_id}").raise_for_status().json()
+        self.assertEqual(interrupted["status"], "interrupted")
+        self.assertTrue(interrupted["finalizationPending"])
+
+        speech = {"text": "Review the design", "language": "English", "segments": [], "words": []}
+        with patch("server.decode_pcm", new_callable=AsyncMock, return_value=speech):
+            self.assertTrue(self.client.portal.call(recover_pending_recording, app.state, set()))
+            accepted = portable.post(upload, headers=headers, params=params, content=original)
+            self.assertEqual(accepted.status_code, 202, accepted.text)
+            portable_id = accepted.json()["id"]
+            self.client.portal.call(self.wait_for_jobs)
+
+        self.assertNotEqual(portable_id, native_id)
+        self.assertFalse(source.exists())
+        self.assertEqual({row["id"] for row in self.client.get("/api/sessions?meetings=true").json()},
+                         {native_id, portable_id})
+        for identifier in (native_id, portable_id):
+            saved = self.client.get(f"/api/sessions/{identifier}").raise_for_status().json()
+            self.assertEqual(saved["name"], "Design review")
+            self.assertEqual(saved["meetingProvider"], "Imported audio")
+            self.assertEqual(saved["meetingRetentionDays"], 1)
+            self.assertFalse(saved["recording"])
+            self.assertNotIn("recordingTracks", saved)
+            self.assertEqual(saved["transcript"]["transcriptSource"], "final", saved["transcript"])
+            self.assertIn("Review the design", saved["transcript"]["text"])
+            self.assertEqual(self.client.get(saved["audioUrl"]).content, original)
+
+        endpoint, silent = self.new_stage()
+        empty = {"text": "", "language": None, "segments": [], "words": []}
+        with (patch("server.decode_pcm", new_callable=AsyncMock, return_value=empty),
+              patch("meeting_retention.trash_path", side_effect=OSError("Trash is offline"))):
+            self.client.post(endpoint + "/submit", headers=self.header, params=params).raise_for_status()
+            self.client.portal.call(self.wait_for_jobs)
+        archived = self.client.get(f"/api/sessions/{silent}")
+        self.assertEqual(archived.status_code, 404)
+        self.assertEqual(archived.json()["code"], "silent-meeting-archived")
 
     def test_no_speech_finalization_archives_only_the_empty_meeting(self):
         from meeting_retention import archive_path

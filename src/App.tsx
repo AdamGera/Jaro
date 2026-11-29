@@ -37,6 +37,7 @@ import { Progress } from "@/components/ui/progress"
 import { ActionTooltip } from "@/components/ui/tooltip"
 import {
   EMPTY_TRANSCRIPT,
+  importMeetingAudio,
   isSettledMeeting,
   livePreview,
   MAX_SECONDS,
@@ -971,19 +972,25 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     }
   }
 
-  async function chooseAudio() {
-    if (!native) { fileInput.current?.click(); return }
-    if (!canStart) return
+  async function chooseAudio({ importMeeting = false, file }: { importMeeting?: boolean; file?: File } = {}) {
+    if (!canStart) return false
+    if (!native && !importMeeting) { fileInput.current?.click(); return false }
     setChoosingFile(true)
     setFeedback("")
     try {
-      const selected = await native.request("openAudio", {
+      const languages = selectedLanguages.map(language => language.code)
+      const selected = native ? await native.request("openAudio", {
         diarization: diarization && speakerLabelsAvailable,
-        languages: selectedLanguages.map(language => language.code),
-      })
-      if (selected?.id) await openAcceptedSession(selected.id)
+        languages, importMeeting,
+      }) : file ? await importMeetingAudio(file, languages) : null
+      if (!selected?.id) return false
+      if (importMeeting) setActiveCapture(null)
+      await openAcceptedSession(selected.id)
+      return true
     } catch (error) {
+      if (importMeeting) throw error
       setFeedback(message(error))
+      return false
     } finally {
       setChoosingFile(false)
     }
@@ -1144,6 +1151,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
       native={native}
       meetingOptions={native ? { languages: selectedLanguages.map(language => language.code), elapsed, busy: updateBusy || status !== "ready" } : undefined}
       portableMeeting={meetingControls}
+      onImportMeeting={native || portableDesktop ? file => chooseAudio({ importMeeting: true, file }) : undefined}
       callBar={meetingControls ? {
         calls, languages: selectedLanguages.map(language => language.code), viewing: meetingTake,
         canView: desktopReady && !screenBusy, onView: call => void startRecording(true, call),

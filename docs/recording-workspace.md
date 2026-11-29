@@ -13,6 +13,8 @@ Meeting-only behavior belongs in metadata, policy, or controls. Examples include
 
 With an empty **Meetings** list, **Before your first meeting** puts call detection and default call behavior next to **Record Meeting**. On macOS, the same panel offers system audio permission and calendar connection. These controls share their settings with **Open Meeting Settings**. When macOS refuses recording, open its privacy settings and retry from the Meetings pane.
 
+Choose **Meetings → Import audio…** to turn an existing audio file into a meeting. Jaro keeps the original file in its local library and uses the same transcription, speaker labels, notes, exports, and retention as a recorded meeting. If processing is interrupted after Jaro accepts the file, it resumes from the saved audio. **Open audio** on Home imports an ordinary Session.
+
 Under **Settings → Meetings → Recording**, enable **Choose meeting audio** to limit computer audio to one playback device. The switch starts off. You can change the device during a meeting. If it disconnects, Jaro records silence on the computer-audio track and keeps the microphone on the same recording clock. On macOS, choosing a specific device requires System Audio Recording permission.
 
 On macOS, Windows 11, and Linux with PipeWire and `pipewire-bin`, you can also select an app under **Apps playing audio**. Start playback in the app so it appears in the list. Jaro keeps the selection if the app pauses or quits and resumes capture when that app plays audio again.

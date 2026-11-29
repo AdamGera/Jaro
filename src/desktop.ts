@@ -276,7 +276,7 @@ type Requests = {
   stop: undefined
   dictation: { action: "stop" | "cancel" | "discard" | "transcribe"; id: string; languages?: string[] }
   live: { enabled: boolean }
-  openAudio: CaptureOptions
+  openAudio: CaptureOptions & { importMeeting?: boolean }
   revealSessionMedia: { id: string; annotation?: boolean }
   recover: CaptureOptions & { id: string }
   discard: { id: string }

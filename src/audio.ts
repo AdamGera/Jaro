@@ -29,7 +29,7 @@ type ProgressEvent =
   | { error: string }
   | { seconds: number; duration: number | null }
 
-type AudioOptions = { name?: string; live?: boolean; recording?: boolean; diarization?: boolean; session?: string; offset?: number; notesDraft?: string }
+type AudioOptions = { name?: string; live?: boolean; recording?: boolean; diarization?: boolean; session?: string; offset?: number; notesDraft?: string; importMeeting?: boolean }
 
 export type AudioFrames = {
   sampleRate: number
@@ -218,6 +218,7 @@ async function sendAudio(
   if (options.session) params.set("session", options.session)
   if (options.offset) params.set("offset", String(options.offset))
   if (options.notesDraft) params.set("notes_draft", options.notesDraft)
+  if (options.importMeeting) params.set("import_meeting", "true")
   const url = params.size ? `${path}?${params}` : path
   const response = await fetch(url, {
     method: "POST",
@@ -293,6 +294,12 @@ export async function readSession(id: string, signal?: AbortSignal): Promise<Sav
     throw new MissingSessionError("Session no longer exists.")
   }
   if (!response.ok) throw new Error("Could not open this session.")
+  return response.json()
+}
+
+export async function importMeetingAudio(audio: File, languages: readonly string[]): Promise<{ id: string }> {
+  if (!audio.size) throw new Error("The audio is empty.")
+  const response = await sendAudio("/api/transcribe-file", audio, languages, { name: audio.name, importMeeting: true })
   return response.json()
 }
 

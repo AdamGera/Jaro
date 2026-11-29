@@ -1,5 +1,5 @@
-import { useState } from "react"
-import { AudioLines, Check, Copy, Search, Square, Trash2 } from "lucide-react"
+import { useRef, useState } from "react"
+import { AudioLines, Check, Copy, FolderOpen, Search, Square, Trash2 } from "lucide-react"
 import { isSettledMeeting } from "@/audio"
 import type { DesktopBridge } from "@/desktop"
 import { copySavedMeetingTranscript, meetingAudioWarning, meetingTimeFormat, useDesktopMeeting } from "@/desktop-meeting"
@@ -34,11 +34,12 @@ function meetingStart(row: SessionSummary) {
   return row.meetingStartedAt ?? row.created
 }
 
-export function MeetingsWorkspace({ native, options, portable, calls, busy, currentId, query, onQuery, onOpen, onTrash, onSettings, onShowLive }: {
+export function MeetingsWorkspace({ native, options, portable, calls, busy, currentId, query, onQuery, onOpen, onTrash, onSettings, onShowLive, onImport }: {
   native?: DesktopBridge; options?: MeetingWorkspaceOptions; portable?: PortableMeetingControls; calls?: PortableCallControls
   busy: boolean; currentId?: string
   query: string; onQuery: (query: string) => void; onOpen: (id: string) => void
   onTrash: (row: SessionSummary, trigger: HTMLButtonElement) => void; onSettings: () => void; onShowLive: () => void
+  onImport?: (file?: File) => Promise<void>
 }) {
   const { t, locale } = useInterfaceLanguage()
   const { meeting, act, pending, feedback } = useDesktopMeeting(native)
@@ -54,6 +55,11 @@ export function MeetingsWorkspace({ native, options, portable, calls, busy, curr
   const [copying, setCopying] = useState("")
   const [copied, setCopied] = useState("")
   const [copyError, setCopyError] = useState("")
+  const [importing, setImporting] = useState(false)
+  const [importError, setImportError] = useState("")
+  const importInput = useRef<HTMLInputElement>(null)
+  const importDisabled = busy || importing || saving || pending ||
+    (native ? !meeting || meeting.busy || !!options?.busy : !portable?.canStart)
   const dateFormat = new Intl.DateTimeFormat(locale, { dateStyle: "medium" })
   const timeFormat = meetingTimeFormat(locale)
   const now = new Date()
@@ -80,6 +86,19 @@ export function MeetingsWorkspace({ native, options, portable, calls, busy, curr
     } finally { setCopying("") }
   }
 
+  async function importAudio(file?: File) {
+    if (!onImport) return
+    setImportError("")
+    setImporting(true)
+    try {
+      await onImport(file)
+    } catch (error) {
+      setImportError(error instanceof Error ? t(error.message) : t("Could not import the meeting audio."))
+    } finally {
+      setImporting(false)
+    }
+  }
+
   return <div className="meetings-workspace">
     <div className="meeting-workspace-controls">
       {meeting?.managed ? <p role="status">{t("Meetings are managed by your organization.")}</p> : <>
@@ -89,16 +108,28 @@ export function MeetingsWorkspace({ native, options, portable, calls, busy, curr
         {recording && <Button variant="outline" size="sm" disabled={pending}
           onClick={() => portable ? onShowLive() : void act({ action: "showLiveTranscript" })}>{t("View live transcript")}</Button>}
         <Button size="sm" variant={recording ? "outline" : "default"}
-          disabled={disabled}
+          disabled={disabled || importing}
           onClick={() => portable ? (recording ? portable.stop() : portable.start())
             : void act(recording ? { action: "stop" } : { action: "start", languages: options?.languages ?? [] })}>
           {recording ? <Square aria-hidden="true" /> : <AudioLines aria-hidden="true" />}
           {phase === "stopping" ? t("Stopping…") : phase === "saving" ? t("Saving…") : phase === "starting" ? t("Starting…") :
             recording ? t("Stop & Save") : t("Record Meeting")}
         </Button>
+        {onImport && !recording && <Button size="sm" variant="outline" disabled={importDisabled}
+          onClick={() => native ? void importAudio() : importInput.current?.click()}>
+          <FolderOpen aria-hidden="true" />
+          {t(importing ? "Importing audio…" : "Import audio…")}
+        </Button>}
+        {onImport && !native && <input ref={importInput} type="file" accept="audio/*,.wav,.m4a,.mp3,.aif,.aiff,.caf" hidden
+          onChange={event => {
+            const file = event.currentTarget.files?.[0]
+            event.currentTarget.value = ""
+            if (file && !recording && !importDisabled) void importAudio(file)
+          }} />}
         <Button size="sm" variant="ghost" onClick={onSettings}>{t("Open Meeting Settings")}</Button>
       </>}
     </div>
+    {importError && <p className="meeting-workspace-error" role="alert">{importError}</p>}
     {(portable?.feedback || feedback || meeting?.message) && <p className="meeting-status" role="status">
       {portable?.feedback || feedback || meeting?.message}</p>}
     {audioWarning && <p className="meeting-status" role="alert">{t(audioWarning)}</p>}
@@ -138,7 +169,7 @@ export function MeetingsWorkspace({ native, options, portable, calls, busy, curr
             <button className="meeting-workspace-open" type="button" disabled={busy || row.status === "processing"}
               onClick={() => onOpen(row.id)}>
               <strong dir="auto">{row.name}</strong>
-              <small>{[row.meetingProvider, row.status === "processing" || row.finalizationPending ? t("Processing") :
+              <small>{[row.meetingProvider && t(row.meetingProvider), row.status === "processing" || row.finalizationPending ? t("Processing") :
                 row.status === "interrupted" ? t("Interrupted") : "", row.duration == null ? "" : clock(row.duration)]
                 .filter(Boolean).join(" · ")}</small>
             </button>

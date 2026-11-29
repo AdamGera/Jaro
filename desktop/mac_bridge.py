@@ -706,26 +706,35 @@ class MacBridge:
         )
 
     async def open_audio(self, args):
+        importing = args.get("importMeeting") is True
+        if importing:
+            require_meetings()
         if self.captures:
             raise ValueError("Stop the recording before opening another file.")
         selection = (await self.dialog("open-audio")).get("path")
         if not selection:
             return None
-        stage = await self.api("POST", "native/staging")
-        try:
-            await asyncio.to_thread(shutil.copyfile, selection, stage["path"])
-            return await self.submit(
-                stage["id"],
-                self.options(args),
-                name=Path(selection).name,
-                mime=mimetypes.guess_type(selection)[0] or "application/octet-stream",
-                recording=False,
-                notes_draft=args.get("notesDraft"),
-            )
-        except BaseException:
-            with contextlib.suppress(httpx.HTTPError):
-                await self.api("DELETE", "native/staging/" + stage["id"])
-            raise
+        async with (self.capture_lock if importing else contextlib.nullcontext()):
+            if importing and (self.updating or self.captures or self.annotation or self.sdk_capture.busy):
+                raise ValueError("Finish the current recording or restart before importing a meeting.")
+            stage = await self.api("POST", "native/staging")
+            try:
+                await asyncio.to_thread(shutil.copyfile, selection, stage["path"])
+                options = self.options(args)
+                if importing:
+                    options["import_meeting"] = "true"
+                return await self.submit(
+                    stage["id"],
+                    options,
+                    name=Path(selection).name,
+                    mime=mimetypes.guess_type(selection)[0] or "application/octet-stream",
+                    recording=False,
+                    notes_draft=args.get("notesDraft"),
+                )
+            except BaseException:
+                with contextlib.suppress(httpx.HTTPError):
+                    await self.api("DELETE", "native/staging/" + stage["id"])
+                raise
 
     @staticmethod
     def input_options(args):
