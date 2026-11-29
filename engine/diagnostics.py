@@ -105,14 +105,18 @@ def compact_log(log):
     log.truncate(len(recent))
 
 
-def maintain_logs():
+def compact_logs():
     import fcntl
 
+    for name in (EVENT_LOG, PROCESS_LOG):
+        with suppress(OSError), open_log(name, mode="r+b") as log:
+            fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            compact_log(log)
+
+
+def maintain_logs():
     while True:
-        for name in (EVENT_LOG, PROCESS_LOG):
-            with suppress(OSError), open_log(name, mode="r+b") as log:
-                fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                compact_log(log)
+        compact_logs()
         time.sleep(LOG_TRIM_INTERVAL)
 
 

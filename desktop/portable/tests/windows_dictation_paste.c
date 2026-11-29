@@ -115,6 +115,23 @@ int main(void) {
     expect_text(owner, L"fixture dictation");
     elevate_target = false;
 
+    UINT large_format = RegisterClipboardFormatW(L"Jaro fixture: oversized clipboard data");
+    HGLOBAL large_data = GlobalAlloc(GMEM_MOVEABLE, MAX_CLIPBOARD_BYTES + 1);
+    assert(large_format && large_data);
+    assert(OpenClipboard(external_owner) && EmptyClipboard());
+    assert(SetClipboardData(large_format, large_data));
+    assert(CloseClipboard());
+    assert(attempt(&clipboard, frontend) == PASTE_CLIPBOARD_UNAVAILABLE);
+    assert(IsClipboardFormatAvailable(large_format));
+
+    elevate_target = true;
+    integrity_checks = 0;
+    assert(attempt(&clipboard, frontend) == PASTE_COPIED);
+    assert(input_attempts == previous_attempts && !clipboard.restore_at && !clipboard.original.length);
+    expect_text(owner, L"fixture dictation");
+    assert(!IsClipboardFormatAvailable(large_format));
+    elevate_target = false;
+
     copy_during_input = true;
     assert(attempt(&clipboard, frontend) == PASTE_INPUT_UNAVAILABLE);
     restore_clipboard(&clipboard);

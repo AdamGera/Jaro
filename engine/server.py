@@ -33,7 +33,7 @@ import meeting_exports
 import meeting_output
 from session_store import SHUTDOWN_INTERRUPTION, MissingSession, SessionStore, open_library
 from annotation_assets import MAX_TIMELINE_SECONDS, annotation_movie_info, read_staged_annotation, staged_annotation_paths
-from diagnostics import PROCESS_LOG, log_directory, maintain_logs, open_log
+from diagnostics import PROCESS_LOG, compact_logs, log_directory, maintain_logs, open_log
 from native_recordings import capture_active, is_meeting_stage, list_drafts, meeting_title_path, normalize_meeting_title, portable_meeting_drafts, read_meeting_title, read_wav_header, recording_marker, recording_metadata, recover_wav, recover_tracks, source_tracks
 from managed_preferences import (ManagedFeatureError, annotate_managed, meetings_managed, opencode_managed,
                                  require_annotation, require_meetings, require_opencode)
@@ -6659,6 +6659,8 @@ def main():
         except OSError as error:
             parser.exit(1, f"Cannot start Jaro at {URL}: {error}\n")
         app.state.sdk_port = listener.getsockname()[1]
+        # Truncate old logs before Uvicorn starts writing its startup messages.
+        compact_logs()
         Thread(target=maintain_logs, name="jaro-log-retention", daemon=True).start()
         if not args.no_open and not args.serve:
             def open_when_ready():

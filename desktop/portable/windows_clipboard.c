@@ -254,7 +254,11 @@ static int paste_dictation(PasteClipboard *clipboard, HGLOBAL *text, DictationTa
     if (!open_clipboard(clipboard->owner)) return unavailable;
     bool retain = owns_clipboard(clipboard);
     if (!retain) forget_restore(clipboard);
-    bool emptied = (retain || duplicate_clipboard(&clipboard->original)) && can_send(target) && EmptyClipboard();
+    // An elevated target can only use a manual paste, so it needs no snapshot.
+    bool can_restore = retain || (!elevated && duplicate_clipboard(&clipboard->original));
+    bool focused = can_send(target);
+    bool current = !activity || (DWORD)*activity == expected;
+    bool emptied = (can_restore || elevated) && focused && current && EmptyClipboard();
     if (emptied && SetClipboardData(CF_UNICODETEXT, *text)) {
         *text = NULL;
         disable_clipboard_persistence(L"CanIncludeInClipboardHistory");
@@ -263,6 +267,8 @@ static int paste_dictation(PasteClipboard *clipboard, HGLOBAL *text, DictationTa
     CloseClipboard();
     if (!emptied) {
         if (!retain) forget_restore(clipboard);
+        if (!focused) return PASTE_TARGET_LOST;
+        if (!current) return PASTE_CONTINUATION_CHANGED;
         return unavailable;
     }
     // Closing can add synthesized formats and advance the sequence number.
@@ -270,6 +276,11 @@ static int paste_dictation(PasteClipboard *clipboard, HGLOBAL *text, DictationTa
     clipboard->restore_at = GetTickCount64() + RESTORE_MS;
     int result = unavailable;
     if (!*text) {
+        if (elevated && !can_restore) {
+            result = owns_clipboard(clipboard) ? PASTE_COPIED : PASTE_INPUT_UNAVAILABLE;
+            forget_restore(clipboard);
+            return result;
+        }
         if (!owns_clipboard(clipboard) || !can_send(target)) result = PASTE_TARGET_LOST;
         else if (activity && (DWORD)*activity != expected) result = PASTE_CONTINUATION_CHANGED;
         else if (elevated || !send_paste(target, terminal)) {
