@@ -15,14 +15,14 @@ def settings_path(root: Path) -> Path:
     return root / "meeting-output"
 
 
-def read(path: Path, *, fallback=DEFAULT) -> tuple[bool, str, str]:
+def read(path: Path, *, fallback=DEFAULT) -> tuple[bool, str, str] | None:
     try:
         with path.open("rb") as file:
             raw = file.read(MAX_BYTES + 1)
     except FileNotFoundError:
         return fallback
     enabled, device, label, end = raw.decode("utf-8").split("\n")
-    if len(raw) > MAX_BYTES or enabled not in ("0", "1") or end or "\0" in device:
+    if len(raw) > MAX_BYTES or enabled not in ("0", "1") or end or "\0" in device or "\r" in device:
         raise ValueError("Invalid computer audio selection.")
     return enabled == "1", device, label
 

@@ -120,6 +120,38 @@ class MacBridgeLiveToggleTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(ValueError, "app is not playing audio"):
                     await bridge.dispatch(command, {"action": "set", "enabled": True, "outputId": "app:example.other"})
 
+    async def test_meeting_output_can_recover_a_damaged_preference_without_widening_capture(self):
+        with TemporaryDirectory() as temp:
+            bridge = mac_bridge.MacBridge(Path(temp), SimpleNamespace())
+            bridge.root = Path(temp)
+            bridge.connected = True
+            command = "jard.meetingOutput"
+            path = mac_bridge.meeting_output.settings_path(bridge.root)
+            inventory = {"available": True, "outputs": [], "apps": []}
+            with patch.object(mac_bridge, "run_helper", new_callable=AsyncMock, return_value=json.dumps(inventory)):
+                path.write_bytes(b"\xff")
+                cold = await bridge.dispatch(command, {"action": "status"})
+                self.assertEqual((cold["enabled"], cold["outputId"]), (False, ""))
+                self.assertEqual(path.read_bytes(), b"\xff")
+
+                path.write_text("1\napp:com.apple.avconferenced\navconferenced\n")
+                selected = await bridge.dispatch(command, {"action": "status"})
+                self.assertEqual((selected["enabled"], selected["outputId"], selected["outputLabel"]),
+                                 (True, "app:com.apple.facetime", "FaceTime"))
+
+                path.unlink()
+                missing = await bridge.dispatch(command, {"action": "status"})
+                self.assertEqual(missing, selected)
+                path.write_bytes(b"1\nbroken")
+                invalid = await bridge.dispatch(command, {"action": "status"})
+                self.assertEqual(invalid, selected)
+                bridge.read_meeting_output(path, restore_scope=True)
+                self.assertEqual(path.read_text(), "1\napp:com.apple.facetime\nFaceTime\n")
+                path.unlink()
+                disabled = await bridge.dispatch(command, {"action": "set", "enabled": False})
+                self.assertEqual((disabled["enabled"], disabled["outputId"]), (False, "app:com.apple.facetime"))
+                self.assertEqual(path.read_text(), "0\napp:com.apple.facetime\nFaceTime\n")
+
     async def test_meeting_live_preview_continues_when_live_display_toggled_off(self):
         with TemporaryDirectory() as temp:
             wav = Path(temp) / "capture.wav"

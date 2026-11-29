@@ -97,9 +97,13 @@ func meetingOutputDevices() -> [MeetingOutputDevice]? {
     }
 }
 
-func applicationPlaybackID(_ bundle: String, processName: String?) -> String? {
+private let faceTimePlaybackID = "com.apple.facetime"
+private let faceTimePlaybackService = "com.apple.avconferenced"
+
+func applicationPlaybackID(_ bundle: String, processName: String?, faceTimeRunning: Bool = false) -> String? {
     let id = bundle.lowercased()
     guard !id.isEmpty else { return nil }
+    if id == faceTimePlaybackService { return faceTimeRunning ? faceTimePlaybackID : nil }
     if id.hasPrefix("com.apple.webkit.") {
         // An unattributed WebKit service could belong to any app embedding WebKit.
         return ["com.apple.safari", "com.apple.safaritechnologypreview"].first {
@@ -107,6 +111,15 @@ func applicationPlaybackID(_ bundle: String, processName: String?) -> String? {
         }
     }
     return id
+}
+
+func applicationPlaybackLabel(_ id: String, fallback: String) -> String {
+    switch id {
+    case "com.apple.safari": return "Safari"
+    case "com.apple.safaritechnologypreview": return "Safari Technology Preview"
+    case faceTimePlaybackID: return "FaceTime"
+    default: return fallback
+    }
 }
 
 private struct MeetingPlaybackProcess {
@@ -136,7 +149,8 @@ private func meetingPlaybackProcesses(hostPID: pid_t?) -> [MeetingPlaybackProces
     let own = captureHostBundleID()?.lowercased()
     let excluded = Set([getpid(), getppid(), hostPID].compactMap { $0 })
     return autoreleasepool {
-        objects.compactMap { object in
+        let faceTimeRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.FaceTime").isEmpty
+        return objects.compactMap { object in
             var address = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyPID,
                 mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
             var pid: pid_t = 0
@@ -147,7 +161,7 @@ private func meetingPlaybackProcesses(hostPID: pid_t?) -> [MeetingPlaybackProces
             let reported = audioDeviceString(kAudioProcessPropertyBundleID, of: object)
             let enclosing = enclosingApplication(pid: pid, running: running)
             guard let raw = enclosing?.bundleIdentifier ?? running?.bundleIdentifier ?? reported,
-                  let bundle = applicationPlaybackID(raw, processName: running?.localizedName),
+                  let bundle = applicationPlaybackID(raw, processName: running?.localizedName, faceTimeRunning: faceTimeRunning),
                   bundle != own, reported?.lowercased() != own || own == nil else { return nil }
             let label = enclosing?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
                 ?? enclosing?.object(forInfoDictionaryKey: "CFBundleName") as? String ?? running?.localizedName ?? raw
@@ -155,7 +169,8 @@ private func meetingPlaybackProcesses(hostPID: pid_t?) -> [MeetingPlaybackProces
             var playing: UInt32 = 0
             size = UInt32(MemoryLayout.size(ofValue: playing))
             let active = AudioObjectGetPropertyData(object, &address, 0, nil, &size, &playing) == noErr && playing != 0
-            return MeetingPlaybackProcess(object: object, bundle: bundle, label: label, playing: active)
+            return MeetingPlaybackProcess(object: object, bundle: bundle,
+                                          label: applicationPlaybackLabel(bundle, fallback: label), playing: active)
         }
     }
 }
@@ -202,7 +217,8 @@ struct MeetingOutputPreference {
     mutating func read(at now: Double = hostSeconds()) -> String? {
         guard let path, now >= pollAt else { return current }
         pollAt = now + 1
-        // Atomic replacement may leave a previously opened file behind. Use only complete values.
+        // Keep the last complete choice until an explicit valid update, so a missing
+        // file cannot expand a scoped take to all computer audio.
         guard let file = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else { return current }
         defer { try? file.close() }
         guard let bytes = try? file.read(upToCount: 8193), bytes.count <= 8192,
@@ -211,6 +227,7 @@ struct MeetingOutputPreference {
         guard lines.count == 4, lines[0] == "0" || lines[0] == "1", lines[3].isEmpty,
               !lines[1].contains("\0"), !lines[1].contains("\r") else { return current }
         current = lines[0] == "1" && !lines[1].isEmpty ? lines[1] : nil
+        if current == "app:" + faceTimePlaybackService { current = "app:" + faceTimePlaybackID }
         return current
     }
 }

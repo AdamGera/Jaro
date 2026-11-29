@@ -212,6 +212,15 @@ private func checkScopedMeetingOutput() async throws {
               "unattributed WebKit playback must not become a selectable app")
     try check(applicationPlaybackID("com.apple.WebKit.GPU", processName: "Safari Graphics and Media") == "com.apple.safari",
               "identified Safari playback is grouped with Safari")
+    try check(applicationPlaybackLabel("com.apple.safari", fallback: "Safari Graphics and Media") == "Safari",
+              "the picker labels the app rather than its audio helper")
+    try check(applicationPlaybackID("com.apple.WebKit.GPU", processName: "Safari Technology Preview Graphics and Media")
+              == "com.apple.safaritechnologypreview", "Safari Technology Preview keeps a separate scoped route")
+    try check(applicationPlaybackID("com.apple.avconferenced", processName: nil, faceTimeRunning: true) == "com.apple.facetime"
+              && applicationPlaybackID("com.apple.avconferenced", processName: nil) == nil,
+              "attribute the FaceTime audio service only when FaceTime is running")
+    try check(applicationPlaybackLabel("com.apple.facetime", fallback: "avconferenced") == "FaceTime",
+              "FaceTime playback shows the host app name")
     try check(applicationPlaybackID("com.google.Chrome.Canary", processName: nil) == "com.google.chrome.canary",
               "alternate browser apps retain distinct playback identities")
     let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -222,8 +231,12 @@ private func checkScopedMeetingOutput() async throws {
     try check(preference.read(at: 1) == "headset", "a saved device becomes effective")
     try "1\nbroken".write(to: path, atomically: true, encoding: .utf8)
     try check(preference.read(at: 2) == "headset", "malformed updates cannot broaden a take")
+    try FileManager.default.removeItem(at: path)
+    try check(preference.read(at: 3) == "headset", "a missing file does not broaden a scoped take")
+    try "1\napp:com.apple.avconferenced\navconferenced\n".write(to: path, atomically: true, encoding: .utf8)
+    try check(preference.read(at: 4) == "app:com.apple.facetime", "older FaceTime choices open the app route")
     try "0\nheadset\nHeadset\n".write(to: path, atomically: true, encoding: .utf8)
-    try check(preference.read(at: 3) == nil, "opt out restores the normal fallback path")
+    try check(preference.read(at: 5) == nil, "opt out restores the normal fallback path")
 
     var health = MeetingSystemAudioHealth(openedAt: 0)
     try check(health.readiness(for: .tap, at: 60, scoped: true) == .ready, "an idle scoped device need not produce PCM")

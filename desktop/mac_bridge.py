@@ -192,6 +192,7 @@ class MacBridge:
         self.setup_lock = asyncio.Lock()
         self.meeting_clock_lock = asyncio.Lock()
         self.meeting_clock = os.environ.get("JARD_MEETING_CLOCK")
+        self.meeting_output_choice = meeting_output.DEFAULT
         self.capture_lock = asyncio.Lock()
         self.captures: dict[str, Capture] = {}
         self.dialog_lock = asyncio.Lock()
@@ -612,6 +613,30 @@ class MacBridge:
             result["dictationMicrophones"] = devices["dictationMicrophones"]
         return result
 
+    def read_meeting_output(self, path, *, restore_scope=False):
+        current = None
+        with contextlib.suppress(OSError, ValueError):
+            current = meeting_output.read(path, fallback=None)
+        if current is None:
+            current = self.meeting_output_choice
+            # A new helper has no previous route to hold if the preference is missing.
+            if restore_scope and current[0] and current[1]:
+                try:
+                    meeting_output.save(path, *current)
+                except OSError as error:
+                    raise ValueError("Could not restore the selected Mac audio source.") from error
+            return current
+        enabled, device, label = current
+        if device == "app:com.apple.avconferenced":
+            device = "app:com.apple.facetime"
+        label = {
+            "app:com.apple.facetime": "FaceTime",
+            "app:com.apple.safari": "Safari",
+            "app:com.apple.safaritechnologypreview": "Safari Technology Preview",
+        }.get(device, label)
+        self.meeting_output_choice = enabled, device, label
+        return self.meeting_output_choice
+
     async def meeting_output(self, args):
         require_meetings()
         action = args.get("action")
@@ -628,11 +653,12 @@ class MacBridge:
         except (OSError, RuntimeError, ValueError, TimeoutError):
             devices, apps, available = [], [], False
         path = meeting_output.settings_path(self.root)
-        current = meeting_output.read(path)
+        current = self.read_meeting_output(path)
         if action == "set":
             if self.updating:
                 raise ValueError("Jaro is preparing to restart.")
             current = meeting_output.update(path, current, enabled, output_id, devices + apps)
+            self.meeting_output_choice = current
         return meeting_output.status(current, devices if available else None, apps=apps)
 
     async def devices(self):
@@ -1012,7 +1038,9 @@ class MacBridge:
                     backend = args.get("meetingSystemAudio")
                     if backend in ("tap", "tapAndScreen", "screen"):
                         options += ("--system-audio", backend, "--host-pid", str(os.getppid()))
-                    output_settings = str(meeting_output.settings_path(self.root))
+                    output_path = meeting_output.settings_path(self.root)
+                    self.read_meeting_output(output_path, restore_scope=True)
+                    output_settings = str(output_path)
                     options += ("--output-settings", output_settings)
                     options += self.input_options({"inputDevice": args.get("inputDevice")})
                 elif save_source_tracks:
