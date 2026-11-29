@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
-import { AppWindow, ChevronDown, Copy, Crop, Download, ExternalLink, ImagePlus, Images, Layers, ScreenShare, X } from "lucide-react"
-import { Dialog, DropdownMenu } from "radix-ui"
+import { AppWindow, ChevronDown, Copy, Crop, Download, ExternalLink, ImagePlus, Images, Layers, Maximize2, ScreenShare, Trash2, X } from "lucide-react"
+import { ContextMenu, Dialog, DropdownMenu } from "radix-ui"
 import { desktopBridge, type DesktopScreenshotSource } from "@/desktop"
 import { writeClipboardItem } from "@/clipboard"
 import { galleryJpeg } from "@/gallery-jpeg"
@@ -56,6 +56,44 @@ function TileImage({ tile }: { tile: Tile }) {
   return <span aria-hidden="true" className="session-image-crop" style={style} />
 }
 
+function GalleryTile({ tile, busy, onPreview, onMenu, onMenuClose, children }: {
+  tile: Tile
+  busy: boolean
+  onPreview: (trigger: HTMLButtonElement) => void
+  onMenu: (trigger: HTMLButtonElement) => void
+  onMenuClose: (event: Event) => void
+  children: ReactNode
+}) {
+  const trigger = useRef<HTMLButtonElement>(null)
+  return <ContextMenu.Root onOpenChange={open => {
+    if (!open || !trigger.current) return
+    trigger.current.focus({ preventScroll: true })
+    onMenu(trigger.current)
+  }}>
+    <ContextMenu.Trigger asChild disabled={busy}>
+      <button ref={trigger} className="session-image-tile" type="button"
+        aria-label={tile.label} aria-keyshortcuts="Shift+F10 ContextMenu"
+        onClick={event => { if (!busy) onPreview(event.currentTarget) }}
+        onKeyDown={event => {
+          if (busy || (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10"))) return
+          event.preventDefault()
+          const button = event.currentTarget
+          const { left, top, width, height } = button.getBoundingClientRect()
+          button.dispatchEvent(new MouseEvent("contextmenu", {
+            bubbles: true, cancelable: true, clientX: left + width / 2, clientY: top + height / 2,
+          }))
+        }}>
+        <TileImage tile={tile} />
+      </button>
+    </ContextMenu.Trigger>
+    <ContextMenu.Portal>
+      <ContextMenu.Content className="session-image-menu" onCloseAutoFocus={onMenuClose}>
+        {children}
+      </ContextMenu.Content>
+    </ContextMenu.Portal>
+  </ContextMenu.Root>
+}
+
 async function imageBlob(tile: Tile, png: boolean) {
   const response = await fetch(tile.url, { cache: "no-store", signal: AbortSignal.timeout(15_000) })
   if (!response.ok) throw new Error("This image is no longer available.")
@@ -94,7 +132,9 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
   const native = desktopBridge()
   const endpoint = `/api/sessions/${session.id}/images`
   const input = useRef<HTMLInputElement>(null)
-  const previousTile = useRef<HTMLElement | null>(null)
+  const previousTile = useRef<HTMLButtonElement | null>(null)
+  const galleryToggle = useRef<HTMLButtonElement>(null)
+  const openingViewerFromMenu = useRef(false)
   const composeButton = useRef<HTMLButtonElement>(null)
   const compositionEscape = useRef<() => boolean>(null)
   const [assets, setAssets] = useState<ImageAsset[]>([])
@@ -292,16 +332,21 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
     } finally { setMutating(false) }
   }
 
-  async function remove(tile: Tile) {
+  async function remove(tile: Tile, fromGallery = false) {
+    const reportError = fromGallery ? setError : setViewerError
+    const trigger = previousTile.current
     setMutating(true)
     setError("")
+    if (fromGallery) setStatus("")
+    else setViewerError("")
     try {
       const response = await fetch(tile.url, { method: "DELETE" })
       if (!response.ok) throw new Error("Could not remove the image.")
+      if (fromGallery && document.activeElement === trigger) galleryToggle.current?.focus()
       setAssets(current => current.filter(asset => asset.id !== tile.id))
       setViewer(undefined)
     } catch (failure) {
-      setViewerError(failure instanceof Error ? failure.message : t("Could not remove the image."))
+      reportError(t(failure instanceof Error ? failure.message : "Could not remove the image."))
     } finally {
       setMutating(false)
     }
@@ -311,6 +356,12 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
     setCompositionBase(undefined)
     setViewerError("")
     setViewerStatus("")
+  }
+
+  function openImage(tile: Tile) {
+    setViewerError("")
+    setViewerStatus("")
+    setViewer(tile)
   }
 
   async function composeImage(tile: Tile) {
@@ -346,18 +397,22 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
     }
   }
 
-  async function exportImage(tile: Tile, action: ImageAction, render?: () => Promise<Blob>) {
+  async function exportImage(
+    tile: Tile, action: ImageAction, { render, fromGallery }: { render?: () => Promise<Blob>; fromGallery?: boolean } = {},
+  ) {
+    const reportStatus = fromGallery ? setStatus : setViewerStatus
+    const reportError = fromGallery ? setError : setViewerError
     setViewerAction(action)
-    setViewerStatus("")
-    setViewerError("")
+    reportStatus("")
+    reportError("")
     try {
       if (action === "copy") {
         if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write)
           throw new Error(t("Image copying is unavailable. You can save the image instead."))
-        // Start the clipboard write in the click handler. WebKit checks user activation here.
+        // Start the write before awaiting the image. WebKit checks user activation here.
         const png = render ? render() : imageBlob(tile, true)
         await writeClipboardItem("image/png", png)
-        setViewerStatus(t("Copied image."))
+        reportStatus(t("Copied image."))
       } else if (native || portableDesktop) {
         const image = render ? { composition: await encodedImage(await render()) }
           : tile.crop ? { crop: await encodedImage(await imageBlob(tile, true)) }
@@ -373,8 +428,8 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
           result = await response.json().catch(() => null)
           if (!response.ok) throw new Error(typeof result?.detail === "string" ? result.detail : "")
         }
-        if (result?.opened) setViewerStatus(t("Opened image."))
-        else if (result?.saved) setViewerStatus(t("Saved image."))
+        if (result?.opened) reportStatus(t("Opened image."))
+        else if (result?.saved) reportStatus(t("Saved image."))
       } else if (action === "save") {
         const blob = render ? await render() : await imageBlob(tile, false)
         const link = document.createElement("a")
@@ -390,7 +445,7 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
     } catch (failure) {
       const messages = { copy: "Could not copy the image.", save: "Could not save the image.", open: "Could not open the image in the system viewer." }
       const message = t(failure instanceof Error && failure.message ? failure.message : messages[action])
-      setViewerError(message)
+      reportError(message)
     } finally {
       setViewerAction(undefined)
     }
@@ -398,7 +453,7 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
 
   return <section className="session-images" aria-label={t("Session images")}>
     <div className="session-images-bar">
-      <Button variant="ghost" size="sm" aria-controls={`images-${session.id}`} aria-expanded={expanded}
+      <Button ref={galleryToggle} variant="ghost" size="sm" aria-controls={`images-${session.id}`} aria-expanded={expanded}
         onClick={() => setExpanded(value => !value)}>
         <Images aria-hidden="true" />{t("Images")} <span className="session-images-count">{tiles.length}</span>
         <ChevronDown aria-hidden="true" className="session-images-chevron" />
@@ -445,15 +500,36 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
       aria-label={t("Expand images")} onClick={() => setExpanded(true)}><TileImage tile={tiles[0]} /></button>}
     <div id={`images-${session.id}`} hidden={!expanded}>
       {!!tiles.length && expanded && <div className="session-images-grid">
-        {tiles.map(tile => <button key={tile.id} className="session-image-tile" type="button"
-          aria-label={tile.label} onClick={event => {
-            previousTile.current = event.currentTarget
-            setViewerError("")
-            setViewerStatus("")
-            setViewer(tile)
+        {tiles.map(tile => <GalleryTile key={tile.id} tile={tile} busy={!!viewerAction || mutating}
+          onPreview={trigger => { previousTile.current = trigger; openImage(tile) }}
+          onMenu={trigger => { previousTile.current = trigger }}
+          onMenuClose={event => {
+            if (openingViewerFromMenu.current) event.preventDefault()
+            openingViewerFromMenu.current = false
           }}>
-          <TileImage tile={tile} />
-        </button>)}
+          <ContextMenu.Item onSelect={() => {
+            openingViewerFromMenu.current = true
+            openImage(tile)
+          }}><Maximize2 aria-hidden="true" />{t("Preview image")}</ContextMenu.Item>
+          <ContextMenu.Item onSelect={() => {
+            openingViewerFromMenu.current = true
+            openImage(tile)
+            void composeImage(tile)
+          }}><Layers aria-hidden="true" />{t("Compose image…")}</ContextMenu.Item>
+          <ContextMenu.Item onSelect={() => void exportImage(tile, "copy", { fromGallery: true })}>
+            <Copy aria-hidden="true" />{t("Copy image")}
+          </ContextMenu.Item>
+          <ContextMenu.Item onSelect={() => void exportImage(tile, "save", { fromGallery: true })}>
+            <Download aria-hidden="true" />{t("Save image…")}
+          </ContextMenu.Item>
+          {(native || portableDesktop) && <ContextMenu.Item onSelect={() => void exportImage(tile, "open", { fromGallery: true })}>
+            <ExternalLink aria-hidden="true" />{t(native ? "Open in Preview" : "Open in system viewer")}
+          </ContextMenu.Item>}
+          {tile.removable && <>
+            <ContextMenu.Separator />
+            <ContextMenu.Item onSelect={() => void remove(tile, true)}><Trash2 aria-hidden="true" />{t("Remove image")}</ContextMenu.Item>
+          </>}
+        </GalleryTile>)}
       </div>}
       {expanded && !tiles.length && <p className="session-image-message">{t("No images attached.")}</p>}
     </div>
@@ -495,7 +571,9 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
           if (event.isComposing || compositionEscape.current?.()) event.preventDefault()
         }} onCloseAutoFocus={event => {
           event.preventDefault()
-          if (previousTile.current?.isConnected) previousTile.current.focus()
+          const trigger = previousTile.current
+          if (trigger?.isConnected) trigger.focus()
+          else galleryToggle.current?.focus()
         }}>
           <div className="session-image-viewer-header">
             <Dialog.Title>{compositionBase ? t("Compose image") : viewer?.label}</Dialog.Title>
@@ -515,7 +593,7 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
               }))}
               openLabel={native || portableDesktop ? t(native ? "Open in Preview" : "Open in system viewer") : undefined}
               onAttach={complete && !loading ? attachComposition : undefined}
-              onExport={(action, render) => void exportImage(viewer, action, render)} />
+              onExport={(action, render) => void exportImage(viewer, action, { render })} />
           </Suspense> : <>
             <TileImage tile={viewer} />
             <div className="session-image-viewer-actions" aria-busy={!!viewerAction || mutating}>

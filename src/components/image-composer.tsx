@@ -482,7 +482,13 @@ export default function ImageComposer({ base, sources, busy, openLabel, escapeRe
     const files = Array.from(event.clipboardData.files).filter(file => file.type.startsWith("image/"))
     if (files.length) { event.preventDefault(); addFiles(files) }
   }} onKeyDown={event => {
-    if (editingLayers && (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
+    if (!editingLayers || event.defaultPrevented || event.nativeEvent.isComposing ||
+      !(event.metaKey || event.ctrlKey) || event.altKey) return
+    const key = event.key.toLowerCase()
+    if ((key === "c" || key === "s") && !event.shiftKey) {
+      event.preventDefault()
+      if (!event.repeat) exportImage(key === "c" ? "copy" : "save")
+    } else if (key === "z") {
       event.preventDefault()
       undo(event.shiftKey)
     }
@@ -619,8 +625,10 @@ export default function ImageComposer({ base, sources, busy, openLabel, escapeRe
         const source = canvas.current
         if (source && editingLayers) onAttach(() => galleryJpeg(source, crop))
       }}><ImagePlus aria-hidden="true" />{t("Add to Images")}</Button>}
-      <Button size="sm" variant="outline" disabled={outputDisabled} onClick={() => exportImage("copy")}><Copy aria-hidden="true" />{t("Copy image")}</Button>
-      <Button size="sm" variant="outline" disabled={outputDisabled} onClick={() => exportImage("save")}><Download aria-hidden="true" />{t("Save image…")}</Button>
+      <Button size="sm" variant="outline" aria-keyshortcuts="Meta+C Control+C"
+        disabled={outputDisabled} onClick={() => exportImage("copy")}><Copy aria-hidden="true" />{t("Copy image")}</Button>
+      <Button size="sm" variant="outline" aria-keyshortcuts="Meta+S Control+S"
+        disabled={outputDisabled} onClick={() => exportImage("save")}><Download aria-hidden="true" />{t("Save image…")}</Button>
       {openLabel && <Button size="sm" variant="outline" disabled={outputDisabled} onClick={() => exportImage("open")}><ExternalLink aria-hidden="true" />{openLabel}</Button>}
       <Button size="sm" variant="ghost" className="session-image-remove" disabled={locked} onClick={onBack}>{t("Back to image")}</Button>
     </div>
