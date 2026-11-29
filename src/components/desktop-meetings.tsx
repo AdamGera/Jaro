@@ -272,6 +272,10 @@ export function DesktopMeetingControls({ native, busy, languages }: { native: De
     </SettingGroup>
     {meeting.calendar && <MeetingCalendar calendar={meeting.calendar} act={act} pending={pending} busy={busy || meeting.busy} />}
     <MeetingCalls meeting={meeting} pending={pending} act={act} feedback={feedback}
+      requestedStop={meeting.stopRequestedCalls === undefined ? undefined : {
+        enabled: meeting.stopRequestedCalls,
+        change: enabled => act({ action: "stopRequestedCalls", enabled }),
+      }}
       stopDetail="Automatically started recordings keep going for 30 seconds after a call ends." />
     <section className="dictation-preference-section dictation-advanced" aria-labelledby="meeting-advanced-title" data-setting-group={t("Advanced")}>
       <h3 id="meeting-advanced-title">{t("Advanced")}</h3>

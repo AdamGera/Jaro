@@ -9,7 +9,7 @@
 @property(nonatomic, readonly) JardCall *offered;
 @property(nonatomic, strong) JardCalendar *calendar;
 @property(nonatomic, strong) NSMutableDictionary *policies;
-@property(nonatomic) BOOL autoStop;
+@property(nonatomic) BOOL autoStop, stopRequestedCalls;
 - (NSDictionary *)status;
 - (void)observed:(NSArray<JardCall *> *)calls;
 - (void)observeCalls:(NSArray<JardCall *> *)calls now:(NSTimeInterval)now date:(NSDate *)date;
@@ -358,6 +358,127 @@ static void exerciseLockedCallEnd(BOOL browser) {
     [meeting shutdown];
 }
 
+static void exerciseRequestedStop(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *key = @"JardMeetingStopRequestedCalls";
+    id previous = [defaults objectForKey:key];
+    [defaults removeObjectForKey:key];
+    NSString *detectionKey = @"JardDetectMeetings";
+    id previousDetection = [defaults objectForKey:detectionKey];
+    [defaults removeObjectForKey:detectionKey];
+
+    for (NSString *mode in @[@"manual", @"ambiguous", @"browserOnly", @"accepted", @"calendar"]) {
+        BOOL calendarStart = [mode isEqual:@"calendar"], accepted = [mode isEqual:@"accepted"];
+        __block NSString *identifier;
+        __block NSUInteger stops = 0;
+        NSString *chrome = @"com.google.chrome";
+        [defaults removeObjectForKey:key];
+        TestMeetings *meeting = [[TestMeetings alloc] initWithManaged:NO start:^(NSDictionary *options, BOOL prompt, JardDictationReply reply) {
+            assert((accepted && [options[@"meetingApplication"] isEqual:chrome]) || (!accepted && !options[@"meetingApplication"]));
+            assert(calendarStart == (options[@"meetingCalendar"] != nil));
+            identifier = options[@"meeting"];
+            reply(@{}, nil);
+        } send:^(NSString *command, NSDictionary *options, JardDictationReply reply) {
+            assert([command isEqual:@"jard.stopMeeting"] && [options[@"meeting"] isEqual:identifier]);
+            stops++;
+            reply(nil, nil);
+        } changed:nil];
+        meeting.autoStop = NO;
+        assert(![[meeting status][@"stopRequestedCalls"] boolValue]);
+        [meeting request:@{@"action": @"stopRequestedCalls", @"enabled": @1} reply:^(id result, NSString *error) {
+            assert(!result && error);
+        }];
+        [meeting request:@{@"action": @"stopRequestedCalls", @"enabled": @YES} reply:^(id result, NSString *error) {
+            assert(!error && [result[@"stopRequestedCalls"] boolValue] && ![result[@"autoStop"] boolValue]);
+        }];
+        assert([defaults boolForKey:key]);
+        JardCall *browser = JardMeetingBrowserCall([NSURL URLWithString:@"https://meet.google.com/abc-defg-hij"], chrome);
+        JardCall *zoom = JardMeetingDirectCall(@"us.zoom.cpthost");
+        NSDate *date = NSDate.date;
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        if (calendarStart) {
+            TestCalendar *calendar = [[TestCalendar alloc] initWithChanged:nil];
+            calendar.requests = 1;
+            JardCalendarMeeting *event = JardCalendarOccurrence(@"zoom", @"Calendar Zoom", @"work", date,
+                [date dateByAddingTimeInterval:600], NO, @[], @[@"https://zoom.us/j/123456"]);
+            calendar.events = @[event];
+            meeting.calendar = calendar;
+            [meeting request:@{@"action": @"calendarEvent", @"id": event.identifier, @"choice": @"joinRecord"}
+                reply:^(id result, NSString *error) { assert(!error && result); }];
+            assert(meeting.joined && [[meeting status][@"title"] isEqual:@"Calendar Zoom"]);
+        } else if (accepted) {
+            [meeting.policies removeAllObjects];
+            meeting.policies[browser.provider] = @{@"label": browser.label, @"policy": @"ask"};
+            [meeting request:@{@"action": @"detection", @"enabled": @YES} reply:^(id result, NSString *error) { assert(!error); }];
+            [meeting observeCalls:@[browser] now:now date:date];
+            [meeting observeCalls:@[browser] now:now + 2 date:date];
+            assert([[meeting status][@"phase"] isEqual:@"offered"]);
+            [meeting request:@{@"action": @"start"} reply:^(id result, NSString *error) { assert(!error && result); }];
+        } else {
+            [meeting startWithEstablishedPermissionsTitle:@"Manual recording"
+                reply:^(id result, NSString *error) { assert(!error && result); }];
+        }
+        assert(identifier);
+        [meeting handleCapture:@{@"meeting": identifier, @"event": @"started"}];
+        if ([mode isEqual:@"manual"] || [mode isEqual:@"ambiguous"] || [mode isEqual:@"browserOnly"]) {
+            NSArray *onStart = [mode isEqual:@"manual"] ? @[zoom, browser] :
+                [mode isEqual:@"ambiguous"] ? @[zoom, JardMeetingDirectCall(@"com.tinyspeck.slackmacgap")] : @[browser];
+            [meeting observeCalls:onStart now:now + 4 date:date];
+            assert([[meeting status][@"title"] isEqual:@"Manual recording"]);
+            if (![mode isEqual:@"manual"]) {
+                [meeting observeCalls:@[zoom] now:now + 8 date:date];
+                [meeting observeCalls:@[] now:now + 42 date:date];
+                assert(stops == 0 && [[meeting status][@"phase"] isEqual:@"recording"]);
+                [meeting shutdown];
+                continue;
+            }
+        }
+        JardCall *watched = accepted ? browser : zoom;
+        watched.inputActive = NO;
+        [meeting observeCalls:@[watched] now:now + 8 date:date];
+        if (calendarStart || accepted) {
+            [meeting observeCalls:@[] now:now + 50 date:date];
+            assert(stops == 0 && [[meeting status][@"phase"] isEqual:@"recording"]);
+        }
+        watched.inputActive = YES;
+        [meeting observeCalls:@[watched] now:now + 51 date:date];
+        [meeting observeCalls:@[] now:now + 53 date:date];
+        assert([[meeting status][@"phase"] isEqual:@"recording"]);
+        [meeting observeCalls:@[] now:now + 56 date:date];
+        assert([[meeting status][@"phase"] isEqual:@"callEnded"]);
+        if (accepted) {
+            [meeting request:@{@"action": @"detection", @"enabled": @NO} reply:^(id result, NSString *error) {
+                assert(!error && [result[@"phase"] isEqual:@"callEnded"]);
+            }];
+        }
+        [meeting request:@{@"action": @"keepRecording"} reply:^(id result, NSString *error) { assert(!error); }];
+        [meeting observeCalls:@[] now:now + 85 date:date];
+        assert(stops == 0 && [[meeting status][@"phase"] isEqual:@"recording"]);
+        [meeting observeCalls:@[watched] now:now + 86 date:date];
+        [meeting observeCalls:@[] now:now + 89 date:date];
+        [meeting observeCalls:@[] now:now + 92 date:date];
+        assert([[meeting status][@"phase"] isEqual:@"callEnded"]);
+        [meeting observeCalls:nil now:now + 120 date:date];
+        assert(stops == 0 && [[meeting status][@"phase"] isEqual:@"recording"]);
+        [meeting observeCalls:@[] now:now + 123 date:date];
+        [meeting observeCalls:@[] now:now + 126 date:date];
+        [meeting request:@{@"action": @"stopRequestedCalls", @"enabled": @NO} reply:^(id result, NSString *error) {
+            assert(!error && ![result[@"stopRequestedCalls"] boolValue] && [result[@"phase"] isEqual:@"recording"]);
+        }];
+        [meeting observeCalls:@[] now:now + 154 date:date];
+        assert(stops == 0);
+        [meeting request:@{@"action": @"stopRequestedCalls", @"enabled": @YES} reply:^(id result, NSString *error) { assert(!error); }];
+        [meeting observeCalls:@[watched] now:now + 155 date:date];
+        [meeting observeCalls:@[] now:now + 158 date:date];
+        [meeting observeCalls:@[] now:now + 161 date:date];
+        [meeting observeCalls:@[] now:now + 191 date:date];
+        assert(stops == 1 && [[meeting status][@"phase"] isEqual:@"stopping"]);
+        [meeting shutdown];
+    }
+    if (previous) [defaults setObject:previous forKey:key]; else [defaults removeObjectForKey:key];
+    if (previousDetection) [defaults setObject:previousDetection forKey:detectionKey]; else [defaults removeObjectForKey:detectionKey];
+}
+
 static void exerciseBrowserTitles(void) {
     NSString *arc = @"company.thebrowser.browser";
     JardCall *address = JardMeetingBrowserCall([NSURL URLWithString:@"https://meet.google.com/meet/abc-defg-hij?authuser=1"], arc);
@@ -609,6 +730,7 @@ int main(void) {
         exerciseAutoStop(YES);
         exerciseLockedCallEnd(YES);
         exerciseLockedCallEnd(NO);
+        exerciseRequestedStop();
         exerciseProviderSettings();
         JardCall *zoom = JardMeetingDirectCall(@"us.zoom.CptHost");
         assert([zoom.identity isEqual:JardMeetingDirectCall(@"us.zoom.xos.helper").identity]);
@@ -678,6 +800,7 @@ int main(void) {
             if ([command isEqual:@"jard.copyMeeting"]) reply(@{@"through": @(cutoff), @"complete": @(complete)}, nil);
             else { assert([command isEqual:@"jard.stopMeeting"]); reply(nil, nil); }
         } changed:nil];
+        meeting.stopRequestedCalls = NO;
         NSDictionary *start = @{@"action": @"start", @"languages": @[@"en"]};
         [meeting request:start reply:^(id result, NSString *error) { assert(error); }];
         assert(!meeting.busy && [[meeting status][@"phase"] isEqual:@"error"]);

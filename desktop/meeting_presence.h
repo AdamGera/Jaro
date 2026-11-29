@@ -21,6 +21,7 @@ BOOL JardMeetingIsBrowser(NSString * _Nullable bundle);
 
 // nil represents an unavailable observation; an empty array is a successful read.
 NSArray<JardCall *> * _Nullable JardActiveCalls(NSString * _Nullable outputApplication);
+NSArray<JardCall *> * _Nullable JardCallAudioActivity(NSString * _Nullable outputApplication);
 JardCall * _Nullable JardMeetingBrowserCall(NSURL *url, NSString *application);
 JardCall * _Nullable JardMeetingBrowserTitleCall(NSString * _Nullable title, NSString *application);
 JardCall *JardMeetingUnnamedBrowser(NSString *application, NSString *name);

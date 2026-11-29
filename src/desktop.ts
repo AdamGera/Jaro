@@ -153,6 +153,7 @@ export type DesktopMeeting = {
   copying?: boolean
   copyPartial?: boolean
   autoStop?: boolean
+  stopRequestedCalls?: boolean
   noiseCleanup?: boolean
   boostMicrophone?: boolean
   autoStopSeconds?: number
@@ -178,6 +179,7 @@ export type MeetingIndicatorCorner = "topLeft" | "topRight" | "bottomLeft" | "bo
 export type MeetingCallAction =
   | { action: "detection"; enabled: boolean }
   | { action: "autoStop"; enabled: boolean }
+  | { action: "stopRequestedCalls"; enabled: boolean }
   | { action: "setDefaultPolicy"; policy: MeetingRecordingPolicy }
   | { action: "setPolicy"; provider: string; policy: MeetingRecordingPolicy | "inherit" }
 

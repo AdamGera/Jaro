@@ -15,6 +15,7 @@ static NSString *const defaultPolicyKey = @"JardMeetingDefaultPolicy";
 static NSString *const recentSourcesKey = @"JardMeetingRecentCallSources";
 static NSString *const lastSessionKey = @"JardLastMeetingSession";
 static NSString *const autoStopKey = @"JardMeetingAutoStop";
+static NSString *const stopRequestedCallsKey = @"JardMeetingStopRequestedCalls";
 static NSString *const noiseCleanupKey = @"JardMeetingNoiseCleanup";
 static NSString *const boostMicrophoneKey = @"JardMeetingBoostMicrophone";
 static NSString *const indicatorKey = @"JardShowMeetingIndicator";
@@ -33,6 +34,14 @@ static const NSUInteger recentSourceLimit = 64;
 
 static BOOL validCallPolicy(id policy) {
     return [@[@"ask", @"auto", @"never"] containsObject:policy ?: NSNull.null];
+}
+
+static JardCall *calendarStopCall(JardCalendarMeeting *event) {
+    if (!event.link) return nil;
+    if ([event.provider isEqual:@"Zoom"]) return JardMeetingDirectCall(@"us.zoom.xos");
+    if ([event.provider isEqual:@"Microsoft Teams"]) return JardMeetingDirectCall(@"com.microsoft.teams2");
+    if ([event.provider isEqual:@"Slack"]) return JardMeetingDirectCall(@"com.tinyspeck.slackmacgap");
+    return nil;
 }
 
 static NSString *meetingClock(NSTimeInterval seconds) {
@@ -62,6 +71,7 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic) NSTimeInterval timerInterval;
 @property(nonatomic, strong) JardCall *offered, *activeCall;
+@property(nonatomic, strong) JardCall *requestedStopCall;
 @property(nonatomic) BOOL offerChoicesOpen;
 @property(nonatomic) BOOL offerAllowsAutomaticRecording;
 @property(nonatomic) NSTimeInterval offerDepartureAt;
@@ -113,11 +123,13 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
 @property(nonatomic) BOOL copying;
 @property(nonatomic) BOOL detection, workspace, suspended, sampling, closed, endPromptAcknowledged;
 @property(nonatomic) BOOL autoStop, automaticRecording;
+@property(nonatomic) BOOL stopRequestedCalls, pendingRequestedCall, requestedCallUsedMic, calendarRecording;
 @property(nonatomic) BOOL showIndicator, recovering, scanningRecovery;
 @property(nonatomic) BOOL checkingLatest, waitingForRecoveredMeeting;
 @property(nonatomic) BOOL checkingCompletion;
 @property(nonatomic) NSTimeInterval offeredAt, lastPresent, seconds, automaticUntil, autoStopAt, differentSince, nextLatestCheck;
 @property(nonatomic) NSTimeInterval differentLastSeen;
+@property(nonatomic) NSTimeInterval requestedAbsentSince;
 @property(nonatomic) NSTimeInterval completionDeadline;
 @property(nonatomic) NSUInteger liveCharacters, excerptGeneration, generation, excerptFeedbackGeneration;
 @property(nonatomic) NSUInteger completionGeneration;
@@ -138,6 +150,7 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
     _phase = @"idle";
     _detection = !managed && [NSUserDefaults.standardUserDefaults boolForKey:detectionKey];
     _autoStop = [NSUserDefaults.standardUserDefaults boolForKey:autoStopKey];
+    _stopRequestedCalls = [NSUserDefaults.standardUserDefaults boolForKey:stopRequestedCallsKey];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     _showIndicator = [defaults objectForKey:indicatorKey] ? [defaults boolForKey:indicatorKey] : YES;
     NSString *corner = [defaults stringForKey:cornerKey];
@@ -211,6 +224,7 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
         @"systemAudioPermissionDenied": @(self.recording && self.systemAudioPermissionDenied),
         @"microphone": self.recording && !self.microphoneUnavailable ? self.microphoneName ?: @"" : @"",
         @"autoStop": @(self.autoStop), @"autoStopSeconds": @(self.autoStopAt > 0 ? ceil(MAX(0, self.autoStopAt - NSProcessInfo.processInfo.systemUptime)) : 0),
+        @"stopRequestedCalls": @(self.stopRequestedCalls),
         @"noiseCleanup": @([NSUserDefaults.standardUserDefaults boolForKey:noiseCleanupKey]),
         @"boostMicrophone": @([NSUserDefaults.standardUserDefaults boolForKey:boostMicrophoneKey]),
         @"calendar": [self.calendar statusAt:NSDate.date] ?: @{}, @"showIndicator": @(self.showIndicator), @"indicatorCorner": self.panelCorner,
@@ -319,6 +333,11 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
     }
 }
 
+- (BOOL)watchesRequestedCall {
+    return self.recording && !self.automaticRecording && self.stopRequestedCalls &&
+        (self.pendingRequestedCall || self.activeCall || self.requestedStopCall);
+}
+
 - (void)poll {
     if (self.managed || !self.workspace || self.closed) return;
     [self scheduleTimerIfNeeded];
@@ -328,18 +347,23 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
     NSDate *date = NSDate.date;
     [self.calendar refreshAt:date];
     [self pollCalendarAt:date];
-    if (!self.detection || self.suspended || self.sampling) return;
+    BOOL requested = [self watchesRequestedCall];
+    if (self.sampling || (!requested && (!self.detection || self.suspended))) return;
     self.sampling = YES;
     NSUInteger generation = self.generation;
-    NSString *outputApplication = self.automaticRecording && self.autoStop ? self.activeCall.application : nil;
+    NSString *identifier = self.recordingID;
+    NSString *outputApplication = requested ? (self.activeCall ?: self.requestedStopCall).application :
+        self.automaticRecording && self.autoStop ? self.activeCall.application : nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSArray *calls;
         @autoreleasepool {
-            calls = JardActiveCalls(outputApplication);
+            calls = requested ? JardCallAudioActivity(outputApplication) : JardActiveCalls(outputApplication);
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             self.sampling = NO;
-            if (calls && self.generation == generation && !self.closed && !self.suspended) [self observed:calls];
+            BOOL sameTake = identifier == self.recordingID || [identifier isEqual:self.recordingID];
+            if (sameTake && self.generation == generation && !self.closed && requested == [self watchesRequestedCall] &&
+                (requested || !self.suspended)) [self observed:calls];
         });
     });
 }
@@ -416,6 +440,33 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
 
 - (void)observeCalls:(NSArray<JardCall *> *)observations now:(NSTimeInterval)now date:(NSDate *)date {
     if (self.managed) return;
+    if ([self watchesRequestedCall]) {
+        if (self.pendingRequestedCall) {
+            self.pendingRequestedCall = NO;
+            JardCall *onlyNative = nil;
+            for (JardCall *call in observations) {
+                if (!call.inputActive || JardMeetingIsBrowser(call.application)) continue;
+                if (onlyNative && ![onlyNative.application isEqual:call.application]) {
+                    onlyNative = nil;
+                    break;
+                }
+                onlyNative = call;
+            }
+            self.requestedStopCall = onlyNative;
+        }
+        if (observations) [self observeActiveCalls:observations now:now];
+        else {
+            self.lastPresent = now;
+            self.requestedAbsentSince = 0;
+            if (self.autoStopAt) {
+                self.autoStopAt = 0;
+                self.endedReason = nil;
+                [self state:@"recording" message:@""];
+            }
+        }
+        return;
+    }
+    if (!observations) return;
     NSArray<JardCall *> *calls = [self.presence callsResolvingSwitch:observations now:now];
     JardCall *candidate = [self.presence offerFromCalls:calls now:now];
     if (candidate) [self noteCallSource:candidate at:date];
@@ -490,16 +541,24 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
 }
 
 - (void)observeActiveCalls:(NSArray<JardCall *> *)calls now:(NSTimeInterval)now {
-    if (!self.activeCall || !self.recording) return;
+    BOOL requested = [self watchesRequestedCall];
+    JardCall *target = self.activeCall ?: (requested ? self.requestedStopCall : nil);
+    if (!target || !self.recording) return;
     BOOL automatic = self.automaticRecording && self.autoStop;
+    BOOL countdown = automatic || requested;
     BOOL (^lockedOrAsleep)(void) = self.sessionLockedOrAsleep;
     // A locked browser can keep its output stream open after the call ends.
-    BOOL countPlayback = automatic && !(lockedOrAsleep && JardMeetingIsBrowser(self.activeCall.application) && lockedOrAsleep());
+    BOOL countPlayback = countdown && !(lockedOrAsleep && JardMeetingIsBrowser(target.application) && lockedOrAsleep());
     BOOL present = NO, confirmedCurrent = NO;
     JardCall *other = nil;
     for (JardCall *call in calls) {
         if (!call.inputActive && !countPlayback) continue;
-        if ([self.activeCall matchesObservation:call]) {
+        if (requested) {
+            if ([target.application isEqual:call.application]) {
+                present = YES;
+                self.requestedCallUsedMic |= call.inputActive;
+            }
+        } else if ([self.activeCall matchesObservation:call]) {
             present = YES;
             if (!call.unverifiedPage && ([self.activeCall.identity isEqual:call.identity] || call.googleMeetCode)) confirmedCurrent = YES;
             if (!call.unverifiedPage && !self.activeCall.googleMeetCode && call.googleMeetCode) self.activeCall = call;
@@ -510,7 +569,12 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
         }
     }
     if (confirmedCurrent) other = nil;
-    BOOL absent = !present && !other && now - self.lastPresent >= 3;
+    if (requested) {
+        if (present || !self.requestedCallUsedMic) self.requestedAbsentSince = 0;
+        else if (!self.requestedAbsentSince) self.requestedAbsentSince = now;
+    }
+    BOOL absent = requested ? self.requestedAbsentSince > 0 && now - self.requestedAbsentSince >= 3 :
+        !present && !other && now - self.lastPresent >= 3;
     if (other) {
         if (![self.differentCall.identity isEqual:other.identity] ||
             (now - self.differentLastSeen > callSwitchObservationGap && ![self.endedReason isEqual:@"switch"])) self.differentSince = now;
@@ -532,8 +596,8 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     }
     if (![self.endedReason isEqual:reason]) {
         self.endedReason = reason;
-        self.autoStopAt = automatic ? now + callStopGrace : 0;
-        NSString *message = automatic ? (switched ? @"A different call opened. Stopping in 30 seconds." :
+        self.autoStopAt = countdown ? now + callStopGrace : 0;
+        NSString *message = countdown ? (switched ? @"A different call opened. Stopping in 30 seconds." :
             @"The call ended. Stopping in 30 seconds.") : @"The call may have ended.";
         [self state:@"callEnded" message:message];
     } else if (self.autoStopAt && now >= self.autoStopAt) {
@@ -731,11 +795,12 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
 
 - (void)begin:(BOOL)prompt automatic:(BOOL)automatic languages:(NSArray<NSString *> *)languages
       calendar:(JardCalendarMeeting *)event reply:(JardDictationReply)reply {
-    [self begin:prompt automatic:automatic languages:languages calendar:event title:nil fromOffer:NO reply:reply];
+    [self begin:prompt automatic:automatic languages:languages calendar:event title:nil fromOffer:NO calendarReminder:NO reply:reply];
 }
 
 - (void)begin:(BOOL)prompt automatic:(BOOL)automatic languages:(NSArray<NSString *> *)languages
-      calendar:(JardCalendarMeeting *)event title:(NSString *)title fromOffer:(BOOL)fromOffer reply:(JardDictationReply)reply {
+      calendar:(JardCalendarMeeting *)event title:(NSString *)title fromOffer:(BOOL)fromOffer
+      calendarReminder:(BOOL)calendarReminder reply:(JardDictationReply)reply {
     if (self.managed) { if (reply) reply(nil, managedMessage); return; }
     if ([self.phase isEqual:@"saving"]) {
         if (reply) reply(nil, @"The current meeting is stopping. Wait for it to save before recording again.");
@@ -746,6 +811,10 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
         return;
     }
     self.activeCall = self.offered;
+    self.calendarRecording = calendarReminder;
+    self.requestedStopCall = calendarReminder ? calendarStopCall(event) : nil;
+    self.pendingRequestedCall = self.requestedCallUsedMic = NO;
+    self.requestedAbsentSince = 0;
     self.keptSwitch = [self.presence takePreviousIdentityForCall:self.activeCall];
     self.activeCalendar = event;
     self.activeLanguages = languages;
@@ -821,6 +890,8 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     [self clearCompletion];
     if (self.activeCalendar.title.length) self.provisionalTitle = self.activeCalendar.title;
     self.activeCall = nil;
+    self.requestedStopCall = nil;
+    self.pendingRequestedCall = NO;
     self.activeCalendar = nil;
     self.automaticRecording = NO;
     self.autoStopAt = 0;
@@ -861,7 +932,11 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
             JardDictationReply stop = self.deferredStop;
             self.deferredStop = nil;
             [self stopCapture:self.recordingID reply:stop];
-        } else [self state:@"recording" message:@""];
+        } else {
+            self.pendingRequestedCall = self.stopRequestedCalls && !self.automaticRecording && !self.activeCall && !self.calendarRecording;
+            [self state:@"recording" message:@""];
+            if ([self watchesRequestedCall]) [self poll];
+        }
     } else if ([event isEqual:@"meetingTitle"] && self.recording && !self.meetingTitle) {
         NSString *title = [capture[@"title"] isKindOfClass:NSString.class] ? capture[@"title"] : nil;
         if (!title.length || title.length > 240) return;
@@ -962,7 +1037,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     if (!self.permissionSource) { if (reply) reply(nil, @"No recording is waiting for permission."); return; }
     self.offered = self.permissionCall;
     [self begin:YES automatic:NO languages:self.activeLanguages ?: @[] calendar:self.permissionCalendar
-        title:self.meetingTitle fromOffer:NO reply:reply];
+        title:self.meetingTitle fromOffer:NO calendarReminder:self.calendarRecording reply:reply];
 }
 
 - (void)dismissPermission {
@@ -1237,7 +1312,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
         [self answerCalendar:identifier choice:choice reply:reply];
         return;
     } else if ([action isEqual:@"calendarReminders"] || [action isEqual:@"calendarMenuBar"] ||
-        [action isEqual:@"calendarInclude"] || [action isEqual:@"autoStop"]) {
+        [action isEqual:@"calendarInclude"] || [action isEqual:@"autoStop"] || [action isEqual:@"stopRequestedCalls"]) {
         NSNumber *enabled = request[@"enabled"];
         if (enabled != (__bridge NSNumber *)kCFBooleanTrue && enabled != (__bridge NSNumber *)kCFBooleanFalse) {
             reply(nil, @"Choose whether to enable this meeting setting."); return;
@@ -1249,13 +1324,22 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
             if (![identifier isKindOfClass:NSString.class] || ![self.calendar setIncluded:enabled.boolValue calendar:identifier]) {
                 reply(nil, @"This calendar is unavailable."); return;
             }
+        } else if ([action isEqual:@"stopRequestedCalls"]) {
+            self.stopRequestedCalls = enabled.boolValue;
+            [NSUserDefaults.standardUserDefaults setBool:self.stopRequestedCalls forKey:stopRequestedCallsKey];
+            self.generation++;
+            if (!self.stopRequestedCalls) {
+                self.pendingRequestedCall = NO;
+                self.requestedAbsentSince = 0;
+                if (!self.automaticRecording && self.autoStopAt) [self keepButton:nil];
+            }
         } else {
             self.autoStop = enabled.boolValue;
             [NSUserDefaults.standardUserDefaults setBool:self.autoStop forKey:autoStopKey];
             self.generation++;
             if (!self.autoStop) {
                 [self.presence clearRememberedSwitch];
-                if (self.autoStopAt) [self keepButton:nil];
+                if (self.automaticRecording && self.autoStopAt) [self keepButton:nil];
             }
         }
     } else if ([action isEqual:@"noiseCleanup"] || [action isEqual:@"boostMicrophone"]) {
@@ -1277,7 +1361,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
         if (!self.detection) {
             [self.presence clearRememberedSwitch];
             if (self.offered) [self dismissOffer];
-            if ([self.phase isEqual:@"callEnded"]) [self keepButton:nil];
+            if ([self.phase isEqual:@"callEnded"] && ![self watchesRequestedCall]) [self keepButton:nil];
         }
     } else if ([action isEqual:@"copyAll"] || [action isEqual:@"copyNew"]) {
         [self copyNew:[action isEqual:@"copyNew"] to:NSPasteboard.generalPasteboard reply:reply];
@@ -1307,7 +1391,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
 
 - (void)startWithEstablishedPermissionsTitle:(NSString *)title reply:(JardDictationReply)reply {
     JardCalendarMeeting *calendar = [self calendarMeetingForCall:self.offered date:NSDate.date];
-    [self begin:NO automatic:NO languages:@[] calendar:calendar title:title fromOffer:NO reply:reply];
+    [self begin:NO automatic:NO languages:@[] calendar:calendar title:title fromOffer:NO calendarReminder:NO reply:reply];
 }
 
 - (void)copyLatestTranscript:(JardDictationReply)reply {
@@ -1360,7 +1444,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
 }
 - (void)startFromOffer {
     JardCalendarMeeting *event = [self calendarMeetingForCall:self.offered date:NSDate.date];
-    [self begin:YES automatic:NO languages:@[] calendar:event title:nil fromOffer:YES reply:nil];
+    [self begin:YES automatic:NO languages:@[] calendar:event title:nil fromOffer:YES calendarReminder:NO reply:nil];
 }
 - (void)dismissButton:(id)sender {
     if ([self currentOfferButton:sender choices:NO]) [self dismissOffer];
@@ -1476,7 +1560,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     if (record) {
         // A simultaneous detected-call offer can refer to another meeting.
         self.offered = nil;
-        [self begin:YES automatic:NO languages:@[] calendar:event reply:respond];
+        [self begin:YES automatic:NO languages:@[] calendar:event title:nil fromOffer:NO calendarReminder:YES reply:respond];
     } else respond([self status], nil);
 }
 

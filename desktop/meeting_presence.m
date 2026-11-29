@@ -315,7 +315,7 @@ static JardCall *browserObservation(NSRunningApplication *app, NSMutableDictiona
     return call;
 }
 
-NSArray<JardCall *> *JardActiveCalls(NSString *outputApplication) {
+static NSArray<JardCall *> *activeCalls(NSString *outputApplication, BOOL readPages) {
     AudioObjectPropertyAddress address = {kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyScopeGlobal,
         kAudioObjectPropertyElementMain};
     UInt32 bytes = 0;
@@ -357,7 +357,7 @@ NSArray<JardCall *> *JardActiveCalls(NSString *outputApplication) {
             if (!JardMeetingIsBrowser(bundle) || browserHelper(bundle) || app.terminated ||
                 app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
             if (!input && ![bundle isEqual:outputApplication]) break;
-            call = browserObservation(app, browserCalls);
+            call = readPages ? browserObservation(app, browserCalls) : JardMeetingUnnamedBrowser(bundle, app.localizedName ?: @"Browser");
             break;
         }
         if (!call && reported) call = JardMeetingDirectCall(reported);
@@ -366,8 +366,9 @@ NSArray<JardCall *> *JardActiveCalls(NSString *outputApplication) {
             if (helper) {
                 if (!runningApplications) runningApplications = NSWorkspace.sharedWorkspace.runningApplications;
                 NSRunningApplication *app = runningBrowserForHelper(helper, runningApplications);
-                if (app && (input || [app.bundleIdentifier.lowercaseString isEqual:outputApplication]))
-                    call = browserObservation(app, browserCalls);
+                NSString *bundle = app.bundleIdentifier.lowercaseString;
+                if (app && (input || [bundle isEqual:outputApplication]))
+                    call = readPages ? browserObservation(app, browserCalls) : JardMeetingUnnamedBrowser(bundle, app.localizedName ?: @"Browser");
             }
         }
         if ([@[@"com.apple.avconferenced", @"com.apple.telephonyutilities.callservicesd"] containsObject:call.captureApplication ?: @""]) {
@@ -385,6 +386,14 @@ NSArray<JardCall *> *JardActiveCalls(NSString *outputApplication) {
     return [found.allValues sortedArrayUsingComparator:^NSComparisonResult(JardCall *a, JardCall *b) {
         return [a.identity compare:b.identity];
     }];
+}
+
+NSArray<JardCall *> *JardActiveCalls(NSString *outputApplication) {
+    return activeCalls(outputApplication, YES);
+}
+
+NSArray<JardCall *> *JardCallAudioActivity(NSString *outputApplication) {
+    return activeCalls(outputApplication, NO);
 }
 
 @interface JardMeetingPresence ()

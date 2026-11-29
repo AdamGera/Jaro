@@ -159,6 +159,8 @@ After recovery has stopped for an interrupted meeting, you can copy its draft tr
 
 Use **Settings → Meetings → Detected calls** to choose **Ask**, **Always record**, or **Never offer** for a call provider. Saved website choices apply to their specific site. Always record uses the permissions you’ve already granted and applies when Jaro detects a qualifying call. Unknown browser pages still require an explicit recording choice.
 
+In **Manage calls**, enable **Stop calls I start recording** to save accepted offers and manual meetings after a recognized call ends. A manual meeting uses the single native call app using the microphone when recording starts. On macOS, this also works for recordings started from a Zoom, Teams, or Slack calendar reminder once the call app uses the microphone. Choose **Keep recording** during the 30-second countdown to continue. Automatically started meetings use their own stop setting.
+
 Turn off **Automatic titles and summaries** in **Settings → Meetings** to stop Jard from writing new provisional titles and short summaries automatically, including for the current recording. Saved titles and summaries remain available.
 
 Mac administrators can force the Boolean `DisableMeetings` in the `local.jardaudio.desktop` preference domain. After relaunch, Jaro pauses meeting recording, detection, Calendar offers, transcript recovery, and generation of titles, summaries, and overviews. Saved meeting content remains available in Sessions, exports, and companion tools. Removing the restriction and relaunching restores preferences and resumes pending work.

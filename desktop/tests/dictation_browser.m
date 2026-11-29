@@ -148,11 +148,17 @@ static void exerciseMeetingTab(FixtureBrowser *fixture) {
     NSUInteger before = requests;
     assert(JardActiveCalls(nil).count == 0 && JardActiveCalls(@"app:zoom").count == 0);
     assert(requests == before && axReads == 0);
+    JardCall *activity = JardCallAudioActivity(chrome).firstObject;
+    assert(activity.unnamedBrowser && !activity.inputActive);
+    assert(requests == before && axReads == 0);
     JardCall *call = JardActiveCalls(chrome).firstObject;
     assert(!call.inputActive && [call.googleMeetCode isEqual:@"xyz-wxyz-xyz"]);
     assert(requests == before + 1 && axReads == 0);
 
     microphoneActive = YES;
+    activity = JardCallAudioActivity(nil).firstObject;
+    assert(activity.unnamedBrowser && activity.inputActive);
+    assert(requests == before + 1 && axReads == 0);
     fixtureAddress = @"https://docs.example/voice-note";
     call = JardActiveCalls(nil).firstObject;
     assert(call.unnamedBrowser && call.inputActive && axReads == 0);

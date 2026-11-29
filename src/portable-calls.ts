@@ -73,7 +73,7 @@ export function usePortableCalls(available: boolean) {
 
   return {
     status, error, pending,
-    update(change: MeetingCallAction | { action: "stopRequestedCalls"; enabled: boolean }) {
+    update(change: MeetingCallAction) {
       return act("/settings", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(change) })
     },
     answer(token: string, action: OfferAction, languages: string[] = []) {
