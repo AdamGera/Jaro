@@ -11,6 +11,13 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not ('JaroFixture.NativePaths' -as [type])) {
+    Add-Type -Namespace JaroFixture -Name NativePaths -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true)]
+public static extern uint GetLongPathNameW(string path, System.Text.StringBuilder buffer, uint capacity);
+'@
+}
+
 $previousPath = (Resolve-Path -LiteralPath $PreviousInstaller).Path
 $installerPath = (Resolve-Path -LiteralPath $Installer).Path
 $modelSourcePath = (Resolve-Path -LiteralPath $ModelSource).Path
@@ -180,12 +187,22 @@ function Assert-UninstallBlocked([string]$Step, [string]$Message) {
     Assert-Installed $Version
 }
 
+function New-UpdateStage {
+    $path = Join-Path ([IO.Path]::GetTempPath()) ('jaro-update-' + [Guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $path
+    $expanded = [Text.StringBuilder]::new(32768)
+    $length = [JaroFixture.NativePaths]::GetLongPathNameW($path, $expanded, $expanded.Capacity)
+    if ($length -eq 0 -or $length -ge $expanded.Capacity) {
+        throw "Could not expand the update staging directory: $path"
+    }
+    return $expanded.ToString()
+}
+
 function Invoke-SignedUpgrade([string]$PreviousVersion, [switch]$RejectChecksum) {
     $payload = Join-Path $app "versions\$PreviousVersion"
     $python = Join-Path $payload 'python\python.exe'
     $workerScript = Join-Path $payload 'engine\portable_update.py'
-    $stage = Join-Path ([IO.Path]::GetTempPath()) ('jaro-update-' + [Guid]::NewGuid().ToString('N'))
-    $null = New-Item -ItemType Directory -Path $stage
+    $stage = New-UpdateStage
     $stagedInstaller = Join-Path $stage 'installer.exe'
     Copy-Item -LiteralPath $installerPath -Destination $stagedInstaller
     $digest = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -271,8 +288,7 @@ $uninstaller = Assert-SignedInstallation $Version
 Assert-TestLibrary $recording $audioHash $modelHash
 Assert-Check (((Read-UserPath) -split ';') -contains $bin) 'Setup did not add Jaro to the user PATH'
 
-$stage = Join-Path ([IO.Path]::GetTempPath()) ('jaro-update-' + [Guid]::NewGuid().ToString('N'))
-$null = New-Item -ItemType Directory -Path $stage
+$stage = New-UpdateStage
 $candidate = if ($Version -eq '0.0.0') { '0.0.1' } else { '0.0.0' }
 $digest = 'a' * 64
 [IO.File]::WriteAllText((Join-Path $stage 'installer.exe'), 'Discard this test payload')

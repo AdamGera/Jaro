@@ -12,11 +12,11 @@ async def pulse_info(*arguments):
     return await audio_tool_output("pactl", *arguments)
 
 
-async def audio_tool_output(*command, env=None):
+async def audio_tool_output(*command, env=None, include_stderr=False):
     try:
         process = await asyncio.create_subprocess_exec(
             *command, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env=env,
+            stderr=asyncio.subprocess.STDOUT if include_stderr else asyncio.subprocess.DEVNULL, env=env,
         )
         try:
             output, _ = await asyncio.wait_for(process.communicate(), 2)

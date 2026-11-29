@@ -1,6 +1,8 @@
 """Read the local path selected in the portable desktop file dialog."""
 import asyncio
 from contextlib import suppress
+import json
+import ntpath
 import os
 from pathlib import Path, PureWindowsPath
 import sys
@@ -39,12 +41,18 @@ async def reveal_folder(folder):
     if os.name == "nt":
         await asyncio.to_thread(os.startfile, folder, "explore")
         return
-    process = await asyncio.create_subprocess_exec("gio", "open", folder, stdout=asyncio.subprocess.DEVNULL,
-                                                   stderr=asyncio.subprocess.DEVNULL)
+    if not await _file_manager_command("gio", "open", folder):
+        raise OSError("Could not reveal the Annotations folder.")
+
+
+async def _file_manager_command(*command):
+    process = await asyncio.create_subprocess_exec(
+        *command, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+    )
     try:
         async with asyncio.timeout(10):
-            if await process.wait():
-                raise OSError("Could not reveal the Annotations folder.")
+            return await process.wait() == 0
     finally:
         await stop_process(process)
 
@@ -53,6 +61,15 @@ async def reveal_file(path):
     if os.name == "nt":
         await asyncio.to_thread(reveal_windows_file, path)
         return
+    if sys.platform == "linux":
+        # The desktop file manager selects the item when it implements the standard D-Bus method.
+        with suppress(OSError):
+            if await _file_manager_command("gdbus", "call", "--session",
+                                          "--dest", "org.freedesktop.FileManager1",
+                                          "--object-path", "/org/freedesktop/FileManager1",
+                                          "--method", "org.freedesktop.FileManager1.ShowItems",
+                                          "--timeout", "3", json.dumps([path.as_uri()]), "''"):
+                return
     await reveal_folder(path.parent)
 
 
@@ -79,10 +96,14 @@ async def open_image_preview(root, name, data):
 
 def reveal_windows_file(path):
     import ctypes
+    from ctypes import wintypes
 
     system_directory = ctypes.create_unicode_buffer(32768)
-    length = ctypes.windll.kernel32.GetSystemWindowsDirectoryW(system_directory, len(system_directory))
+    system_windows_directory = ctypes.windll.kernel32.GetSystemWindowsDirectoryW
+    system_windows_directory.argtypes = (wintypes.LPWSTR, wintypes.UINT)
+    system_windows_directory.restype = wintypes.UINT
+    length = system_windows_directory(system_directory, len(system_directory))
     root = PureWindowsPath(system_directory.value)
     if not 0 < length < len(system_directory) or not root.is_absolute():
         raise OSError("Could not locate Windows Explorer.")
-    os.startfile(str(root / "explorer.exe"), "open", f'/select,"{path}"')
+    os.startfile(str(root / "explorer.exe"), "open", f'/select,"{ntpath.normpath(path)}"')

@@ -1440,7 +1440,8 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 playing.side_effect = None
                 playing.return_value = {"app:browser": ("Browser", (AppStream(299),))}
                 self.assertEqual(await take.playback_sources(), (AppStream(299),))
-                help_text.assert_awaited_once()
+                help_text.assert_awaited_once_with("pw-record", "--help", include_stderr=True,
+                                                    env={**os.environ, "LC_ALL": "C"})
                 meeting_output.save(config, False, "app:browser", "Browser")
                 self.assertEqual(await take.playback_sources(), ("speaker.monitor",))
 
@@ -1452,6 +1453,13 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command[:2], ("pw-record", "--raw"))
         self.assertIn('target.object = "201"', command[-2])
         self.assertIn("node.dont-fallback = true", command[-2])
+
+    async def test_linux_audio_tool_reads_stderr_only_for_the_help_probe(self):
+        from linux_capture import audio_tool_output
+
+        command = (sys.executable, "-c", "import sys; print('--raw', file=sys.stderr)")
+        self.assertEqual(await audio_tool_output(*command), "")
+        self.assertEqual((await audio_tool_output(*command, include_stderr=True)).strip(), "--raw")
 
     async def test_linux_legacy_pipewire_never_writes_final_diagnostics_as_audio(self):
         from linux_meeting_audio import AppStream, PACKET_FRAMES, Source

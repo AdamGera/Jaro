@@ -415,7 +415,8 @@ class LinuxMeetingRecording(LinuxDualRecording):
                 if not selected:
                     return ()
                 if self.pipewire_raw is None:
-                    help_text = await audio_tool_output("pw-record", "--help", env={**os.environ, "LC_ALL": "C"})
+                    help_text = await audio_tool_output("pw-record", "--help", include_stderr=True,
+                                                        env={**os.environ, "LC_ALL": "C"})
                     self.pipewire_raw = ("--raw",) if "--raw" in help_text else ()
                 return selected[1]
             except (CaptureError, ValueError):
