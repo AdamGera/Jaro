@@ -11,6 +11,7 @@ const stepNames: Record<string, string> = {
   trim: "Trim whitespace",
   replace: "Apply word replacements",
   fillers: "Remove filler words",
+  "cleanup-speech": "Clean up speech (English)",
   format: "Apply spoken formatting",
   symbols: "Apply spoken symbols",
   sentence: "Capitalize and punctuate",
@@ -562,6 +563,7 @@ export function OutputProfileEditor({ value, pending, save, describe, previewOut
               {stepOptions.map(([key, name]) => <option value={key} key={key}>{name}</option>)}
             </select>
           </label>
+          {profile.steps.includes("cleanup-speech") && <small className="dictation-output-note">{t("Choose English as the dictation language for this step.")}</small>}
           <label>Profile vocabulary
             <small>One term per line. These terms get priority over shared vocabulary.</small>
             <textarea dir="auto" rows={3} maxLength={3000} value={profile.vocabulary.join("\n")}

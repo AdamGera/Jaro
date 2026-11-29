@@ -21,6 +21,7 @@ from unicodedata import category, normalize
 import httpx
 import regex
 
+from dictation_cleanup import clean_speech, english_dictation
 from output_transform_catalog import inspect_catalog, is_step as is_named_step
 from output_transform_policy import DISABLED_MESSAGE, PROGRAM_MESSAGE, TransformPolicy, changed_message, current_policy, wait_for_policy_change
 from output_transform_runtime import execute_config, is_embedded_config
@@ -28,7 +29,7 @@ from output_transform_runtime import execute_config, is_embedded_config
 
 logger = logging.getLogger(__name__)
 STEPS = {
-    "trim", "replace", "fillers", "format", "symbols", "sentence", "compact", "script", "rewrite",
+    "trim", "replace", "fillers", "cleanup-speech", "format", "symbols", "sentence", "compact", "script", "rewrite",
     "lowercase", "spongebob-case", "no-trailing-punctuation",
 }
 
@@ -768,7 +769,8 @@ def _output_stages(steps):
 
 
 async def process(text, steps, replacements="", script=None, preview=False, rewrite=None, *, corrections="", global_corrections="",
-                  builtins_only=False, aliases=(), script_digest=None, script_allowed=None, script_context=None, script_runtime=None, script_grants=None):
+                  builtins_only=False, aliases=(), script_digest=None, script_allowed=None, script_context=None, script_runtime=None,
+                  script_grants=None, languages=(), cleanup_terms=()):
     warnings = []
     fallbacks = []
     latency_ns = 0
@@ -780,6 +782,8 @@ async def process(text, steps, replacements="", script=None, preview=False, rewr
         text = corrected
     except ValueError as error:
         warnings.append(str(error))
+    if "cleanup-speech" in steps and not (preview or builtins_only or english_dictation(languages)):
+        steps = tuple(step for step in steps if step != "cleanup-speech")
     stages = _output_stages(steps)
     if (corrections or global_corrections) and "replace" not in steps:
         stages = chain((("replace",),), stages)
@@ -789,7 +793,7 @@ async def process(text, steps, replacements="", script=None, preview=False, rewr
         try:
             # Assign only after every step in this stage has succeeded.
             text = await _apply_steps(text, stage, replacements, script, script_digest, script_allowed, script_context, script_runtime, script_grants,
-                                      preview, rewrite, corrections, global_corrections, builtins_only, attempted)
+                                      preview, rewrite, corrections, global_corrections, builtins_only, attempted, cleanup_terms)
         except (ValueError, OSError) as error:
             reason = str(error) or "The output step did not finish."
             if reason not in warnings:
@@ -807,7 +811,7 @@ async def process(text, steps, replacements="", script=None, preview=False, rewr
 
 
 async def _apply_steps(text, steps, replacements, script, script_digest, script_allowed, script_context, script_runtime, script_grants,
-                       preview, rewrite, corrections, global_corrections, builtins_only, attempted):
+                       preview, rewrite, corrections, global_corrections, builtins_only, attempted, cleanup_terms):
     for step in steps:
         if is_transform_step(step):
             if current_policy() == TransformPolicy.DISABLED or (is_script_step(step) and (preview or builtins_only)):
@@ -823,6 +827,8 @@ async def _apply_steps(text, steps, replacements, script, script_digest, script_
                 text = scoped_replacements(text, corrections)
         elif step == "fillers":
             text = FILLERS.sub("", text)
+        elif step == "cleanup-speech":
+            text = clean_speech(text, cleanup_terms)
         elif step == "format":
             text = translate_spoken(text, FORMATTING)
         elif step == "symbols":

@@ -205,6 +205,24 @@ class MacBridgeLiveToggleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(take.state["meetingTurns"]), 1)
             self.assertTrue(any(args == ("preview",) for args, _ in emitted))
 
+    async def test_speech_cleanup_keeps_the_original_transcript_in_the_native_result(self):
+        text = "Um, I I booked Tuesday, no wait, Wednesday."
+        rules = "default | cleanup-speech"
+        with TemporaryDirectory() as temp:
+            bridge = mac_bridge.MacBridge(Path(temp), SimpleNamespace())
+            bridge.connected = True
+            for languages, output in ((["en"], "I booked Wednesday."), ([], text), (["es"], text)):
+                stage = str(uuid4())
+                bridge.dictation_stages["capture"] = stage
+                bridge.api = AsyncMock(side_effect=[{"text": text}, {}])
+                with patch.object(mac_bridge, "write_event"):
+                    result = await bridge.dispatch("jard.dictation", {
+                        "id": stage, "action": "transcribe", "languages": languages, "outputProfile": {"rules": rules},
+                    })
+                self.assertEqual(result["text"], text)
+                self.assertEqual(result["processed"], output)
+                self.assertNotIn("capture", bridge.dictation_stages)
+
     async def test_empty_recording_distinguishes_stop_from_capture_failure(self):
         stopped = {"event": "finished", "reason": "Stopped"}
         missing = "No audio was captured. Check the selected source and its macOS permission."

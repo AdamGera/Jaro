@@ -2518,6 +2518,7 @@ class MacBridge:
                 text, steps, args.get("replacements", ""), preview=True,
                 rewrite=lambda value: self.rewrite_dictation(value, instruction, vocabulary, deadline),
                 corrections=profile.corrections if profile else "", builtins_only=builtins_only, aliases=args.get("aliases", ()),
+                cleanup_terms=vocabulary,
             )
             return {"text": processed.text, "warnings": processed.warnings, "steps": steps,
                     "profile": profile.target if profile else "", "vocabulary": vocabulary,
@@ -2687,7 +2688,7 @@ class MacBridge:
                             script_digest=script_digest, script_allowed=lambda: self.approved_output_script == expected_approval,
                             script_grants={key: key in allowed for key in CAPABILITIES},
                             script_runtime=self.helpers / "jaro-transforms",
-                            script_context=script_context,
+                            script_context=script_context, languages=params["language"], cleanup_terms=vocabulary,
                         )
                         result["processed"] = processed.text
                         if observation := processed.processing:

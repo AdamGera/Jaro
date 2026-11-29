@@ -107,6 +107,8 @@ In **Dictation → Saved dictations**, hover over a row to copy its final transc
 
 Open **Settings → Dictation → Output and vocabulary corrections → Ordered output profiles** to add **Lowercase**, **SpongeBob case**, or **No final period**. The last option keeps question marks, exclamation marks, and ellipses. Arrange the steps in the order you want and try them with sample text. Website rules accept a hostname or a pasted URL. Application rules accept the running app name, its Finder name, or its bundle ID.
 
+Add **Clean up speech (English)** to an ordered output profile to remove common hesitations, repeated short words, and clearly marked restarts. It recognizes explicit corrections such as “Tuesday, no wait, Wednesday.” Choose **English** as the dictation language to use the step on a recording. **Preview sample** lets you try it on English text. The step runs locally without an extra model.
+
 A local rewrite formats spoken cues such as “point one” and “point two” as a numbered list by default. Set a different list style in the profile’s rewrite instructions. If a rewrite changes a numeric literal such as `1200` or `−12.5%`, Jaro keeps the text that entered that rewrite and continues with later steps. Dictating only numbers skips rewriting.
 
 Jard chooses the output profile from the app and page in front when you finish speaking. If the page is unavailable, it uses an app profile or the default. Automatic insertion still checks the field where you started. If you've moved away, use Paste Last to insert the result.

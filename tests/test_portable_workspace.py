@@ -3582,6 +3582,22 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                     dictation.deliver.assert_awaited_with("the bluewheel, 12 times.")
                     self.assertEqual(model.ready.await_count, 2)
 
+                (await set_profiles([{"target": "default", "steps": ["cleanup-speech"]}],
+                                    base=json.dumps(profiles))).raise_for_status()
+                text = "Um, I I booked Tuesday, no wait, Wednesday."
+                with patch("server.transcribe_dictation", new_callable=AsyncMock,
+                           return_value={"text": text, "inferenceMs": 42}):
+                    for language, raw, output in (
+                        ("en", False, "I booked Wednesday."),
+                        ("en", True, text),
+                        ("", False, text),
+                    ):
+                        dictation.language = language
+                        await dictation.toggle(raw=raw)
+                        await dictation.toggle()
+                        dictation.deliver.assert_awaited_with(output)
+                        self.assertEqual(history.page(legacy=True)["entries"][0]["text"], output)
+
     @unittest.skipUnless(os.name == "posix", "uses an executable indicator fixture")
     async def test_dictation_indicator_observes_the_take_and_cannot_prevent_paste(self):
         from portable_dictation import PortableDictation

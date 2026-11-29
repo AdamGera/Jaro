@@ -72,6 +72,43 @@ class DictationOutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await process("Æß-É", ("spongebob-case",))).text, "æSS-é")
         self.assertEqual((await process("Good, dog?!…", ("lowercase", "script"))).text, "Good, dog?!…")
 
+    async def test_speech_cleanup_is_opt_in_english_and_obeys_profile_order(self):
+        text = "Um, I I booked Tuesday, no wait, Wednesday at 15, make that 50."
+        steps = parse_profiles("default | cleanup-speech, lowercase")[0].steps
+        for languages in (("en",), ("en-GB",)):
+            result = await process(text, steps, languages=languages)
+            self.assertEqual(result.text, "i booked wednesday at 50.")
+            self.assertFalse(result.processing.rewrite_attempted)
+        for languages in ((), ("es",), ("en", "es")):
+            self.assertEqual((await process(text, steps, languages=languages)).text, text.lower())
+        self.assertEqual((await process(text, (), languages=("en",))).text, text)
+        self.assertEqual((await process(text, steps, builtins_only=True)).text, "i booked wednesday at 50.")
+        restart = await process("Did you… have you filed it?", ("cleanup-speech", "sentence"), languages=("en",))
+        self.assertEqual(restart.text, "Have you filed it?")
+        heard = "We need the agenda on Tuesday. No, wait. Wednesday, send 15. Make that 50 copies. Keep 12%."
+        corrected = await process(heard, ("cleanup-speech",), languages=("en",))
+        self.assertEqual(corrected.text, "We need the agenda on Wednesday, send 50 copies. Keep 12%.")
+
+    async def test_speech_cleanup_preserves_content_vocabulary_and_unrevised_values(self):
+        steps = ("cleanup-speech",)
+        samples = (
+            "Did you ever say that that worked?",
+            "Please email um@example.com or ask Hye-jin.",
+            "Um told me the total was −12.5%.",
+            "Leave Tuesday, but wait for Wednesday at 15:50.",
+            "Keep 22, no wait, Tuesday, and 1,234.50 USD.",
+            "It was really, really useful.",
+            "um uh erm",
+        )
+        for text in samples:
+            with self.subTest(text=text):
+                self.assertEqual((await process(text, steps, languages=("en",))).text, text)
+        text = "Try Um Labs, um, with the team."
+        result = await process(text, steps, languages=("en",), cleanup_terms=("Um Labs",))
+        self.assertEqual(result.text, text)
+        unprotected = await process(text, steps, languages=("en",))
+        self.assertEqual(unprotected.text, "Try Um Labs, with the team.")
+
     async def test_processing_observes_executed_stages_and_fallbacks(self):
         async def rewrite(text):
             await asyncio.sleep(.015)

@@ -107,7 +107,8 @@ def output_vocabulary(entries, profile):
     return tuple(merge_vocabulary(profile.vocabulary if profile else (), (entry["term"] for entry in entries)))
 
 
-async def transform_output(state, text, entries, replacements, profile, *, application="", browser_host="", preview=False):
+async def transform_output(state, text, entries, replacements, profile, *, application="", browser_host="", preview=False,
+                           languages=()):
     rewrite = None
     if profile and "rewrite" in profile.steps and not preview:
         async def rewrite(value):
@@ -116,7 +117,8 @@ async def transform_output(state, text, entries, replacements, profile, *, appli
 
     return await process(text, profile.steps if profile else (), rewrite=rewrite, builtins_only=preview,
                          global_corrections=replacements, corrections=profile.corrections if profile else "",
-                         aliases=dictation_vocabulary_aliases(entries))
+                         aliases=dictation_vocabulary_aliases(entries), languages=languages,
+                         cleanup_terms=output_vocabulary(entries, profile) if profile and "cleanup-speech" in profile.steps else ())
 
 
 class PortableDictation:
@@ -601,7 +603,7 @@ class PortableDictation:
             result = {**result, "text": text}
         elif text and (vocabulary or replacements or profile):
             output = await transform_output(self.state, text, vocabulary, replacements, profile,
-                                            application=job.application, browser_host=job.browser_host)
+                                            application=job.application, browser_host=job.browser_host, languages=job.languages)
             text, warnings = output.text, output.warnings
             if not text:
                 self.feedback = "Nothing left to paste after applying the output settings."
