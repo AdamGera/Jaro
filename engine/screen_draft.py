@@ -54,7 +54,15 @@ def windows_h264_encoder(prefer_software=False):
     return None if prefer_software else "h264_mf"
 
 
-def windows_video_args(encoder):
+def linux_h264_encoder():
+    try:
+        output = _ffmpeg_encoders(codec_binary("ffmpeg"), subprocess.check_output)
+    except (OSError, subprocess.SubprocessError):
+        return "libx264"
+    return "libopenh264" if " libx264 " not in output and " libopenh264 " in output else "libx264"
+
+
+def h264_video_args(encoder):
     if encoder == "h264_mf":
         return ["-c:v", "h264_mf", "-b:v", "6M", "-pix_fmt", "nv12"]
     if encoder == "libx264":
@@ -199,9 +207,10 @@ class ScreenDraft:
                         shutil.copyfile(font, font_dir / font.name)
                         overlay += ":fontsdir=ink-fonts"
                         font_family = "Liberation Sans"
-                    encoding = ["-vf", overlay, *windows_video_args(windows_h264_encoder())]
+                    encoding = ["-vf", overlay, *h264_video_args(windows_h264_encoder())]
                 else:
-                    encoding = ["-vf", overlay, "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p"]
+                    encoder = await asyncio.to_thread(linux_h264_encoder)
+                    encoding = ["-vf", overlay, *h264_video_args(encoder)]
                 await make_overlay(self.folder / "ink.ass", self.movie, events, font_family)
             offset, sidecars = self.audio_sidecars()
             duration, embedded_audio_tracks = await annotation_movie_tracks(self.movie)
@@ -223,7 +232,7 @@ class ScreenDraft:
             if os.name == "nt" and "h264_mf" in encoding:
                 fallback_encoder = windows_h264_encoder(prefer_software=True)
                 if fallback_encoder:
-                    attempts.append(["-vf", overlay, *windows_video_args(fallback_encoder)])
+                    attempts.append(["-vf", overlay, *h264_video_args(fallback_encoder)])
             succeeded = False
             for video_args in attempts:
                 process = await asyncio.create_subprocess_exec(

@@ -10,7 +10,7 @@ import tempfile
 from annotation_assets import annotation_movie_tracks
 from audio_file import codec_binary, stop_process
 from desktop_file_dialog import choose_file
-from screen_draft import windows_h264_encoder, windows_video_args
+from screen_draft import h264_video_args, linux_h264_encoder, windows_h264_encoder
 
 
 async def trim_video(source, target, start_ms, end_ms):
@@ -18,14 +18,14 @@ async def trim_video(source, target, start_ms, end_ms):
     if not 0 <= start_ms <= end_ms - 500 or end_ms / 1000 > duration + .001 or start_ms / 1000 >= duration:
         raise ValueError("The selection is outside the recording.")
     length = min(duration, end_ms / 1000) - start_ms / 1000
-    options = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p"]
-    attempts = [options]
     windows = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     if windows:
         preferred = await asyncio.to_thread(windows_h264_encoder)
-        attempts = [windows_video_args(preferred)]
+        attempts = [h264_video_args(preferred)]
         if preferred == "h264_mf" and (fallback := await asyncio.to_thread(windows_h264_encoder, True)):
-            attempts.append(windows_video_args(fallback))
+            attempts.append(h264_video_args(fallback))
+    else:
+        attempts = [h264_video_args(await asyncio.to_thread(linux_h264_encoder))]
     for encoding in attempts:
         # Accurate seeking decodes from the preceding keyframe and drops that lead-in.
         process = await asyncio.create_subprocess_exec(

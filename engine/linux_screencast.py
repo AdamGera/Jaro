@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from functools import lru_cache
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import subprocess
 from tempfile import TemporaryFile
 import time
 from uuid import uuid4
@@ -45,8 +47,19 @@ def audio_caps(channels):
     return f"audio/x-raw,format=S16LE,rate=48000,channels={channels}"
 
 
+@lru_cache(maxsize=1)
+def aac_encoder():
+    try:
+        probe = subprocess.run(["gst-inspect-1.0", "voaacenc"], timeout=4,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return "voaacenc"
+    return "voaacenc" if probe.returncode == 0 else "avenc_aac"
+
+
 def encode_audio(index):
-    return ["voaacenc", "bitrate=128000", "!", "aacparse", "!", "queue", "!", f"mux.audio_{index}"]
+    return ["audioconvert", "!", aac_encoder(), "bitrate=128000", "!", "aacparse", "!",
+            "queue", "!", f"mux.audio_{index}"]
 
 
 @dataclass(frozen=True)
@@ -413,9 +426,10 @@ class ScreenRecording:
             if self.recorder is None:
                 self.draft.create()
             movie = self.draft.movie
+            command = await asyncio.to_thread(recording_command, video, movie, devices, self.region, preview_fd=preview_fd)
             with writer_lock(self.draft.folder, create=True) as lock, movie.with_suffix(".log").open("wb") as errors:
                 self.recorder = await asyncio.create_subprocess_exec(
-                    *recording_command(video, movie, devices, self.region, preview_fd=preview_fd),
+                    *command,
                     pass_fds=(*descriptors, lock, preview_fd), env=gstreamer_environment(gl_readback=self.gl_readback),
                     stdin=asyncio.subprocess.DEVNULL, stderr=errors,
                     stdout=asyncio.subprocess.PIPE if devices else asyncio.subprocess.DEVNULL,
@@ -429,7 +443,7 @@ class ScreenRecording:
                 await asyncio.sleep(.05)
         if self.recorder.returncode is not None:
             if self.draft.audio_sources and self.recorder.returncode == 3:
-                raise CaptureError("Install python3-gi and gir1.2-gstreamer-1.0 to include audio in screen recordings.")
+                raise CaptureError("Install your distribution’s PyGObject and GStreamer packages to include audio in screen recordings.")
             if self.portal is not None and (not movie.is_file() or movie.stat().st_size == 0):
                 with movie.with_suffix(".log").open("rb") as errors:
                     if PIPEWIRE_FORMAT_REFUSAL in errors.read(16_384).lower():

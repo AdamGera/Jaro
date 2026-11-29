@@ -215,6 +215,27 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
             version, offer = await latest_release("ubuntu")
             self.assertEqual((version, offer.name), ("0.0.16", "jaro_0.0.16-7_ubuntu24.04_amd64.deb"))
 
+    async def test_fedora_update_offers_the_matching_rpm_for_dnf(self):
+        names = (
+            "jaro-0.0.16-1.fc44.aarch64.rpm", "jaro-0.0.16-3.fc44.aarch64.rpm", "jaro-0.0.16-5.fc44.x86_64.rpm",
+            "jaro-0.0.16-10.fc45.aarch64.rpm", "jaro-0.0.16-8.fc45.x86_64.rpm", "jaro_0.0.16-9_arm64.deb",
+        )
+        feed = {"tag_name": "v0.0.16", "assets": [
+            {"name": name, "state": "uploaded", "size": 100} for name in names
+        ]}
+        self.assertEqual(release_for(feed, "fedora44", "amd64")[1].name, names[2])
+        self.assertEqual(release_for(feed, "fedora45", "amd64")[1].name, names[4])
+        self.assertEqual(release_for(feed, "fedora45", None), ("0.0.16", None))
+        with (patch("portable_update.release_json", return_value=feed),
+              patch("portable_update.platform.machine", return_value="aarch64")):
+            updater = PortableUpdater("0.0.16", "fedora44", revision=2)
+            status = await updater.check()
+            self.assertEqual((status["phase"], status["staged"]), ("download", False))
+            self.assertEqual(updater.offer.name, names[1])
+            with patch("portable_update.webbrowser.open", return_value=True) as open_url:
+                await updater.download()
+                open_url.assert_called_once_with(f"https://github.com/AdamGera/Jaro/releases/download/v0.0.16/{names[1]}")
+
     async def test_rate_limited_release_feed_waits_for_github_before_checking_again(self):
         from portable_update import CHECK_INTERVAL
 

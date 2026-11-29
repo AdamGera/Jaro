@@ -21,6 +21,20 @@ python3 desktop/portable/linux/package.py \
 
 Install the package with `sudo apt install ./package.deb`. Pick the file ending in `_amd64.deb` or `_arm64.deb` to match `dpkg --print-architecture`. Ubuntu packages also include `_ubuntu24.04` in the filename. Launch Jaro from the desktop menu or run `jaro` to open guided setup. It prepares local models, helps enable the shortcut and Wayland paste access, and lets you try dictation. If you already have the pinned assets in a local cache, use `jardctl model install --all --from /path/to/model-cache` to verify and copy them offline.
 
+### Fedora RPM builds
+
+Fedora 44 and 45 use the same build commands with `python3.13` for the package step. On either x86-64 or ARM64, use these Fedora development packages alongside Bun, Node 24, the Native SDK CLI 0.11.1, and Zig 0.16.0.
+
+```sh
+sudo dnf install python3.13 rpm-build desktop-file-utils git gcc gcc-c++ \
+  gtk4-devel webkitgtk6.0-devel gtk4-layer-shell-devel libX11-devel libXext-devel \
+  wayland-devel wayland-protocols-devel libxkbcommon-devel pulseaudio-libs-devel pkgconf-pkg-config
+```
+
+Run `python3.13 -m venv .venv-fedora` and use `.venv-fedora/bin/python` for the packaging command. It builds an RPM with `.fc44` or `.fc45` and `.x86_64` or `.aarch64` in the filename. Quit Jaro before changing packages and install the matching build with `sudo dnf install ./package.rpm`. DNF installs the system dependencies and manages upgrades. `sudo dnf remove jaro` leaves your recording library and models in place.
+
+### Start using Jaro
+
 Choose **Settings → Dictation → Replay setup** or run `jardctl onboarding reset` while Jaro is running. The tour checks existing models, approvals, and shortcuts. You can skip practice or finish setup later.
 
 Run `jardctl start` to open Jaro from a terminal, or `jardctl start --hidden` to start in the background. If Jaro is already running for the selected library, the command reports that it is running.
@@ -186,7 +200,7 @@ Choose **Export annotation…** to save a `.jaroannotation` folder with the time
 
 In **Settings → Annotate → Storage**, choose a folder for future captures, reveal it in your file manager, or return to the Session library with **Use Default**. Existing recordings and interrupted takes keep their original destination. If that drive is disconnected, reconnect it to finish recovery or access those recordings. With Jaro running, the same controls are available through `jardctl annotate storage`.
 
-Jaro checks for updates shortly after launch and hourly while it is open. Choose **Look for new versions** next to Settings or in **Settings → General** to check immediately. With Jaro running, `jardctl check-for-updates` triggers the same check and shows the result in Settings. The desktop tray menu also offers **Check for Updates**, **Download Update**, or **Restart to Update** when available. For a `.deb` installation, **Download Update** opens the matching distribution package in your browser. Close Jaro and wait for its CLI jobs before installing the new package with APT. `sudo apt purge jaro` removes the packaged app. Sessions and models remain in `${XDG_DATA_HOME:-$HOME/.local/share}/jaro`.
+Jaro checks for updates shortly after launch and hourly while it is open. Choose **Look for new versions** next to Settings or in **Settings → General** to check immediately. With Jaro running, `jardctl check-for-updates` triggers the same check and shows the result in Settings. The desktop tray menu also offers **Check for Updates**, **Download Update**, or **Restart to Update** when available. For a `.deb` or `.rpm` installation, **Download Update** opens the matching distribution package in your browser. Close Jaro and wait for its CLI jobs before installing the new package with APT or DNF. Sessions and models remain in `${XDG_DATA_HOME:-$HOME/.local/share}/jaro` after removal.
 
 If GitHub temporarily limits update checks, Jaro waits for the limit to reset and checks again automatically. An update already ready to install can still be applied.
 

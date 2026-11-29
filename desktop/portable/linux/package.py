@@ -1,4 +1,4 @@
-"""Build the Jaro desktop package for Ubuntu 24.04 LTS or Debian 13."""
+"""Build the Jaro desktop package for Debian, Ubuntu, or Fedora."""
 
 import argparse
 import json
@@ -22,9 +22,12 @@ SYSTEM_PYTHON = Path(f"/usr/bin/python{PYTHON_VERSION}")
 SUPPORTED_TARGETS = {
     ("ubuntu", "24.04"): (3, 12),
     ("debian", "13"): (3, 13),
+    ("fedora", "44"): (3, 13),
+    ("fedora", "45"): (3, 13),
 }
 ARCHITECTURES = {"x86_64": "amd64", "aarch64": "arm64"}
 ELF_MACHINES = {"amd64": b"\x3e\x00", "arm64": b"\xb7\x00"}
+RPM_ARCHITECTURES = {"amd64": "x86_64", "arm64": "aarch64"}
 
 
 def stage_runtime(target, wheelhouse):
@@ -71,6 +74,51 @@ def stage_host(target, host, architecture):
         install(path, target / "bin" / name, 0o755)
 
 
+def build_deb(stage, work, version, architecture, kind):
+    control = stage / "DEBIAN"
+    control.mkdir()
+    for hook in ("preinst", "prerm", "postinst", "postrm"):
+        install(HERE / hook, control / hook, 0o755)
+    installed_kib = subprocess.check_output(["du", "-sk", stage], text=True).split()[0]
+    layer_shell_dependency = ", libgtk4-layer-shell0" if kind == "debian" else ""
+    (control / "control").write_text(
+        f"""Package: jaro
+Version: {version}
+Architecture: {architecture}
+Maintainer: Jard <support@jard.ai>
+Section: sound
+Priority: optional
+Installed-Size: {installed_kib}
+Depends: python{PYTHON_VERSION}, ffmpeg, libpulse0, pulseaudio-utils, libgtk-4-1, libwebkitgtk-6.0-4, libglib2.0-bin,
+ python3-gi, gir1.2-gstreamer-1.0, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-gl,
+ gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad,
+ libgcc-s1, libstdc++6, libgomp1{layer_shell_dependency}, libx11-6, libxext6, libwayland-client0, libxkbcommon0,
+ ca-certificates, curl, openssl, util-linux,
+ xclip, wl-clipboard
+Recommends: xdg-desktop-portal, at-spi2-core, wtype, pipewire-bin
+Homepage: https://www.jard.ai/
+Description: Local audio recording, transcription, and dictation
+ Jaro records audio and transcribes it on this computer with local models.
+"""
+    )
+    suffix = "_ubuntu24.04" if kind == "ubuntu" else ""
+    artifact = work / f"jaro_{version}{suffix}_{architecture}.deb"
+    subprocess.run(["dpkg-deb", "--root-owner-group", "-Zzstd", "-z9", "--build", stage, artifact], check=True)
+    return artifact
+
+
+def build_rpm(stage, work, version, revision, architecture, fedora_version):
+    arch = RPM_ARCHITECTURES[architecture]
+    release = f"{revision}.fc{fedora_version}"
+    rpm_dir = work / "rpm"
+    subprocess.run([
+        "rpmbuild", "-bb", "--target", arch, "--define", f"_topdir {rpm_dir}",
+        "--define", f"jaro_payload {stage}", "--define", f"jaro_version {version}",
+        "--define", f"jaro_release {release}", str(HERE / "jaro.spec"),
+    ], check=True)
+    return rpm_dir / "RPMS" / arch / f"jaro-{version}-{release}.{arch}.rpm"
+
+
 def build(host, dist, output, revision, wheelhouse, sdk):
     release = platform.freedesktop_os_release() if sys.platform == "linux" else {}
     target_os = (release.get("ID"), release.get("VERSION_ID"))
@@ -78,14 +126,13 @@ def build(host, dist, output, revision, wheelhouse, sdk):
     architecture = ARCHITECTURES.get(platform.machine())
     if (sys.platform != "linux" or architecture is None
             or expected_python is None or sys.version_info[:2] != expected_python):
-        raise ValueError("Build on Ubuntu 24.04 (Python 3.12) or Debian 13 (Python 3.13) with amd64 or arm64 and pip.")
+        raise ValueError("Build on amd64 or arm64 Ubuntu 24.04 with Python 3.12, or Debian 13 or Fedora 44/45 with Python 3.13.")
     version = json.loads((HERE.parent / "app.json").read_bytes())["version"]
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("The portable app version must use major.minor.patch.")
     sdk_metadata = json.loads((sdk / "package.json").read_bytes())
     if (sdk_metadata.get("name"), sdk_metadata.get("version")) != ("@native-sdk/cli", "0.11.1"):
         raise ValueError("Supply the pinned Native SDK 0.11.1 package.")
-    version = f"{version}-{revision}"
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".jaro-package-", dir=output) as work:
         stage = Path(work) / "package"
@@ -93,13 +140,13 @@ def build(host, dist, output, revision, wheelhouse, sdk):
         stage_host(target, host, architecture)
         stage_workspace(target, dist)
         kind = target_os[0]
-        layer_shell_dependency = ", libgtk4-layer-shell0" if kind == "debian" else ""
         if kind == "ubuntu":
             library = host.parent.parent / "lib"
             require_native_binary(library / "libgtk4-layer-shell.so.0", architecture)
             install(library / "libgtk4-layer-shell.so.0", target / "lib/libgtk4-layer-shell.so.0")
             install(library / "gtk4-layer-shell-LICENSE", stage / "usr/share/doc/jaro/gtk4-layer-shell-LICENSE")
-        release_metadata(target, kind, version.rsplit("-", 1)[0], revision)
+        release_kind = f"fedora{target_os[1]}" if kind == "fedora" else kind
+        release_metadata(target, release_kind, version, revision)
         stage_runtime(target, wheelhouse)
         install(HERE / "launch", target / "bin/launch", 0o755)
         (target / "in-use").touch()
@@ -122,36 +169,11 @@ def build(host, dist, output, revision, wheelhouse, sdk):
         install(ROOT / "engine/stupase_model/NOTICE.md", stage / "usr/share/doc/jaro/licenses/stupase/NOTICE.md")
         install(ROOT / "desktop/build-tools/MODEL-NOTICES.txt", stage / "usr/share/doc/jaro/MODEL-NOTICES.txt")
         install(sdk / "LICENSE", stage / "usr/share/doc/jaro/Native-SDK-LICENSE")
-        control = stage / "DEBIAN"
-        control.mkdir()
-        for hook in ("preinst", "prerm", "postinst", "postrm"):
-            install(HERE / hook, control / hook, 0o755)
-        installed_kib = subprocess.check_output(["du", "-sk", stage], text=True).split()[0]
-        (control / "control").write_text(
-            f"""Package: jaro
-Version: {version}
-Architecture: {architecture}
-Maintainer: Jard <support@jard.ai>
-Section: sound
-Priority: optional
-Installed-Size: {installed_kib}
-Depends: python{PYTHON_VERSION}, ffmpeg, libpulse0, pulseaudio-utils, libgtk-4-1, libwebkitgtk-6.0-4, libglib2.0-bin,
- python3-gi, gir1.2-gstreamer-1.0, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-gl,
- gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad,
- libgcc-s1, libstdc++6, libgomp1{layer_shell_dependency}, libx11-6, libxext6, libwayland-client0, libxkbcommon0,
- ca-certificates, curl, openssl, util-linux,
- xclip, wl-clipboard
-Recommends: xdg-desktop-portal, at-spi2-core, wtype, pipewire-bin
-Homepage: https://www.jard.ai/
-Description: Local audio recording, transcription, and dictation
- Jaro records audio and transcribes it on this computer with local models.
-"""
-        )
-        target_suffix = "_ubuntu24.04" if kind == "ubuntu" else ""
-        name = f"jaro_{version}{target_suffix}_{architecture}.deb"
-        artifact = Path(work) / name
-        subprocess.run(["dpkg-deb", "--root-owner-group", "-Zzstd", "-z9", "--build", stage, artifact], check=True)
-        result = output / name
+        if kind == "fedora":
+            artifact = build_rpm(stage, Path(work), version, revision, architecture, target_os[1])
+        else:
+            artifact = build_deb(stage, Path(work), f"{version}-{revision}", architecture, kind)
+        result = output / artifact.name
         artifact.replace(result)
         return result
 
@@ -162,7 +184,7 @@ def main():
     parser.add_argument("--sdk", type=Path, required=True, help="The pinned @native-sdk/cli package directory")
     parser.add_argument("--dist", type=Path, default=ROOT / "dist", help="Built React workspace")
     parser.add_argument("--out", type=Path, default=ROOT / "desktop/out/portable/linux")
-    parser.add_argument("--revision", type=int, default=1, help="Debian package revision")
+    parser.add_argument("--revision", type=int, default=1, help="Package revision")
     parser.add_argument("--wheelhouse", type=Path, help="Use a local wheelhouse without downloading wheels")
     args = parser.parse_args()
     if args.revision < 1:

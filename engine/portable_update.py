@@ -37,6 +37,8 @@ CHECK_INTERVAL = 60 * 60
 WINDOWS_STARTUP_WAIT = 75
 WINDOWS_STARTUP_TRIAL = "windows-startup-trial"
 RELEASE_FAILURES = (OSError, ValueError, KeyError, TypeError, AttributeError, httpx.HTTPError, subprocess.SubprocessError)
+FEDORA_PACKAGE_TYPES = {"fedora44": "44", "fedora45": "45"}
+RPM_ARCHITECTURES = {"amd64": "x86_64", "arm64": "aarch64"}
 
 
 @dataclass(frozen=True)
@@ -87,6 +89,16 @@ def release_for(data, kind, architecture="amd64"):
             target_suffix = r"_ubuntu24\.04" if kind == "ubuntu" else ""
             matched = re.fullmatch(
                 rf"jaro_{re.escape(version)}-([1-9][0-9]{{0,5}}){target_suffix}_{architecture}\.deb", name)
+            if not matched:
+                continue
+            revision = int(matched[1])
+        elif kind in FEDORA_PACKAGE_TYPES:
+            rpm_architecture = RPM_ARCHITECTURES.get(architecture)
+            if rpm_architecture is None:
+                continue
+            fedora = FEDORA_PACKAGE_TYPES[kind]
+            matched = re.fullmatch(
+                rf"jaro-{re.escape(version)}-([1-9][0-9]{{0,5}})\.fc{fedora}\.{rpm_architecture}\.rpm", name)
             if not matched:
                 continue
             revision = int(matched[1])
@@ -538,7 +550,10 @@ class PortableUpdater:
             linux_direct.KIND: "Download the signed Linux install files from the release.",
             "windows": "Download the Windows installer to update Jaro.",
         }
-        message = messages[self.kind]
+        if self.kind in FEDORA_PACKAGE_TYPES:
+            message = "Install the downloaded Fedora package with DNF, then reopen Jaro."
+        else:
+            message = messages[self.kind]
         if automatic:
             try:
                 if await self.stage_offer(release, manifest, staged):

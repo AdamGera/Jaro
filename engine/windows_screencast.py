@@ -16,7 +16,7 @@ from audio_file import MAX_AUDIO_SECONDS, codec_binary
 from desktop_pen import PenProcess
 from portable_capture import CaptureError
 from recording_power import keep_awake_until
-from screen_draft import ScreenDraft, validate_region, windows_h264_encoder, windows_video_args, writer_lock
+from screen_draft import ScreenDraft, validate_region, windows_h264_encoder, h264_video_args, writer_lock
 from screencast_ink import FRAME_BOUNDARY, RecordingDrawing
 from session_images import jpeg_dimensions
 from windows_capture import WindowsScreenAudio
@@ -147,7 +147,7 @@ def capture_encoder():
             codec_binary("ffmpeg"), "-v", "error", "-nostdin",
             "-f", "rawvideo", "-pixel_format", "nv12", "-video_size", f"{width}x{height}",
             "-framerate", str(CAPTURE_FPS), "-i", "pipe:0", "-frames:v", "1",
-            *windows_video_args(preferred), "-f", "mp4", "-movflags", "+frag_keyframe+empty_moov", "pipe:1",
+            *h264_video_args(preferred), "-f", "mp4", "-movflags", "+frag_keyframe+empty_moov", "pipe:1",
         ], input=bytes(width * height * 3 // 2), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=subprocess.CREATE_NO_WINDOW, timeout=5, check=True)
     except (OSError, subprocess.SubprocessError):
@@ -165,7 +165,7 @@ def encoder_command(movie, width, height, encoder):
         "-filter_complex_threads", "2", "-filter_complex",
         f"[0:v]split[record][preview];[record]format={pix_fmt}[main];"
         "[preview]fps=8,scale=w='min(iw,960)':h='min(ih,540)':force_original_aspect_ratio=decrease,format=yuvj420p[thumb]",
-        "-map", "[main]", "-an", *windows_video_args(encoder), "-g", "24",
+        "-map", "[main]", "-an", *h264_video_args(encoder), "-g", "24",
         "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", str(movie),
         "-map", "[thumb]", "-an", "-c:v", "mjpeg", "-q:v", "6", "-f", "mpjpeg",
         "-boundary_tag", FRAME_BOUNDARY, "-flush_packets", "1", "pipe:1",
