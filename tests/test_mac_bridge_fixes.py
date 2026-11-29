@@ -77,6 +77,18 @@ class MacBridgeLiveToggleTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(ValueError, "open the image in Preview"):
                     await bridge.dispatch("jard.export", request)
 
+            request["action"] = "reveal"
+            with patch("desktop_file_dialog._file_manager_command", new_callable=AsyncMock) as launch, \
+                    patch("desktop_file_dialog.sys", SimpleNamespace(platform="darwin")):
+                launch.return_value = True
+                self.assertEqual(await bridge.dispatch("jard.export", request), {"revealed": True})
+                launch.assert_awaited_once_with("/usr/bin/open", "-R", video.parent / "frame-01.png")
+                bridge.dialog.assert_not_awaited()
+                launch.return_value = False
+                with self.assertRaisesRegex(ValueError, "show the image in Finder"):
+                    await bridge.dispatch("jard.export", request)
+                self.assertEqual((video.parent / "frame-01.png").read_bytes(), still)
+
     async def test_meeting_output_bridge_keeps_the_saved_choice_during_disconnect_and_opt_out(self):
         with TemporaryDirectory() as temp:
             bridge = mac_bridge.MacBridge(Path(temp), SimpleNamespace())

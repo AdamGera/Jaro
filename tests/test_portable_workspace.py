@@ -107,6 +107,39 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(response.status_code, 409)
                     self.assertIn("system viewer", response.json()["detail"])
 
+                from session_images import add
+                jpeg = bytes.fromhex("ffd8 ffc0 000b 08 0002 0003 01 01 1100 ffd9")
+                library.finish(key)
+                with library.connection() as db:
+                    attachment = add(db, key, jpeg)
+                request = {**frame, "action": "reveal"}
+                previews = library.root / ".image-previews"
+                with patch("desktop_file_dialog.reveal_file", new_callable=AsyncMock) as reveal:
+                    self.assertEqual((await client.post(export, json=request)).status_code, 403)
+                    self.assertEqual((await client.post(export, headers=headers, json=request)).json(), {"revealed": True})
+                    original = video.parent / "frame-01.png"
+                    reveal.assert_awaited_once_with(original)
+                    self.assertFalse(previews.exists())
+                    self.assertEqual((await client.post(export, headers=headers,
+                        json={**request, "composition": payload["crop"]})).status_code, 422)
+                    self.assertEqual((await client.post(export, headers=headers,
+                        json={**request, "frame": "frame-06"})).status_code, 404)
+                    self.assertEqual((await client.post(export, headers=headers,
+                        json={"action": "reveal", "imageId": str(uuid4())})).status_code, 422)
+                    self.assertEqual(reveal.await_count, 1)
+                    for selection, expected, extension in (({"imageId": attachment["id"]}, jpeg, ".jpg"),
+                                                           (payload, legacy, ".png")):
+                        self.assertEqual((await client.post(export, headers=headers,
+                            json={"action": "reveal", **selection})).json(), {"revealed": True})
+                        shown = reveal.call_args.args[0]
+                        self.assertEqual((shown.parent, shown.suffix, shown.read_bytes()), (previews, extension, expected))
+                    previous = set(previews.iterdir())
+                    reveal.side_effect = OSError("Finder unavailable")
+                    self.assertEqual((await client.post(export, headers=headers,
+                        json={"action": "reveal", "imageId": attachment["id"]})).status_code, 409)
+                    self.assertEqual(set(previews.iterdir()), previous)
+                    self.assertEqual(original.read_bytes(), still)
+
     async def test_system_viewer_uses_private_copies_and_discards_failed_launches(self):
         from desktop_file_dialog import open_image_preview
         from screen_contact_sheet import frame_png

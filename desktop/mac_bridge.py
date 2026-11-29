@@ -59,9 +59,10 @@ from saved_annotations import annotation_context, annotation_detail, revealable_
 from saved_meetings import latest_transcript, saved_meeting_clipboard
 from session_agent_context import opencode_body, session_payload
 from session_images import image_export_roots, image_for_export, save_image_copy
-from desktop_file_dialog import open_image_preview
+from desktop_file_dialog import open_image_preview, reveal_session_image
 from session_store import MissingSession, SessionStore
 import annotation_agents
+import annotation_storage
 from annotation_automation import AnnotationAutomation, describe_delivery
 from desktop.sdk_capture import CaptureError, SDKCapture
 
@@ -1723,11 +1724,21 @@ class MacBridge:
         data = None
         if kind == "session-image":
             action = args.get("action", "save")
-            if action not in ("save", "open"):
-                raise ValueError("Choose to open or save the image.")
-            name, data = await asyncio.to_thread(image_for_export, library, key,
-                image_id=args.get("imageId"), frame=args.get("frame"), crop=args.get("crop"),
-                composition=args.get("composition"))
+            if action not in ("save", "open", "reveal"):
+                raise ValueError("Choose an image file action.")
+            selection = dict(image_id=args.get("imageId"), frame=args.get("frame"),
+                             crop=args.get("crop"), composition=args.get("composition"))
+            if action == "reveal":
+                try:
+                    await reveal_session_image(library, key, **selection)
+                except MissingSession as error:
+                    raise ValueError("The selected image is no longer available.") from error
+                except annotation_storage.Unavailable:
+                    raise
+                except (OSError, TimeoutError) as error:
+                    raise ValueError("Could not show the image in Finder.") from error
+                return {"revealed": True}
+            name, data = await asyncio.to_thread(image_for_export, library, key, **selection)
             if action == "open":
                 try:
                     await open_image_preview(self.root, name, data)

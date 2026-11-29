@@ -282,7 +282,7 @@ type Requests = {
   discard: { id: string }
   export: { id: string; kind: "audio" | "json" | "md" | "notes" | "srt" | "vtt" | "annotation-manifest" | "annotation-contact-sheet" | "annotation-package" }
     | { id: string; kind: "annotation-clip"; startMs: number; endMs: number }
-    | ({ id: string; kind: "session-image"; action?: "save" | "open" }
+    | ({ id: string; kind: "session-image"; action?: "save" | "open" | "reveal" }
         & ({ imageId: string } | { frame: string } | { crop: string } | { composition: string }))
   meetingExports: { action: "status" | "choose" | "disable" } | { action: "reveal"; id?: string }
     | { action: "revealFiles"; id: string }
@@ -337,7 +337,7 @@ type Responses = {
   revealSessionMedia: null
   recover: { id: string }
   discard: unknown
-  export: { saved?: boolean; opened?: boolean; name?: string } | null
+  export: { saved?: boolean; opened?: boolean; revealed?: boolean; name?: string } | null
   meetingExports: { folder: string | null; separateNotes?: boolean; descriptiveNames?: boolean }
 }
 export type DesktopInputDevices = {

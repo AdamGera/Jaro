@@ -2575,7 +2575,7 @@ async def export_portable_annotation(request: Request, key: UUID,
 
 class SessionImageExport(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["save", "open"] = "save"
+    action: Literal["save", "open", "reveal"] = "save"
     imageId: UUID | None = None
     frame: str | None = None
     crop: str | None = None
@@ -2585,8 +2585,8 @@ class SessionImageExport(BaseModel):
 @app.post("/api/portable/sessions/{key}/image-export")
 async def export_portable_session_image(request: Request, key: UUID):
     if request.headers.get("origin") != URL or not getattr(request.state, "portable_desktop", False):
-        raise HTTPException(403, "Use Jaro’s desktop workspace to open or save the image.")
-    from desktop_file_dialog import choose_file, file_dialog, open_image_preview
+        raise HTTPException(403, "Use Jaro’s desktop workspace for image file actions.")
+    from desktop_file_dialog import choose_file, file_dialog, open_image_preview, reveal_session_image
 
     data = bytearray()
     async for chunk in request.stream():
@@ -2604,13 +2604,17 @@ async def export_portable_session_image(request: Request, key: UUID):
     library = state.library
     identifier = str(key)
 
+    selection = dict(image_id=str(image.imageId) if image.imageId else None,
+                     frame=image.frame, crop=image.crop, composition=image.composition)
+
     async def deliver():
+        if image.action == "reveal":
+            await reveal_session_image(library, identifier, **selection)
+            return {"revealed": True}
         dialog = file_dialog() if image.action == "save" else None
         if image.action == "save" and not dialog:
             raise HTTPException(404, "The desktop export dialog is unavailable.")
-        name, contents = await asyncio.to_thread(session_images.image_for_export, library, identifier,
-            image_id=str(image.imageId) if image.imageId else None, frame=image.frame, crop=image.crop,
-            composition=image.composition)
+        name, contents = await asyncio.to_thread(session_images.image_for_export, library, identifier, **selection)
         if image.action == "open":
             await open_image_preview(library.root, name, contents)
             return {"opened": True}
@@ -2629,9 +2633,15 @@ async def export_portable_session_image(request: Request, key: UUID):
         return await asyncio.shield(state.portable_annotation_export)
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
+    except MissingSession as error:
+        raise HTTPException(404, "The selected image is no longer available.") from error
+    except annotation_storage.Unavailable:
+        raise
     except (OSError, TimeoutError) as error:
-        message = "Could not open the image in the system viewer." if image.action == "open" else "Jaro could not save to the selected folder."
-        raise HTTPException(409, message) from error
+        messages = {"open": "Could not open the image in the system viewer.",
+                    "save": "Jaro could not save to the selected folder.",
+                    "reveal": "Could not show the image in its folder."}
+        raise HTTPException(409, messages[image.action]) from error
 
 
 @app.get("/api/sessions/{key}/export")

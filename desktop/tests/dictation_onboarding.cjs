@@ -304,6 +304,10 @@ async function run() {
         }
         if (command === "jard.export") {
           window.lastExport = input
+          if (input.action === "reveal") {
+            if (window.failImageReveal) throw new Error("The selected image is no longer available.")
+            return { revealed: true }
+          }
           if (input.action === "open") {
             if (window.failImageViewer) throw new Error("Could not open the image in Preview.")
             return { opened: true }
@@ -2622,6 +2626,17 @@ async function run() {
     assert.deepEqual(await page.evaluate(() => window.lastExport), {
       id: annotationId, kind: "session-image", frame: "frame-01",
     })
+    await page.evaluate(() => { window.failImageReveal = true })
+    await frame.click({ button: "right" })
+    await tileMenu.getByRole("menuitem", { name: "Show in Finder" }).click()
+    await annotationPanel.getByRole("alert").getByText("The selected image is no longer available.").waitFor()
+    await page.evaluate(() => { window.failImageReveal = false })
+    await frame.click({ button: "right" })
+    await tileMenu.getByRole("menuitem", { name: "Show in Finder" }).click()
+    await annotationPanel.getByText("Image shown in its folder.", { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.lastExport), {
+      id: annotationId, kind: "session-image", frame: "frame-01", action: "reveal",
+    })
     await frame.press("Shift+F10")
     await tileMenu.getByRole("menuitem", { name: "Preview image" }).waitFor()
     await page.keyboard.press("Home")
@@ -2919,6 +2934,9 @@ async function run() {
     const crop = Buffer.from(legacyExport.crop, "base64")
     assert.equal(crop.readUInt32BE(16), 2)
     assert.equal(crop.readUInt32BE(20), 2)
+    await captureViewer.getByRole("button", { name: "Show in Finder" }).click()
+    await captureViewer.getByText("Image shown in its folder.", { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.lastExport), { ...legacyExport, action: "reveal" })
     await captureViewer.getByRole("button", { name: "Close image" }).click()
     await frame.click({ button: "right" })
     assert.equal(await tileMenu.getByRole("menuitem", { name: "Remove image" }).count(), 0)

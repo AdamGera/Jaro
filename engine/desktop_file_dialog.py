@@ -9,7 +9,7 @@ import sys
 
 from audio_file import stop_process
 from engine_paths import WORKSPACE_ROOT
-from session_images import stage_image_preview
+from session_images import image_for_reveal, stage_image_preview
 
 
 def file_dialog():
@@ -61,6 +61,10 @@ async def reveal_file(path):
     if os.name == "nt":
         await asyncio.to_thread(reveal_windows_file, path)
         return
+    if sys.platform == "darwin":
+        if not await _file_manager_command("/usr/bin/open", "-R", path):
+            raise OSError("Could not show the file in Finder.")
+        return
     if sys.platform == "linux":
         # The desktop file manager selects the item when it implements the standard D-Bus method.
         with suppress(OSError):
@@ -71,6 +75,17 @@ async def reveal_file(path):
                                           "--timeout", "3", json.dumps([path.as_uri()]), "''"):
                 return
     await reveal_folder(path.parent)
+
+
+async def reveal_session_image(library, key, **selection):
+    path, temporary = await asyncio.to_thread(image_for_reveal, library, key, **selection)
+    try:
+        await reveal_file(path)
+    except (OSError, TimeoutError, asyncio.CancelledError):
+        if temporary:
+            with suppress(OSError):
+                path.unlink()
+        raise
 
 
 async def open_image_preview(root, name, data):

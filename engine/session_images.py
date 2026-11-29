@@ -77,6 +77,21 @@ def image_for_export(library, key, *, image_id=None, frame=None, crop=None, comp
     return ("Jaro composition.png" if composition is not None else name), data
 
 
+def image_for_reveal(library, key, *, image_id=None, frame=None, crop=None, composition=None):
+    """Select an original PNG, or stage a private file for an image stored without one."""
+    if composition is not None or sum(value is not None for value in (image_id, frame, crop)) != 1:
+        raise ValueError("Choose a saved image to show in its folder.")
+    if frame is not None:
+        if frame not in KEYFRAME_KINDS:
+            raise ValueError("Choose a saved capture image.")
+        path, _ = library.annotation_asset(key, frame)
+        if path.parent.is_symlink() or path.parent.is_junction():
+            raise OSError("The saved image folder is unavailable.")
+        return annotation_png(path, frame, KEYFRAME_SIZE).absolute(), False
+    name, data = image_for_export(library, key, image_id=image_id, crop=crop)
+    return stage_image_preview(library.root, name, data), True
+
+
 def image_export_roots(library):
     with library.connection() as db:
         locations = db.execute("SELECT folder FROM annotation_locations").fetchall()
@@ -101,7 +116,7 @@ def save_image_copy(destination, data, *protected):
 def stage_image_preview(root, name, data):
     previews = root / ".image-previews"
     previews.mkdir(mode=0o700, exist_ok=True)
-    if previews.is_symlink():
+    if previews.is_symlink() or previews.is_junction():
         raise OSError("The image preview folder is unavailable.")
     file = NamedTemporaryFile(dir=previews, prefix="Jaro image ", suffix=Path(name).suffix, delete=False)
     path = Path(file.name)
@@ -118,7 +133,7 @@ def stage_image_preview(root, name, data):
 def expire_image_previews(root):
     previews = root / ".image-previews"
     with suppress(OSError):
-        if previews.is_symlink() or not previews.is_dir():
+        if previews.is_symlink() or previews.is_junction() or not previews.is_dir():
             return
         cutoff = time() - PREVIEW_LIFETIME_SECONDS
         for path in previews.glob("Jaro image *"):

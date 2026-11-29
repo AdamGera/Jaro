@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
-import { AppWindow, ChevronDown, Copy, Crop, Download, ExternalLink, ImagePlus, Images, Layers, Maximize2, ScreenShare, Trash2, X } from "lucide-react"
+import { AppWindow, ChevronDown, Copy, Crop, Download, ExternalLink, FolderOpen, ImagePlus, Images, Layers, Maximize2, ScreenShare, Trash2, X } from "lucide-react"
 import { ContextMenu, Dialog, DropdownMenu } from "radix-ui"
 import { desktopBridge, type DesktopScreenshotSource } from "@/desktop"
 import { writeClipboardItem } from "@/clipboard"
@@ -21,7 +21,7 @@ type Tile = ImageAsset & {
   removable?: boolean
 }
 type ScreenshotSource = DesktopScreenshotSource | "picker"
-type ImageAction = "copy" | "save" | "open"
+type ImageAction = "copy" | "save" | "open" | "reveal"
 type ScreenshotPreview = { target: CaptureTarget; file: File; url: string; width: number; height: number }
 const screenshotOptions = [
   { source: "area", icon: Crop, label: "Capture area…" },
@@ -417,8 +417,8 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
         const image = render ? { composition: await encodedImage(await render()) }
           : tile.crop ? { crop: await encodedImage(await imageBlob(tile, true)) }
             : tile.frame ? { frame: tile.frame } : { imageId: tile.id }
-        const parameters = action === "open" ? { ...image, action } : image
-        let result: { saved?: boolean; opened?: boolean; detail?: string } | null
+        const parameters = action === "save" ? image : { ...image, action }
+        let result: { saved?: boolean; opened?: boolean; revealed?: boolean; detail?: string } | null
         if (native) {
           result = await native.request("export", { id: session.id, kind: "session-image", ...parameters })
         } else {
@@ -428,7 +428,8 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
           result = await response.json().catch(() => null)
           if (!response.ok) throw new Error(typeof result?.detail === "string" ? result.detail : "")
         }
-        if (result?.opened) reportStatus(t("Opened image."))
+        if (result?.revealed) reportStatus(t("Image shown in its folder."))
+        else if (result?.opened) reportStatus(t("Opened image."))
         else if (result?.saved) reportStatus(t("Saved image."))
       } else if (action === "save") {
         const blob = render ? await render() : await imageBlob(tile, false)
@@ -443,7 +444,8 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
         window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
       }
     } catch (failure) {
-      const messages = { copy: "Could not copy the image.", save: "Could not save the image.", open: "Could not open the image in the system viewer." }
+      const messages = { copy: "Could not copy the image.", save: "Could not save the image.",
+        open: "Could not open the image in the system viewer.", reveal: "Could not show the image in its folder." }
       const message = t(failure instanceof Error && failure.message ? failure.message : messages[action])
       reportError(message)
     } finally {
@@ -524,6 +526,9 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
           </ContextMenu.Item>
           {(native || portableDesktop) && <ContextMenu.Item onSelect={() => void exportImage(tile, "open", { fromGallery: true })}>
             <ExternalLink aria-hidden="true" />{t(native ? "Open in Preview" : "Open in system viewer")}
+          </ContextMenu.Item>}
+          {(native || portableDesktop) && <ContextMenu.Item onSelect={() => void exportImage(tile, "reveal", { fromGallery: true })}>
+            <FolderOpen aria-hidden="true" />{t(native ? "Show in Finder" : "Show in folder")}
           </ContextMenu.Item>}
           {tile.removable && <>
             <ContextMenu.Separator />
@@ -609,6 +614,10 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
               {(native || portableDesktop) && <Button size="sm" variant="outline" disabled={!!viewerAction || mutating}
                 onClick={() => void exportImage(viewer, "open")}>
                 <ExternalLink aria-hidden="true" />{t(native ? "Open in Preview" : "Open in system viewer")}
+              </Button>}
+              {(native || portableDesktop) && <Button size="sm" variant="outline" disabled={!!viewerAction || mutating}
+                onClick={() => void exportImage(viewer, "reveal")}>
+                <FolderOpen aria-hidden="true" />{t(native ? "Show in Finder" : "Show in folder")}
               </Button>}
               {viewer.removable && <Button size="sm" variant="ghost" className="session-image-remove" disabled={!!viewerAction || mutating}
                 onClick={() => void remove(viewer)}>{t("Remove image")}</Button>}
