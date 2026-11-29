@@ -4,6 +4,46 @@
     "": {
       "shouldTranslate": false
     },
+    "What’s New": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "新功能" } }
+      }
+    },
+    "What’s New in Jaro": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "Jaro 的新功能" } }
+      }
+    },
+    "More keyboard layouts": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "更多键盘布局" } }
+      }
+    },
+    "Choose Dutch, Swedish, or Slovak in Keyboard → Languages.": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "在「键盘」→「语言」中选择荷兰语、瑞典语或斯洛伐克语。" } }
+      }
+    },
+    "Word replacements": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "词语替换" } }
+      }
+    },
+    "Set how Jaro writes names and phrases in Dictation → Custom vocabulary. You can share your vocabulary as a file.": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "在「听写」→「自定义词汇」中设置 Jaro 如何书写姓名和短语。你还可以将词汇导出为文件并分享。" } }
+      }
+    },
+    "Keep interrupted dictation": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "保留中断的听写" } }
+      }
+    },
+    "If your iPhone locks mid-dictation, tap Paste when you return to the keyboard to use the words Jaro saved.": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "如果 iPhone 在听写过程中锁屏，回到键盘后轻点「粘贴」，即可插入 Jaro 保存的文字。" } }
+      }
+    },
     "Checking the speech model": {
       "localizations": {
         "zh-Hans": {

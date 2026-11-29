@@ -7,7 +7,7 @@ final class SettingsHierarchyTests: XCTestCase {
     private var defaults: UserDefaults!
 
     override func setUp() async throws {
-        suiteName = "hex.tests.settings.(UUID().uuidString)"
+        suiteName = "jaro.tests.settings.\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suiteName)!
     }
 
@@ -44,5 +44,20 @@ final class SettingsHierarchyTests: XCTestCase {
         settings.showsPreview = true
         settings.typesIntoField = true
         XCTAssertEqual(LiveDictationMode.read(from: settings), .typeIntoField)
+    }
+
+    func testWhatsNewWaitsForItsVersionAndStopsAfterItIsSeen() {
+        XCTAssertFalse(WhatsNew.isDue(appVersion: "", onboardingAtLaunch: false, defaults: defaults))
+        XCTAssertFalse(WhatsNew.isDue(appVersion: "0.0.9", onboardingAtLaunch: false, defaults: defaults))
+        XCTAssertTrue(WhatsNew.isDue(appVersion: WhatsNew.version, onboardingAtLaunch: false, defaults: defaults))
+        XCTAssertNil(defaults.string(forKey: WhatsNew.seenKey))
+        WhatsNew.markSeen(defaults: defaults)
+        XCTAssertFalse(WhatsNew.isDue(appVersion: "0.1.0", onboardingAtLaunch: false, defaults: defaults))
+    }
+
+    func testWhatsNewDoesNotInterruptNewOrResumedOnboarding() {
+        XCTAssertFalse(WhatsNew.isDue(appVersion: WhatsNew.version, onboardingAtLaunch: true, defaults: defaults))
+        XCTAssertEqual(defaults.string(forKey: WhatsNew.seenKey), WhatsNew.version)
+        XCTAssertFalse(WhatsNew.isDue(appVersion: WhatsNew.version, onboardingAtLaunch: false, defaults: defaults))
     }
 }

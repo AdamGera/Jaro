@@ -41,6 +41,7 @@ struct ContentView: View {
     @Binding var showSetup: Bool
     /// A settings page the keyboard asked for (`KeyboardLaunchRequest.translationSettings`).
     var openPage: Binding<SettingsPage?> = .constant(nil)
+    var openedByLink: Binding<Bool> = .constant(false)
     @State private var setupMonitor = KeyboardSetupMonitor()
     @State private var keyboardSpeech = KeyboardSpeechPreparation()
     @State private var onboardingPage = OnboardingProgress.launchPage
@@ -48,6 +49,7 @@ struct ContentView: View {
     /// Settings › Dictation opened from the speech model card: it starts at that card's row.
     @State private var dictationOpensAtSpeechModel = false
     @State private var showAcknowledgements = false
+    @State private var showWhatsNew = false
     /// Whether Jaro went to the background, so only a real return starts the keyboard's check over.
     @State private var keyboardCheckWasInBackground = false
 
@@ -89,6 +91,10 @@ struct ContentView: View {
             }
         }
         .task { keyboardSpeech.start { dictation.engine } }
+        .task(id: scenePhase) { await showWhatsNewOnForeground() }
+        .onChange(of: openedByLink.wrappedValue) { _, opened in
+            if opened { showWhatsNew = false }
+        }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background:
@@ -109,6 +115,30 @@ struct ContentView: View {
         }
         .animation(JaroMotion.reducedFade, value: openedFromKeyboard)
         .animation(JaroMotion.reducedFade, value: onboardingPage == nil)
+    }
+
+    private func showWhatsNewOnForeground() async {
+        guard scenePhase == .active, !OnboardingFixture.isSnapshot,
+              WhatsNew.isDue(appVersion: WhatsNew.appVersion,
+                             onboardingAtLaunch: OnboardingProgress.launchPage != nil) else { return }
+        // Allow incoming links and the normal launch presentations to settle.
+        try? await Task.sleep(for: .seconds(1))
+        guard !Task.isCancelled, scenePhase == .active, !openedByLink.wrappedValue, !openedFromKeyboard,
+              onboardingPage == nil, settingsPath.isEmpty, openPage.wrappedValue == nil,
+              !showSetup, !showAcknowledgements, !showWhatsNew,
+              !dictation.phase.isBusy, dictation.phase != .recording,
+              WhatsNew.isDue(appVersion: WhatsNew.appVersion, onboardingAtLaunch: false) else { return }
+        let anotherSheetIsOpen = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .filter { $0.activationState == .foregroundActive }
+            .contains { $0.keyWindow?.rootViewController?.presentedViewController != nil }
+        guard !anotherSheetIsOpen else { return }
+        openWhatsNew()
+    }
+
+    private func openWhatsNew() {
+        WhatsNew.markSeen()
+        showWhatsNew = true
     }
 
     private var appStageMode: AppStageMode {
@@ -182,6 +212,9 @@ struct ContentView: View {
         .tint(JaroTheme.textBase)
         .sheet(isPresented: $showSetup) {
             SetupSheet(dictation: dictation, monitor: setupMonitor, keyboardSpeech: keyboardSpeech)
+        }
+        .sheet(isPresented: $showWhatsNew) {
+            WhatsNewSheet()
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -289,6 +322,15 @@ struct ContentView: View {
                         SettingsLinkLabel(title: String(localized: "Run setup again"), icon: "arrow.counterclockwise")
                     }
                     .buttonStyle(.plain)
+
+                    if WhatsNew.isAvailable(in: WhatsNew.appVersion) {
+                        SettingsDivider(leading: 50)
+
+                        Button(action: openWhatsNew) {
+                            SettingsLinkLabel(title: String(localized: "What’s New"), icon: "sparkles")
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
 
                 // The privacy policy link App Review 5.1.1(i) asks for, with support and the

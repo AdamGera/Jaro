@@ -8,6 +8,7 @@ struct JaroMobileApp: App {
     @State private var openedFromKeyboard = Self.initialOpenedFromKeyboard
     @State private var showSetup = SettingsSnapshotFixture.showsSetupSheet
     @State private var openPage: SettingsPage?
+    @State private var openedByLink = false
 
     init() {
         FullKeyboardSettings().applyLaunchArguments()
@@ -48,9 +49,11 @@ struct JaroMobileApp: App {
                     dictation: dictation,
                     openedFromKeyboard: $openedFromKeyboard,
                     showSetup: $showSetup,
-                    openPage: $openPage
+                    openPage: $openPage,
+                    openedByLink: $openedByLink
                 )
                 .onOpenURL { url in
+                    openedByLink = true
                     // A Jaro words file from AirDrop, Files or Open in Jaro: its review sheet.
                     if JaroWordsInbox.open(url) { return }
                     guard let request = KeyboardLaunchRequest(url: url) else { return }
@@ -73,6 +76,7 @@ struct JaroMobileApp: App {
                 }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .background {
+                        openedByLink = false
                         openedFromKeyboard = false
                         dictation.appMovedToBackground()
                     } else if phase == .active {
