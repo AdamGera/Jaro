@@ -121,6 +121,8 @@ If the microphone stops delivering audio mid-dictation, Jaro transcribes what it
 
 You can start another dictation while Jaro processes the first. Results finish in order, and paste waits until the microphone closes. If focus leaves a take's original field, that transcript stays available in History when enabled.
 
+If you dictate with the Windows desktop or taskbar focused, Jaro leaves the transcript on the clipboard for a manual paste. These copies are excluded from Windows clipboard history and cloud sync.
+
 Back-to-back dictations in the same field join with a space and sentence-aware capitalization. **Paste Last** can continue the same text. Typing, clicking, or switching focus ends the join. History keeps each take's own transcript.
 
 Tap **Ctrl+Left Alt+V** to paste the last dictation. Hold the shortcut for about 200 ms to preview recent dictations. Use the arrow keys or click a row to read the full text. Choose **Paste** or press **Enter** to insert the previewed text into the original field, or choose **Copy** to put it on the clipboard. **Esc**, a click outside the picker, or a change in focus dismisses it. With History off, the picker can show the last dictation from the current run.

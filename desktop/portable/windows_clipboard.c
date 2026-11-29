@@ -170,8 +170,9 @@ static bool shell_without_editor(DictationTarget target) {
     return _wcsicmp(focused_class, L"Edit") && _wcsnicmp(focused_class, L"RichEdit", 8);
 }
 
-static bool can_send(DictationTarget target) {
-    if (!same_target(target, active_target())) return false;
+static bool can_send(DictationTarget target, bool exact_focus) {
+    DictationTarget current = active_target();
+    if (!same_target(target, current) || (exact_focus && target.focus != current.focus)) return false;
     const int keys[] = {VK_MENU, VK_SHIFT, VK_CONTROL, VK_LWIN, VK_RWIN};
     for (size_t index = 0; index < sizeof(keys) / sizeof(keys[0]); ++index) {
         if (GetAsyncKeyState(keys[index]) & 0x8000) return false;
@@ -242,23 +243,28 @@ static void serve_clipboard(DWORD duration) {
 
 static int paste_dictation(PasteClipboard *clipboard, HGLOBAL *text, DictationTarget target, bool terminal,
                            const volatile LONG *activity, DWORD expected) {
-    for (int attempt = 0; attempt < 25 && !can_send(target); ++attempt) {
+    for (int attempt = 0; attempt < 25 && !can_send(target, false); ++attempt) {
         if (!same_target(target, active_target())) break;
         serve_clipboard(12);
     }
-    if (!can_send(target) || shell_without_editor(target)) return PASTE_TARGET_LOST;
+    if (!can_send(target, false)) return PASTE_TARGET_LOST;
     if (activity && (DWORD)*activity != expected) return PASTE_CONTINUATION_CHANGED;
     bool elevated = target_is_elevated(target);
-    if (!can_send(target)) return PASTE_TARGET_LOST;
+    bool shell = shell_without_editor(target);
+    bool copy_only = elevated || shell;
+    // A shell window can acquire an editor without changing its top-level handle.
+    if (!can_send(target, shell)) return PASTE_TARGET_LOST;
+    // Copy the current take by itself. A guarded request may include the previous take.
+    if (copy_only && activity) return PASTE_CONTINUATION_CHANGED;
     int unavailable = elevated ? PASTE_TARGET_ELEVATED : PASTE_CLIPBOARD_UNAVAILABLE;
     if (!open_clipboard(clipboard->owner)) return unavailable;
     bool retain = owns_clipboard(clipboard);
     if (!retain) forget_restore(clipboard);
-    // An elevated target can only use a manual paste, so it needs no snapshot.
-    bool can_restore = retain || (!elevated && duplicate_clipboard(&clipboard->original));
-    bool focused = can_send(target);
+    // A manual paste needs the transcript to stay on the clipboard.
+    bool can_restore = retain || (!copy_only && duplicate_clipboard(&clipboard->original));
+    bool focused = can_send(target, shell);
     bool current = !activity || (DWORD)*activity == expected;
-    bool emptied = (can_restore || elevated) && focused && current && EmptyClipboard();
+    bool emptied = (can_restore || copy_only) && focused && current && EmptyClipboard();
     if (emptied && SetClipboardData(CF_UNICODETEXT, *text)) {
         *text = NULL;
         disable_clipboard_persistence(L"CanIncludeInClipboardHistory");
@@ -276,14 +282,14 @@ static int paste_dictation(PasteClipboard *clipboard, HGLOBAL *text, DictationTa
     clipboard->restore_at = GetTickCount64() + RESTORE_MS;
     int result = unavailable;
     if (!*text) {
-        if (elevated && !can_restore) {
+        if (copy_only && !can_restore) {
             result = owns_clipboard(clipboard) ? PASTE_COPIED : PASTE_INPUT_UNAVAILABLE;
             forget_restore(clipboard);
             return result;
         }
-        if (!owns_clipboard(clipboard) || !can_send(target)) result = PASTE_TARGET_LOST;
+        if (!owns_clipboard(clipboard) || !can_send(target, shell)) result = PASTE_TARGET_LOST;
         else if (activity && (DWORD)*activity != expected) result = PASTE_CONTINUATION_CHANGED;
-        else if (elevated || !send_paste(target, terminal)) {
+        else if (copy_only || !send_paste(target, terminal)) {
             // Keep the text for a manual paste, unless a newer copy already won.
             result = owns_clipboard(clipboard) ? PASTE_COPIED : PASTE_INPUT_UNAVAILABLE;
             forget_restore(clipboard);

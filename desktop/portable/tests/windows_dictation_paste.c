@@ -6,7 +6,7 @@
 #include "../windows_dictation.h"
 
 static DictationTarget frontend;
-static HWND external_owner;
+static HWND external_owner, shell_window;
 static bool block_input, copy_during_input, elevate_target;
 static unsigned input_attempts, integrity_checks;
 
@@ -51,20 +51,27 @@ static PDWORD WINAPI fixture_integrity(PSID sid, DWORD index) {
     return GetSidSubAuthority(sid, index);
 }
 
+static HWND WINAPI fixture_shell_window(void) {
+    return shell_window;
+}
+
 #define SendInput fixture_send_input
 #define GetAsyncKeyState fixture_key_state
 #define GetSidSubAuthority fixture_integrity
+#define GetShellWindow fixture_shell_window
 #include "../windows_clipboard.c"
 #undef SendInput
 #undef GetAsyncKeyState
 #undef GetSidSubAuthority
+#undef GetShellWindow
 
 DictationTarget active_target(void) {
     return frontend;
 }
 
 bool same_target(DictationTarget left, DictationTarget right) {
-    return left.window == right.window && left.focus == right.focus && left.process == right.process;
+    return left.window && left.process && left.window == right.window && left.process == right.process
+        && (!left.focus || !right.focus || left.focus == right.focus);
 }
 
 INPUT keyboard_input(WORD key, DWORD flags, HKL layout) {
@@ -78,12 +85,35 @@ bool dictation_activity_name(const char *token, char name[64]) {
     return false;
 }
 
-static int attempt(PasteClipboard *clipboard, DictationTarget target) {
+static int attempt_with_activity(PasteClipboard *clipboard, DictationTarget target, const volatile LONG *activity) {
     HGLOBAL text = transcript_data("fixture dictation", sizeof("fixture dictation") - 1);
     assert(text);
-    int result = paste_dictation(clipboard, &text, target, false, NULL, 0);
+    int result = paste_dictation(clipboard, &text, target, false, activity, 0);
     if (text) GlobalFree(text);
     return result;
+}
+
+static int attempt(PasteClipboard *clipboard, DictationTarget target) {
+    return attempt_with_activity(clipboard, target, NULL);
+}
+
+static void assert_private_copy(HWND owner, const WCHAR *label) {
+    assert(OpenClipboard(owner));
+    UINT format = RegisterClipboardFormatW(label);
+    HGLOBAL handle = GetClipboardData(format);
+    assert(handle && GlobalSize(handle) >= sizeof(DWORD));
+    const DWORD *policy = GlobalLock(handle);
+    assert(policy && *policy == 0);
+    GlobalUnlock(handle);
+    assert(CloseClipboard());
+}
+
+static void put_large_clipboard(HWND owner, UINT format) {
+    HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, MAX_CLIPBOARD_BYTES + 1);
+    assert(format && data);
+    assert(OpenClipboard(owner) && EmptyClipboard());
+    assert(SetClipboardData(format, data));
+    assert(CloseClipboard());
 }
 
 int main(void) {
@@ -116,11 +146,7 @@ int main(void) {
     elevate_target = false;
 
     UINT large_format = RegisterClipboardFormatW(L"Jaro fixture: oversized clipboard data");
-    HGLOBAL large_data = GlobalAlloc(GMEM_MOVEABLE, MAX_CLIPBOARD_BYTES + 1);
-    assert(large_format && large_data);
-    assert(OpenClipboard(external_owner) && EmptyClipboard());
-    assert(SetClipboardData(large_format, large_data));
-    assert(CloseClipboard());
+    put_large_clipboard(external_owner, large_format);
     assert(attempt(&clipboard, frontend) == PASTE_CLIPBOARD_UNAVAILABLE);
     assert(IsClipboardFormatAvailable(large_format));
 
@@ -140,9 +166,47 @@ int main(void) {
     DictationTarget stale = {external_owner, external_owner, GetCurrentProcessId()};
     assert(attempt(&clipboard, stale) == PASTE_TARGET_LOST);
     expect_text(owner, L"newer copy");
+
+    const WCHAR *surfaces[] = {
+        L"Progman", L"WorkerW", L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd", L"TopLevelWindowForOverflowXamlIsland"
+    };
+    block_input = copy_during_input = false;
+    for (size_t i = 0; i < sizeof(surfaces) / sizeof(surfaces[0]); ++i) {
+        WNDCLASSW surface = {.lpfnWndProc = DefWindowProcW, .hInstance = instance, .lpszClassName = surfaces[i]};
+        assert(RegisterClassW(&surface));
+        shell_window = CreateWindowExW(0, surfaces[i], L"", WS_OVERLAPPED, 0, 0, 20, 20, NULL, NULL, instance, NULL);
+        assert(shell_window);
+        frontend = (DictationTarget){shell_window, NULL, GetCurrentProcessId()};
+        previous_attempts = input_attempts;
+        put_text(external_owner, L"clipboard before dictating");
+        const volatile LONG unchanged = 0;
+        assert(attempt_with_activity(&clipboard, frontend, &unchanged) == PASTE_CONTINUATION_CHANGED);
+        expect_text(owner, L"clipboard before dictating");
+        put_large_clipboard(external_owner, large_format);
+        assert(attempt(&clipboard, frontend) == PASTE_COPIED);
+        assert(input_attempts == previous_attempts && !clipboard.restore_at && !clipboard.original.length);
+        expect_text(owner, L"fixture dictation");
+        assert(!IsClipboardFormatAvailable(large_format));
+        assert_private_copy(owner, L"CanIncludeInClipboardHistory");
+        assert_private_copy(owner, L"CanUploadToCloudClipboard");
+
+        HWND editor = CreateWindowExW(0, L"Edit", L"", WS_CHILD, 0, 0, 10, 10, shell_window, NULL, instance, NULL);
+        assert(editor);
+        DictationTarget before_editor = frontend;
+        frontend.focus = editor;
+        put_text(external_owner, L"normal clipboard");
+        assert(attempt(&clipboard, before_editor) == PASTE_TARGET_LOST);
+        expect_text(owner, L"normal clipboard");
+        assert(attempt(&clipboard, frontend) == 0 && input_attempts == previous_attempts + 1);
+        restore_clipboard(&clipboard);
+        expect_text(owner, L"normal clipboard");
+        DestroyWindow(shell_window);
+        shell_window = NULL;
+    }
+
     DestroyWindow(external_owner);
     DestroyWindow(owner);
     OleUninitialize();
-    puts("Windows paste restores the prior clipboard on success and keeps recovery text only while it owns the clipboard.");
+    puts("Windows paste restores the prior clipboard and copies privately for blocked targets and shell surfaces.");
     return 0;
 }
