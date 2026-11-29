@@ -256,7 +256,7 @@ final class FullKeyboardEngine {
     /// The key whose balloon shows: the newest character still held, or the one a 123, #+= or
     /// shift press slid onto (hidden while an accent menu is up).
     var previewKey: KeyboardKey? {
-        guard activeAccentMenu == nil else { return nil }
+        guard activeAccentMenu == nil, !layout.isNumberPad else { return nil }
         for id in touchOrder.reversed() {
             guard let touch = touches[id] else { continue }
             if let slid = touch.slideKey { return slid }
@@ -271,14 +271,9 @@ final class FullKeyboardEngine {
 
     /// Call when the keyboard appears or the field changes.
     func configureForField() {
-        switch KeyboardFieldRouting.route(for: target.keyboardType) {
-        case .keys(let kind, let initialLayer):
-            field = kind
-            layerState.reset(to: initialLayer)
-        case .handOff:
-            field = .text
-            layerState.reset(to: .numbers)
-        }
+        let route = KeyboardFieldRouting.route(for: target.keyboardType)
+        field = route.field
+        layerState.reset(to: route.initialLayer)
         shift.reset()
         korean.reset()
         lastSpaceAt = nil
@@ -978,6 +973,10 @@ final class FullKeyboardEngine {
     /// `down`: where a tap's finger went down, for Adaptive touch (nil for a slide from shift).
     private func commitCharacter(_ key: KeyboardKey, at point: CGPoint, down: CGPoint? = nil, flick: String? = nil) {
         guard let character = flick ?? key.character else { return }
+        if layout.isNumberPad {
+            insert(character, source: "key", at: point)
+            return
+        }
         if typeHangul(character) {
             shift.didTypeOneShot()
             return

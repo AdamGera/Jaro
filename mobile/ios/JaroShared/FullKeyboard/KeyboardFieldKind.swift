@@ -9,6 +9,8 @@ nonisolated enum KeyboardFieldKind: Equatable, Sendable {
     case email
     /// A `.webSearch` field (Safari's address bar): text, with Apple's `.` right of space.
     case webSearch
+    case numberPad
+    case decimalPad
 }
 
 nonisolated extension KeyboardFieldKind {
@@ -17,11 +19,13 @@ nonisolated extension KeyboardFieldKind {
     /// difference is its `.` key. URL and email fields type addresses.
     var takesWords: Bool { self == .text || self == .webSearch }
 
+    var isNumberPad: Bool { self == .numberPad || self == .decimalPad }
+
     /// The keys right of the space bar, each `width` wide: Apple's `.` and `/` in a URL field,
     /// `@` and `.` in an email field, and `.` in a web search field.
     func keysRightOfSpace(width: CGFloat) -> [(KeyKind, CGFloat, String)] {
         switch self {
-        case .text: []
+        case .text, .numberPad, .decimalPad: []
         case .url: [(.character("."), width, "."), (.character("/"), width, "/")]
         case .email: [(.character("@"), width, "@"), (.character("."), width, ".")]
         case .webSearch: [(.character("."), width, ".")]

@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 
 nonisolated enum KeyboardLayer: Equatable, Hashable, Sendable {
     case letters
@@ -658,7 +659,10 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         let letters = pad?.isDocked == true && language == .german && offered == .own ? .qwertz : offered
         self.letters = letters
         // Docked on an iPad the Jaro key is on the bottom row, where Apple's dictation key is.
-        self.hexPlacement = pad?.isDocked == true ? .leftOfSpace : hexPlacement
+        let placement: JaroKeyPlacement = if pad?.isDocked == true { .leftOfSpace }
+            else if field.isNumberPad && pad == nil && !hexPlacement.isInStrip { .stripTrailing }
+            else { hexPlacement }
+        self.hexPlacement = placement
         self.orientation = orientation
         self.layer = layer
         self.field = field
@@ -691,6 +695,13 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
             return
         }
         padLetterWidth = nil
+        if field.isNumberPad && pad == nil {
+            self.keys = Self.buildNumberPadKeys(width: width, metrics: metrics, orientation: orientation,
+                rightAligned: posture.splitsKeyboard && orientation == .portrait && !joinsUnfoldedKeyboard,
+                decimal: field == .decimalPad, showsGlobe: showsGlobe, inset: self.horizontalInset, placement: placement)
+            self.split = nil
+            return
+        }
         if posture.splitsKeyboard, orientation == .portrait, !joinsUnfoldedKeyboard {
             let built = Self.buildSplitKeys(
                 width: width,
@@ -864,8 +875,10 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
         )
     }
 
-    /// Apple's docked iPad keyboard shows no balloons; floating, it does, as an iPhone's.
-    var showsBalloons: Bool { orientation == .portrait && metrics.pad?.isDocked != true }
+    var isNumberPad: Bool { field.isNumberPad && metrics.pad == nil }
+
+    /// The number pad and docked iPad keys stay in place when pressed.
+    var showsBalloons: Bool { !isNumberPad && orientation == .portrait && metrics.pad?.isDocked != true }
 
     func key(_ kind: KeyKind) -> KeyboardKey? {
         keys.first { $0.kind == kind }
@@ -943,6 +956,87 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
                 punctuation,
             ]
         }
+    }
+
+    /// On a phone, number fields use four rows in the usual key area, retaining the strip.
+    private static func buildNumberPadKeys(
+        width: CGFloat, metrics m: KeyboardMetrics, orientation: KeyboardOrientation, rightAligned: Bool,
+        decimal: Bool, showsGlobe: Bool, inset: CGFloat, placement: JaroKeyPlacement
+    ) -> [KeyboardKey] {
+        let gap = m.rowGap
+        let left = inset + m.side
+        let right = width - inset - m.side
+        let available = right - left
+        let padWidth = if rightAligned { available * 0.45 }
+            else if orientation == .landscape { min(available, 428) }
+            else { available }
+        let origin = rightAligned ? right - padWidth : left + (available - padWidth) / 2
+        let top = m.stripArea + m.keysTop
+        let height = (m.keysArea - m.keysTop - m.keysBottom - 3 * gap) / 4
+        let columnWidth = (padWidth - 2 * m.gap) / 3
+        let separator = Locale.autoupdatingCurrent.decimalSeparator ?? "."
+        let rows: [[KeyKind?]] = [
+            ["1", "2", "3"].map { .character($0) },
+            ["4", "5", "6"].map { .character($0) },
+            ["7", "8", "9"].map { .character($0) },
+            [decimal ? .character(separator) : nil, .character("0"), .delete],
+        ]
+        var keys = [stripJaroKey(width: width, metrics: m, inset: inset, placement: placement)]
+        func add(_ kind: KeyKind, row: Int, frame: CGRect, hitFrame: CGRect) {
+            let label: String
+            switch kind {
+            case .character(let text): label = text
+            case .delete: label = "delete"
+            default: label = "globe"
+            }
+            keys.append(KeyboardKey(kind: kind, row: row, frame: frame, hitFrame: hitFrame, label: label))
+        }
+        for (row, cells) in rows.enumerated() {
+            let y = top + CGFloat(row) * (height + gap)
+            let y0 = row == 0 ? m.stripArea - max(m.stripBottom, stripTouchBand) : y - gap / 2
+            let y1 = row == 3 ? m.totalHeight : y + height + gap / 2
+            for (column, kind) in cells.enumerated() {
+                let x = origin + CGFloat(column) * (columnWidth + m.gap)
+                let frame = CGRect(x: x, y: y, width: columnWidth, height: height)
+                let hit = CGRect(x: x - m.gap / 2, y: y0, width: columnWidth + m.gap, height: y1 - y0)
+                if row == 3, column == 0, showsGlobe {
+                    if let kind {
+                        let halfWidth = (columnWidth - m.gap) / 2
+                        let globe = CGRect(x: x, y: y, width: halfWidth, height: height)
+                        let mark = CGRect(x: globe.maxX + m.gap, y: y, width: halfWidth, height: height)
+                        add(.globe, row: row, frame: globe, hitFrame: CGRect(x: hit.minX, y: y0, width: hit.width / 2, height: hit.height))
+                        add(kind, row: row, frame: mark, hitFrame: CGRect(x: hit.midX, y: y0, width: hit.width / 2, height: hit.height))
+                    } else {
+                        add(.globe, row: row, frame: frame, hitFrame: hit)
+                    }
+                } else if let kind {
+                    add(kind, row: row, frame: frame, hitFrame: hit)
+                }
+            }
+        }
+        return keys
+    }
+
+    private static func stripJaroKey(width: CGFloat, metrics m: KeyboardMetrics, inset: CGFloat, placement: JaroKeyPlacement) -> KeyboardKey {
+        let top = m.stripArea - max(m.stripBottom, stripTouchBand)
+        // A bare mark in a target wider than tall, inset like the suggestion pills; in Apple's
+        // bar the same mark, centred in its cell on the words' line.
+        let height = m.appleBar ? KeyboardMetrics.barHexKeyHeight : m.stripPillHeight
+        let hexWidth: CGFloat = 44
+        let cell = KeyboardMetrics.appleIconCellWidth
+        let x = m.appleBar
+            ? (placement == .stripLeading ? inset + (cell - hexWidth) / 2 : width - inset - (cell + hexWidth) / 2)
+            : (placement == .stripLeading ? inset + m.side : width - inset - m.side - hexWidth)
+        let y = m.appleBar ? m.stripTop + m.stripTextCenter - height / 2 : m.stripTop + m.stripInset
+        let frame = CGRect(x: x, y: y, width: hexWidth, height: height)
+        // In Apple's bar the key takes its whole cell across, up to the slot beside it.
+        let target = m.appleBar
+            ? CGRect(x: x - (cell - hexWidth) / 2, y: frame.minY - 4, width: cell, height: frame.height + 8)
+            : frame.insetBy(dx: -4, dy: -4)
+        // Up to the strip's top at least: the room above the pill belongs to the key too.
+        let targetTop = min(target.minY, m.stripTop)
+        let hitFrame = CGRect(x: target.minX, y: targetTop, width: target.width, height: top - targetTop)
+        return KeyboardKey(kind: .hex, row: -1, frame: frame, hitFrame: hitFrame, label: "hex")
     }
 
     /// `joinedUnfoldedWide` is the Duo unfolded upright with Settings › Experiments › Join the
@@ -1247,24 +1341,7 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
             }
         }
         if placement.isInStrip {
-            // A bare mark in a target wider than tall, inset like the suggestion pills; in Apple's
-            // bar the same mark, centred in its cell on the words' line.
-            let height = m.appleBar ? KeyboardMetrics.barHexKeyHeight : m.stripPillHeight
-            let hexWidth: CGFloat = 44
-            let cell = KeyboardMetrics.appleIconCellWidth
-            let x = m.appleBar
-                ? (placement == .stripLeading ? inset + (cell - hexWidth) / 2 : width - inset - (cell + hexWidth) / 2)
-                : (placement == .stripLeading ? left : right - hexWidth)
-            let y = m.appleBar ? m.stripTop + m.stripTextCenter - height / 2 : m.stripTop + m.stripInset
-            let frame = CGRect(x: x, y: y, width: hexWidth, height: height)
-            // In Apple's bar the key takes its whole cell across, up to the slot beside it.
-            let target = m.appleBar
-                ? CGRect(x: x - (cell - hexWidth) / 2, y: frame.minY - 4, width: cell, height: frame.height + 8)
-                : frame.insetBy(dx: -4, dy: -4)
-            // Up to the strip's top at least: the room above the pill belongs to the key too.
-            let targetTop = min(target.minY, m.stripTop)
-            let hitFrame = CGRect(x: target.minX, y: targetTop, width: target.width, height: top - targetTop)
-            keys.append(KeyboardKey(kind: .hex, row: -1, frame: frame, hitFrame: hitFrame, label: "hex"))
+            keys.append(stripJaroKey(width: width, metrics: m, inset: inset, placement: placement))
         }
         return keys
     }

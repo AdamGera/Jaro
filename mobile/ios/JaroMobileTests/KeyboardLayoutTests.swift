@@ -12,6 +12,37 @@ final class KeyboardLayoutTests: XCTestCase {
     /// 26 itself) so the suite does not depend on the runner's runtime.
     private var runningSystemMajorVersion = 0
 
+    func testNumberPadFitsPhoneLayoutsAndKeepsTheStrip() throws {
+        for width in portraitWidths {
+            let text = KeyboardLayout(width: width, numberRow: true)
+            let pad = KeyboardLayout(width: width, layer: .numbers, field: .numberPad, numberRow: true)
+            XCTAssertEqual(pad.metrics.totalHeight, text.metrics.totalHeight)
+            XCTAssertEqual(pad.key(.hex), text.key(.hex))
+            XCTAssertNil(pad.key(.character(".")))
+            let zero = try XCTUnwrap(pad.key(.character("0")))
+            XCTAssertNil(pad.hitTest(CGPoint(x: width / 6, y: zero.frame.midY)))
+            for key in pad.keys {
+                XCTAssertEqual(pad.hitTest(CGPoint(x: key.frame.midX, y: key.frame.midY)), key)
+            }
+        }
+        let decimal = KeyboardLayout(width: 375, layer: .numbers, field: .decimalPad, showsGlobe: true, phoneSize: .homeButton)
+        let separator = try XCTUnwrap(decimal.key(.character(Locale.autoupdatingCurrent.decimalSeparator ?? ".")))
+        let globe = try XCTUnwrap(decimal.key(.globe))
+        XCTAssertEqual(globe.row, 3)
+        XCTAssertFalse(separator.hitFrame.intersects(globe.hitFrame))
+        XCTAssertLessThan(globe.frame.maxX, separator.frame.minX)
+
+        let landscape = KeyboardLayout(width: 874, orientation: .landscape, layer: .numbers, field: .numberPad)
+        XCTAssertEqual(landscape.key(.character("2"))?.frame.midX ?? 0, 437, accuracy: 1)
+        let unfolded = KeyboardLayout(width: 801, layer: .numbers, field: .numberPad, posture: .unfoldedWide)
+        XCTAssertGreaterThan(unfolded.key(.character("1"))?.frame.minX ?? 0, 400)
+        for placement: KeyboardPadPlacement in [.docked(.mini), .floating] {
+            let iPad = KeyboardLayout(width: placement.isDocked ? 744 : 320, layer: .numbers, field: .numberPad, pad: placement)
+            XCTAssertFalse(iPad.isNumberPad)
+            XCTAssertNotNil(iPad.key(.layerSwitch(.symbols)))
+        }
+    }
+
     override func setUp() {
         super.setUp()
         runningSystemMajorVersion = KeyboardLanguage.systemMajorVersion

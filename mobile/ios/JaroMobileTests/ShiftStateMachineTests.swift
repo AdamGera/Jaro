@@ -200,25 +200,14 @@ final class ShiftStateMachineTests: XCTestCase {
     }
 
     func testFieldRouting() {
-        XCTAssertEqual(KeyboardFieldRouting.route(for: .default), .keys(.text, initialLayer: .letters))
-        XCTAssertEqual(KeyboardFieldRouting.route(for: nil), .keys(.text, initialLayer: .letters))
-        XCTAssertEqual(KeyboardFieldRouting.route(for: .URL), .keys(.url, initialLayer: .letters))
-        XCTAssertEqual(KeyboardFieldRouting.route(for: .emailAddress), .keys(.email, initialLayer: .letters))
-        XCTAssertEqual(KeyboardFieldRouting.route(for: .webSearch), .keys(.webSearch, initialLayer: .letters))
-        XCTAssertEqual(KeyboardFieldRouting.route(for: .numbersAndPunctuation), .keys(.text, initialLayer: .numbers))
-        XCTAssertEqual(KeyboardFieldRouting.route(for: .numberPad), .handOff)
-        XCTAssertEqual(KeyboardFieldRouting.route(for: .decimalPad), .handOff)
-        XCTAssertEqual(KeyboardFieldRouting.route(for: .asciiCapableNumberPad), .handOff)
-    }
-
-    /// A number pad goes to the next keyboard where iOS asks for a globe, but not where Apple's
-    /// keyboard is split (the Duo unfolded and upright): that switch can end the host app there
-    /// (TestFlight build 121), so Jaro stays on its 123 page.
-    func testNumberPadsStayOnHexWhereApplesKeyboardSplits() {
-        XCTAssertTrue(KeyboardFieldRouting.handsOffNumberPad(needsInputModeSwitchKey: true, posture: .phone))
-        XCTAssertFalse(KeyboardFieldRouting.handsOffNumberPad(needsInputModeSwitchKey: false, posture: .phone), "iOS's own globe")
-        XCTAssertTrue(KeyboardFieldRouting.handsOffNumberPad(needsInputModeSwitchKey: true, posture: .cover))
-        XCTAssertTrue(KeyboardFieldRouting.handsOffNumberPad(needsInputModeSwitchKey: true, posture: .unfoldedTall))
-        XCTAssertFalse(KeyboardFieldRouting.handsOffNumberPad(needsInputModeSwitchKey: true, posture: .unfoldedWide))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .default), .init(field: .text))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: nil), .init(field: .text))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .URL), .init(field: .url))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .emailAddress), .init(field: .email))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .webSearch), .init(field: .webSearch))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .numbersAndPunctuation), .init(field: .text, initialLayer: .numbers))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .numberPad), .init(field: .numberPad, initialLayer: .numbers))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .asciiCapableNumberPad), .init(field: .numberPad, initialLayer: .numbers))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .decimalPad), .init(field: .decimalPad, initialLayer: .numbers))
     }
 }

@@ -202,36 +202,20 @@ nonisolated struct KeyboardLayerState: Equatable, Sendable {
     }
 }
 
-nonisolated enum KeyboardFieldRoute: Equatable, Sendable {
-    /// Jaro's keys, with this field kind and first page.
-    case keys(KeyboardFieldKind, initialLayer: KeyboardLayer)
-    /// Number pads go to the next keyboard; Jaro shows 123 in case there is none.
-    case handOff
-}
+nonisolated struct KeyboardFieldRouting: Equatable, Sendable {
+    let field: KeyboardFieldKind
+    var initialLayer: KeyboardLayer = .letters
 
-nonisolated enum KeyboardFieldRouting {
-    static func route(for keyboardType: UIKeyboardType?) -> KeyboardFieldRoute {
+    static func route(for keyboardType: UIKeyboardType?) -> Self {
         switch keyboardType {
-        case .URL?:
-            return .keys(.url, initialLayer: .letters)
-        case .emailAddress?:
-            return .keys(.email, initialLayer: .letters)
-        case .webSearch?:
-            return .keys(.webSearch, initialLayer: .letters)
-        case .numberPad?, .decimalPad?, .asciiCapableNumberPad?, .phonePad?, .namePhonePad?:
-            return .handOff
-        case .numbersAndPunctuation?:
-            return .keys(.text, initialLayer: .numbers)
-        default:
-            return .keys(.text, initialLayer: .letters)
+        case .URL?: Self(field: .url)
+        case .emailAddress?: Self(field: .email)
+        case .webSearch?: Self(field: .webSearch)
+        case .numberPad?, .asciiCapableNumberPad?, .phonePad?, .namePhonePad?:
+            Self(field: .numberPad, initialLayer: .numbers)
+        case .decimalPad?: Self(field: .decimalPad, initialLayer: .numbers)
+        case .numbersAndPunctuation?: Self(field: .text, initialLayer: .numbers)
+        default: Self(field: .text)
         }
-    }
-
-    /// Whether a number pad (`.handOff`) goes to the next keyboard: where iOS asks for a globe,
-    /// except where Apple's keyboard is split (the Duo unfolded and upright). There iOS 27.2's
-    /// switch to the next keyboard can end the app being typed in (TestFlight build 121,
-    /// `InputModeListTouch`), so Jaro stays on its 123 page.
-    static func handsOffNumberPad(needsInputModeSwitchKey: Bool, posture: KeyboardPosture) -> Bool {
-        needsInputModeSwitchKey && !posture.splitsKeyboard
     }
 }

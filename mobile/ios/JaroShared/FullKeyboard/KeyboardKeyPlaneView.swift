@@ -122,6 +122,10 @@ final class KeyboardKeyPlaneView: UIView {
             case .hex:
                 continue
             case .character:
+                if layout.isNumberPad {
+                    drawNumberPadKey(key, in: frame, pressed: pressed.contains(key.kind), context: context, radius: radius, landscape: isLandscape)
+                    continue
+                }
                 // The pressed key stays in place, grey, under iOS 27's floating pop-up.
                 let fill = pressed.contains(key.kind) ? palette.keyHeldFill : palette.keyFill
                 context.fillKeycap(frame, fill: fill, shadow: palette.keyShadow, radius: radius)
@@ -216,7 +220,9 @@ final class KeyboardKeyPlaneView: UIView {
                 drawSymbol(symbol, in: labelFrame, color: palette.textBase, pointSize: isLandscape ? 18 : 19, yOffset: isLandscape ? -0.16 : 0.67)
             case .delete:
                 let lit = pressed.contains(.delete)
-                context.fillKeycap(frame, fill: lit ? palette.functionHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
+                if !layout.isNumberPad || lit {
+                    context.fillKeycap(frame, fill: lit ? palette.functionHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
+                }
                 guard showGlyphs() else { continue }
                 drawSymbol(lit ? "delete.left.fill" : "delete.left", in: labelFrame, color: palette.textBase, pointSize: isLandscape ? 18.5 : 19, yOffset: isLandscape ? -0.16 : 0.33)
             case .layerSwitch:
@@ -468,6 +474,36 @@ final class KeyboardKeyPlaneView: UIView {
             "\u{2022}": LabelStyle(size: 29, weight: UIFont.Weight(rawValue: 0.23), yOffset: -0.5, caseSensitive: true),
     ]
 
+    private func drawNumberPadKey(
+        _ key: KeyboardKey, in frame: CGRect, pressed: Bool, context: CGContext, radius: CGFloat, landscape: Bool
+    ) {
+        let text = key.label
+        let letters = switch text {
+        case "2": "ABC"
+        case "3": "DEF"
+        case "4": "GHI"
+        case "5": "JKL"
+        case "6": "MNO"
+        case "7": "PQRS"
+        case "8": "TUV"
+        case "9": "WXYZ"
+        default: ""
+        }
+        if text.first?.isNumber == true || pressed {
+            context.fillKeycap(frame, fill: pressed ? palette.keyHeldFill : palette.keyFill,
+                shadow: palette.keyShadow, radius: radius)
+        }
+        let digitFont = UIFont.systemFont(ofSize: landscape ? 23 : 27)
+        guard !letters.isEmpty else {
+            drawText(text, in: frame, font: digitFont, color: palette.textBase)
+            return
+        }
+        let digitFrame = landscape ? frame.offsetBy(dx: -16, dy: 0) : frame.offsetBy(dx: 0, dy: -6)
+        let lettersFrame = landscape ? frame.offsetBy(dx: 13, dy: 1) : frame.offsetBy(dx: 0, dy: 13)
+        drawText(text, in: digitFrame, font: digitFont, color: palette.textBase)
+        drawText(letters, in: lettersFrame, font: .systemFont(ofSize: 9, weight: .semibold), color: palette.textMuted)
+    }
+
     /// What a character key shows: Apple's numbers page labels its quote keys with curly marks
     /// (” and ’); the keys still type straight ones.
     static func keycapLabel(_ label: String) -> String {
@@ -551,9 +587,11 @@ final class KeyboardKeyPlaneView: UIView {
             if kind == .delete {
                 startDeleteRepeat()
                 deleteSwipe?.finish()
-                deleteSwipe = DeleteWordSwipe(engine: engine, touchID: id, startX: sample.point.x)
+                if !engine.layout.isNumberPad {
+                    deleteSwipe = DeleteWordSwipe(engine: engine, touchID: id, startX: sample.point.x)
+                }
             }
-            if case .character = kind { armAccentTimer(for: id) }
+            if case .character = kind, !engine.layout.isNumberPad { armAccentTimer(for: id) }
             if kind == .space { armTrackpadHold(for: id) }
         }
         swipe?.began(id: id, at: sample.point, time: sample.timestamp)

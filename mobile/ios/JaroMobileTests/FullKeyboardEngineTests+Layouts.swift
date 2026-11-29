@@ -356,10 +356,58 @@ extension FullKeyboardEngineTests {
         XCTAssertEqual(engine.layout.layer, .letters)
     }
 
-    func testNumberPadOpensOnNumbers() {
+    func testNumberPadTypesLiteralDigitsAndReturnsToLetters() {
         target.keyboardType = .numberPad
         engine.configureForField()
-        XCTAssertEqual(engine.layout.layer, .numbers)
+        XCTAssertEqual(engine.field, .numberPad)
+        XCTAssertTrue(engine.layout.isNumberPad)
+        XCTAssertFalse(engine.field.takesWords)
+        XCTAssertTrue(engine.suggestions.isEmpty)
+        XCTAssertEqual(engine.layout.keys.compactMap(\.character), Array("1234567890").map(String.init))
+        XCTAssertNil(engine.layout.key(.layerSwitch(.symbols)))
+        XCTAssertNil(engine.layout.key(.returnKey))
+        XCTAssertNotNil(engine.layout.key(.hex))
+
+        down(1, .character("2"))
+        XCTAssertNil(engine.previewKey)
+        up(1, .character("2"))
+        tap(.character("0"))
+        tap(.delete)
+        XCTAssertEqual(target.text, "2")
+
+        target.keyboardType = .decimalPad
+        engine.configureForField()
+        let separator = Locale.autoupdatingCurrent.decimalSeparator ?? "."
+        tap(.character(separator))
+        tap(.character("5"))
+        XCTAssertEqual(target.text, "2" + separator + "5")
+
+        target.keyboardType = .default
+        engine.configureForField()
+        XCTAssertEqual(engine.field, .text)
+        XCTAssertFalse(engine.layout.isNumberPad)
+        tap(.character("a"))
+        XCTAssertEqual(target.text, "2" + separator + "5a")
+    }
+
+    func testNumberFieldsRefreshTheMountedKeyboard() {
+        let view = FullKeyboardView(model: KeyboardViewModel(), target: target)
+        view.frame = CGRect(x: 0, y: 0, width: 393, height: 280)
+        view.layoutIfNeeded()
+        view.prepareForField()
+        view.engine.pad = nil
+        XCTAssertNotNil(view.engine.layout.key(.character("q")))
+        target.keyboardType = .decimalPad
+        view.textDidChange()
+        XCTAssertTrue(view.engine.layout.isNumberPad)
+        XCTAssertNil(view.engine.layout.key(.character("q")))
+        target.keyboardType = .numberPad
+        view.textDidChange()
+        XCTAssertEqual(view.engine.layout.keys.compactMap(\.character).count, 10)
+        target.keyboardType = .URL
+        view.textDidChange()
+        XCTAssertEqual(view.engine.field, .url)
+        XCTAssertNotNil(view.engine.layout.key(.character("/")))
     }
 
     // MARK: - One space per space press

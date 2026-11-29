@@ -12,6 +12,8 @@ The bundled English typing model recognizes more names, places, and newer terms 
 
 Turn on **Custom vocabulary** in **Settings → Dictation**, then open **Word replacements** to teach Jaro what to write when it hears a word or phrase. Use **Words file** to open or share vocabulary and replacements as a `.jarowords` file. You can review incoming entries, choose how to handle conflicts, and undo the last import before editing either list.
 
+On iPhone, the full keyboard shows a number pad in fields that request one. Decimal fields use your region’s separator, and one-time-code fields can still show the Paste or Code from Messages controls.
+
 ## Build
 
 Use Xcode 26.5 or later with the iOS platform, an iOS Simulator runtime, and the Metal Toolchain installed. Install XcodeGen 2.46.0 or later. From this directory, generate the project and build for a simulator.
