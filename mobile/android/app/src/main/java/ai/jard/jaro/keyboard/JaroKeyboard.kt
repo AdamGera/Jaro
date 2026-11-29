@@ -76,17 +76,15 @@ class JaroKeyboard : InputMethodService() {
     internal val typingLanguage get() = typingLayout(feedback.layout, preferences.spoken)?.layoutCode
     // Android's personal dictionary is read off the main thread, and again whenever it changes.
     private val words = Executors.newSingleThreadExecutor { Thread(it, "Jaro personal words") }
-    private val dictionaryChanged = object : ContentObserver(Handler(Looper.getMainLooper())) {
+    private val main = Handler(Looper.getMainLooper())
+    private val dictionaryChanged = object : ContentObserver(main) {
         override fun onChange(selfChange: Boolean) = engine.personalWordsChanged()
     }
     internal val engine by lazy {
         KeyboardEngine(InputConnectionTarget(this), feedback, { layoutLanguage }, { typingLanguage },
             { SpatialDecoder(TypingModel.asset(assets, it)) },
             readPersonal = { PersonalWords.read(contentResolver, it) }, background = words,
-            emoji = EmojiWords(assets, words),
-            learnWord = { word, language ->
-                words.execute { if (feedback.learnWords) LearnedWords.add(this, word, language) }
-            })
+            emoji = EmojiWords(assets, words), learnWord = ::learnWord)
     }
     private val typingChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == TypingPreferences.SUGGEST_SWEAR_WORDS) engine.swearWordsChanged()
@@ -95,6 +93,7 @@ class JaroKeyboard : InputMethodService() {
         if (key == TypingPreferences.LOCAL_CURRENCY) engine.localCurrencyChanged()
         if (key == TypingPreferences.EMOJI_SUGGESTIONS) engine.emojiSuggestionsChanged()
         if (key == TypingPreferences.KEYBOARD_TOOLS) { engine.keyboardToolsChanged(); watchClipboard() }
+        if (key == TypingPreferences.LEARN_WORDS && !feedback.learnWords) invalidateLearnedNotice()
         if (key == TypingPreferences.PASSWORD_MANAGER_SUGGESTIONS && !feedback.passwordManagerSuggestions) {
             clearInlineSuggestions()
         }
@@ -113,6 +112,42 @@ class JaroKeyboard : InputMethodService() {
         else clipboard.removePrimaryClipChangedListener(clipboardChanged)
     }
     internal val previewAllowed get() = !engine.secure
+
+    private var learnedNoticeGeneration = 0L
+    private var learnedNotice: StripNotice? = null
+    private val clearLearnedNotice = Runnable {
+        if (learnedNotice != null && view?.shownNotice === learnedNotice) view?.notice(null)
+        learnedNotice = null
+    }
+
+    private fun invalidateLearnedNotice() {
+        learnedNoticeGeneration++
+        main.removeCallbacks(clearLearnedNotice)
+        clearLearnedNotice.run()
+    }
+
+    private fun learnWord(word: String, language: String) {
+        val generation = ++learnedNoticeGeneration
+        words.execute {
+            if (!feedback.learnWords) return@execute
+            val entry = LearnedWords.add(contentResolver, word, language) ?: return@execute
+            main.post {
+                if (generation != learnedNoticeGeneration || !viewing || !feedback.learnWords ||
+                    engine.secure || !engine.learnsTyping) return@post
+                val keyboard = view ?: return@post
+                if (keyboard.shownNotice != null && keyboard.shownNotice !== learnedNotice) return@post
+                val notice = StripNotice(getString(R.string.keyboard_note_learned_word, word),
+                    getString(R.string.keyboard_keep_learned_word),
+                    tap = { words.execute { LearnedWords.undo(contentResolver, entry) } }, dismiss = {})
+                keyboard.notice(notice)
+                if (keyboard.shownNotice === notice) {
+                    learnedNotice = notice
+                    main.removeCallbacks(clearLearnedNotice)
+                    main.postDelayed(clearLearnedNotice, 4_000L)
+                }
+            }
+        }
+    }
 
     override fun onCreate() {
         setTheme(R.style.JaroIme)
@@ -144,7 +179,7 @@ class JaroKeyboard : InputMethodService() {
         it.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) = Unit
             override fun onViewDetachedFromWindow(v: View) {
-                if (view === v) clearInlineSuggestions()
+                if (view === v) { clearInlineSuggestions(); invalidateLearnedNotice() }
                 Updates.keyboardHidden()
                 viewing = false
                 watchClipboard()
@@ -159,6 +194,7 @@ class JaroKeyboard : InputMethodService() {
     override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         clearInlineSuggestions()
+        invalidateLearnedNotice()
         view?.cancelGestures()
         typeChanged = restarting && fieldType != attribute.inputType to attribute.imeOptions
         fieldType = attribute.inputType to attribute.imeOptions
@@ -301,6 +337,7 @@ class JaroKeyboard : InputMethodService() {
     }
     private fun leaveEditor(fieldGone: Boolean) {
         clearInlineSuggestions()
+        invalidateLearnedNotice()
         if (fieldGone) {
             dictationField.finish()
             capture.cancel()
@@ -325,6 +362,7 @@ class JaroKeyboard : InputMethodService() {
     }
     override fun onDestroy() {
         clearInlineSuggestions()
+        invalidateLearnedNotice()
         Updates.keyboardHidden()
         getSharedPreferences("typing", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(typingChanged)
         contentResolver.unregisterContentObserver(dictionaryChanged); words.shutdownNow()

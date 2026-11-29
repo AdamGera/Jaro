@@ -1,10 +1,16 @@
 package ai.jard.jaro.typing
 
-import android.content.Context
-import android.provider.UserDictionary
+import android.content.ContentResolver
+import android.content.ContentValues
+import android.net.Uri
+import android.provider.UserDictionary.Words
 import java.util.Locale
 
 internal object LearnedWords {
+    private const val FREQUENCY = 250
+
+    data class Entry(val uri: Uri, val word: String, val locale: String)
+
     fun allowed(enabled: Boolean, ordinary: Boolean, learns: Boolean, standIn: Boolean) =
         enabled && ordinary && learns && !standIn
 
@@ -19,17 +25,36 @@ internal object LearnedWords {
     }
 
     /** Runs on the dictionary thread. Android may restrict access to the provider. */
-    fun add(context: Context, word: String, language: String) {
-        val resolver = context.contentResolver
-        try {
-            val known = resolver.query(UserDictionary.Words.CONTENT_URI, arrayOf(UserDictionary.Words.LOCALE),
-                "${UserDictionary.Words.WORD} = ? COLLATE NOCASE", arrayOf(word), null)?.use { rows ->
+    fun add(resolver: ContentResolver, word: String, language: String): Entry? {
+        return try {
+            val known = resolver.query(Words.CONTENT_URI, arrayOf(Words.LOCALE),
+                "${Words.WORD} = ? COLLATE NOCASE", arrayOf(word), null)?.use { rows ->
                 while (rows.moveToNext()) if (PersonalWords.applies(rows.getString(0), language)) return@use true
                 false
-            } ?: return
-            if (!known) UserDictionary.Words.addWord(context, word, 250, null, Locale.forLanguageTag(language))
+            } ?: return null
+            if (known) return null
+            val locale = Locale.forLanguageTag(language).toString()
+            val values = ContentValues(5).apply {
+                put(Words.WORD, word)
+                put(Words.LOCALE, locale)
+                put(Words.FREQUENCY, FREQUENCY)
+                put(Words.APP_ID, 0)
+                putNull(Words.SHORTCUT)
+            }
+            resolver.insert(Words.CONTENT_URI, values)?.let { Entry(it, word, locale) }
         } catch (_: RuntimeException) {
             // A restricted dictionary does not affect keyboard input.
+            null
+        }
+    }
+
+    /** Remove only the row this insertion created, provided it still has its original values. */
+    fun undo(resolver: ContentResolver, entry: Entry) {
+        try {
+            resolver.delete(entry.uri, "${Words.WORD} = ? AND ${Words.LOCALE} = ? AND ${Words.SHORTCUT} IS NULL AND ${Words.FREQUENCY} = ?",
+                arrayOf(entry.word, entry.locale, FREQUENCY.toString()))
+        } catch (_: RuntimeException) {
+            // Android may revoke write access while the keyboard is open.
         }
     }
 }

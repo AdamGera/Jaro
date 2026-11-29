@@ -312,6 +312,7 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
     }
     /** Undo dictation shows in the slots' place, or goes. */
     fun undo(shown: Boolean) { undoing = shown; update() }
+    val shownNotice get() = notice
     /** Shows [notice] (or none) in the hint's place until typing starts, a tap or its ✕. */
     fun notice(notice: StripNotice?) {
         if (notice != null && (ime.engine.swiping || typingInStrip)) return

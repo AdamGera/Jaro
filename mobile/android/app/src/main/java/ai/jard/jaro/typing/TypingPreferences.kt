@@ -45,8 +45,8 @@ internal class TypingPreferences(context: Context) {
         get() = prefs.getBoolean(COMPACT_GERMAN, false)
         set(value) { prefs.edit().putBoolean(COMPACT_GERMAN, value).apply() }
     var learnWords: Boolean
-        get() = prefs.getBoolean("learnWords", false)
-        set(value) { prefs.edit().putBoolean("learnWords", value).apply() }
+        get() = prefs.getBoolean(LEARN_WORDS, false)
+        set(value) { prefs.edit().putBoolean(LEARN_WORDS, value).apply() }
     var deleteWords: Boolean
         get() = prefs.getBoolean("deleteWords", false)
         set(value) { prefs.edit().putBoolean("deleteWords", value).apply() }
@@ -111,6 +111,7 @@ internal class TypingPreferences(context: Context) {
         const val LOCAL_CURRENCY = "localCurrency"
         const val EMOJI_SUGGESTIONS = "emojiSuggestions"
         const val KEYBOARD_TOOLS = "keyboardTools"
+        const val LEARN_WORDS = "learnWords"
         const val SMART_QUOTES = "smartQuotes"
         const val MARKS_KEEP_SPACE = "marksKeepSpace"
         const val CLOSING_QUOTE_TAKES_SPACE = "closingQuoteTakesSpace"

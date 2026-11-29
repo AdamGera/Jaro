@@ -56,6 +56,7 @@ internal class KeyboardView(context: Context, private val ime: JaroKeyboard) : L
     fun addInlineSuggestion(chip: View, position: Int, pinned: Boolean) = strip.addInlineSuggestion(chip, position, pinned)
     fun clearInlineSuggestions() = strip.clearInlineSuggestions()
     fun notice(notice: StripNotice?) = strip.notice(notice)
+    val shownNotice get() = strip.shownNotice
 
     override fun undoDictation(shown: Boolean) = strip.undo(shown)
     override fun toolsChanged() = strip.update()
