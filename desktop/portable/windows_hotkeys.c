@@ -45,7 +45,7 @@ static HHOOK keyboard_listener, mouse_listener;
 static HWND foreground_rearm_window;
 static DWORD foreground_rearm_at;
 static const WORD mouse_keys[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
-static bool mouse_only;
+static bool mouse_only, mouse_escape_owned;
 static WORD mouse_release_to_skip;
 static struct {
     DWORD sequence, modifiers;
@@ -145,7 +145,7 @@ static void begin_mouse_recording(DWORD sequence, DWORD pid) {
     HWND window = GetForegroundWindow();
     DWORD actual = 0;
     if (window) GetWindowThreadProcessId(window, &actual);
-    if (mouse_record.sequence || held || recording) {
+    if (mouse_record.sequence || mouse_escape_owned || held || recording) {
         report_mouse_shortcut(sequence, 0, MOUSE_BUSY);
     } else if (!pid || actual != pid) {
         report_mouse_shortcut(sequence, 0, MOUSE_FOCUS_LOST);
@@ -365,14 +365,20 @@ static bool picker_keyboard(DWORD key, bool down) {
 static LRESULT CALLBACK keyboard_hook(int code, WPARAM event, LPARAM payload) {
     if (code != HC_ACTION) return CallNextHookEx(NULL, code, event, payload);
     last_hook_event = GetTickCount();
+    last_rearm = 0;
     rearm_delay = HOOK_SILENCE_MS;
     const KBDLLHOOKSTRUCT *key = (const KBDLLHOOKSTRUCT *)payload;
     bool down = event == WM_KEYDOWN || event == WM_SYSKEYDOWN;
-    if (mouse_record.sequence || mouse_only) {
-        if (mouse_record.sequence && down && key->vkCode == VK_ESCAPE && !(key->flags & LLKHF_INJECTED))
-            finish_mouse_recording(0, MOUSE_CANCELLED);
-        return CallNextHookEx(NULL, code, event, payload);
+    if (key->vkCode == VK_ESCAPE && !(key->flags & LLKHF_INJECTED)
+        && (mouse_escape_owned || (mouse_record.sequence && down))) {
+        // The temporary helper exits on its result. Hold it through the key-up
+        // so the rest of the Escape press never reaches the workspace.
+        mouse_escape_owned = down;
+        if (!down && mouse_record.sequence) finish_mouse_recording(0, MOUSE_CANCELLED);
+        return 1;
     }
+    if (mouse_record.sequence || mouse_only)
+        return CallNextHookEx(NULL, code, event, payload);
     if (key->flags & LLKHF_INJECTED) {
         if (down && !modifier_key(key->vkCode) && key->dwExtraInfo != JARO_DICTATION_INPUT) {
             input_activity();
@@ -487,7 +493,7 @@ static LRESULT CALLBACK mouse_hook(int code, WPARAM event, LPARAM payload) {
             if (!down) return 1;
         }
         if (mouse_record.sequence || mouse_only) {
-            if (mouse_record.sequence && key && !(mouse->flags & LLMHF_INJECTED)
+            if (mouse_record.sequence && !mouse_escape_owned && key && !(mouse->flags & LLMHF_INJECTED)
                 && record_mouse_button(key, down, mouse->pt)) return 1;
             return CallNextHookEx(NULL, code, event, payload);
         }
@@ -722,8 +728,9 @@ static void check_foreground_rearm(DWORD now) {
 }
 
 static bool should_rearm(DWORD now, DWORD session_input) {
+    // Recent session input is newer than a silent hook by these unsigned elapsed times,
+    // even when their timestamps are more than half a tick-count cycle apart.
     return now - session_input <= WATCHDOG_MS && now - last_hook_event >= HOOK_SILENCE_MS
-        && (int32_t)(session_input - last_hook_event) > 0
         && (!last_rearm || now - last_rearm >= rearm_delay);
 }
 
@@ -744,6 +751,12 @@ static void check_input_hooks(HHOOK *keyboard, HHOOK *mouse, DWORD now) {
         }
         for (size_t i = 0; i < sizeof(triggers) / sizeof(*triggers); ++i)
             if (triggers[i].key && !key_down(triggers[i].key)) triggers[i].down = triggers[i].owned = false;
+        if (mouse_record.button && !key_down(mouse_record.button)) mouse_record.button = 0;
+        if (mouse_release_to_skip && !key_down(mouse_release_to_skip)) mouse_release_to_skip = 0;
+        if (mouse_escape_owned && !key_down(VK_ESCAPE)) {
+            mouse_escape_owned = false;
+            if (mouse_record.sequence) finish_mouse_recording(0, MOUSE_CANCELLED);
+        }
         if (!key_down(VK_ESCAPE)) escape_owned = false;
         if (!key_down('V')) recovery_key_down = false;
         for (size_t key = 0; key < sizeof(picker_keys) / sizeof(*picker_keys); ++key)

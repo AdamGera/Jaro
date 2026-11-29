@@ -175,6 +175,12 @@ int main(void) {
     last_hook_event = UINT32_MAX - 2500;
     last_rearm = 0;
     assert(should_rearm(600, 570));
+    last_hook_event = 1000;
+    assert(should_rearm(0x80002000, 0x80001f00));
+    last_rearm = 10000;
+    rearm_delay = MAX_REARM_MS;
+    keyboard_hook(HC_ACTION, WM_KEYUP, (LPARAM)&escape);
+    assert(!last_rearm && rearm_delay == HOOK_SILENCE_MS);
     puts("The watchdog backs off, replaces both hooks, and preserves the working pair when replacement fails.");
 
     keyboard_listener = keyboard;
@@ -385,6 +391,50 @@ int main(void) {
     assert(mouse_hook(HC_ACTION, WM_LBUTTONDOWN, (LPARAM)&pointer) == 0);
     assert(PeekMessageW(&message, NULL, EVENT_RECORDED_MOUSE, EVENT_RECORDED_MOUSE, PM_REMOVE));
     assert(message.wParam == 13 && !LOWORD(message.lParam) && HIWORD(message.lParam) == MOUSE_OUTSIDE);
-    puts("Mouse recording ignores its opening click, captures modifiers at press, and releases cleanly when focus moves.");
+
+    pointer_window = frontend.window;
+    begin_mouse_recording(14, frontend.process);
+    poll_mouse_recording();
+    assert(mouse_hook(HC_ACTION, WM_XBUTTONDOWN, (LPARAM)&auxiliary) == 1);
+    last_hook_event = 1000;
+    last_rearm = 0;
+    session_input = 4800;
+    check_input_hooks(&keyboard, &mouse, 5000);
+    assert(mouse_record.sequence == 14 && !mouse_record.button);
+    assert(!PeekMessageW(&message, NULL, EVENT_RECORDED_MOUSE, EVENT_RECORDED_MOUSE, PM_REMOVE));
+    assert(mouse_hook(HC_ACTION, WM_LBUTTONDOWN, (LPARAM)&pointer) == 1);
+    assert(mouse_hook(HC_ACTION, WM_LBUTTONUP, (LPARAM)&pointer) == 1);
+    assert(PeekMessageW(&message, NULL, EVENT_RECORDED_MOUSE, EVENT_RECORDED_MOUSE, PM_REMOVE));
+    assert(message.wParam == 14 && LOWORD(message.lParam) == VK_LBUTTON);
+
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        mouse_only = attempt != 0;
+        begin_mouse_recording(15 + attempt, frontend.process);
+        poll_mouse_recording();
+        escape.flags = LLKHF_INJECTED;
+        assert(keyboard_hook(HC_ACTION, WM_KEYDOWN, (LPARAM)&escape) == 0);
+        assert(mouse_record.sequence == 15 + attempt);
+        escape.flags = 0;
+        assert(keyboard_hook(HC_ACTION, WM_KEYDOWN, (LPARAM)&escape) == 1);
+        assert(mouse_record.sequence == 15 + attempt && mouse_escape_owned);
+        assert(keyboard_hook(HC_ACTION, WM_KEYDOWN, (LPARAM)&escape) == 1);
+        assert(!PeekMessageW(&message, NULL, EVENT_RECORDED_MOUSE, EVENT_RECORDED_MOUSE, PM_REMOVE));
+        assert(keyboard_hook(HC_ACTION, WM_KEYUP, (LPARAM)&escape) == 1);
+        assert(!mouse_record.sequence && !mouse_escape_owned);
+        assert(PeekMessageW(&message, NULL, EVENT_RECORDED_MOUSE, EVENT_RECORDED_MOUSE, PM_REMOVE));
+        assert(message.wParam == 15 + attempt && !LOWORD(message.lParam) && HIWORD(message.lParam) == MOUSE_CANCELLED);
+        assert(!PeekMessageW(&message, NULL, EVENT_RECORDED_MOUSE, EVENT_RECORDED_MOUSE, PM_REMOVE));
+    }
+    begin_mouse_recording(17, frontend.process);
+    poll_mouse_recording();
+    assert(keyboard_hook(HC_ACTION, WM_KEYDOWN, (LPARAM)&escape) == 1);
+    last_hook_event = 1000;
+    last_rearm = 0;
+    session_input = 4800;
+    check_input_hooks(&keyboard, &mouse, 5000);
+    assert(!mouse_record.sequence && !mouse_escape_owned);
+    assert(PeekMessageW(&message, NULL, EVENT_RECORDED_MOUSE, EVENT_RECORDED_MOUSE, PM_REMOVE));
+    assert(message.wParam == 17 && !LOWORD(message.lParam) && HIWORD(message.lParam) == MOUSE_CANCELLED);
+    puts("Mouse recording recovers lost releases and consumes Escape until cancellation completes.");
     return 0;
 }
