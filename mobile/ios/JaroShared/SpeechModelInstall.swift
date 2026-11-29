@@ -296,15 +296,14 @@ nonisolated enum StallWatch {
                             last = now
                             since = tick
                         } else if tick - since >= limit {
-                            work.cancel()
-                            outcome.finish(.failure(Stalled()))
+                            outcome.cancel(with: Stalled())
                             return
                         }
                     }
                 }
             }
         } onCancel: {
-            outcome.cancel()
+            outcome.cancel(with: CancellationError())
         }
     }
 }
@@ -353,10 +352,11 @@ private nonisolated final class StallOutcome<T: Sendable>: @unchecked Sendable {
         target?.resume(with: result)
     }
 
-    func cancel() {
+    func cancel(with error: Error) {
+        // Reserve the result before cancellation can make the worker report its own error.
+        finish(.failure(error))
         let running = lock.withLock { work }
         running?.cancel()
-        finish(.failure(CancellationError()))
     }
 }
 
