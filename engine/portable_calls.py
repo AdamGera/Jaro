@@ -561,7 +561,7 @@ class CallWatcher:
             self.offer = None
             self.pages.clear()
             if self.active:
-                self.active.stop_at = self.active.missing = None
+                # A fresh audio sample below confirms or clears an existing absence.
                 self.active.changed_room = ""
         pages = pages if binaries is not None and pages else {}
         calls = self.identify(present, pages, now) if detecting else []

@@ -308,6 +308,40 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
         await self.observe({"slack"})
         self.start.assert_not_called()
 
+    async def test_call_absence_and_stop_deadline_survive_gaps_between_checks(self):
+        self.settings(auto_stop=True, zoom="auto")
+        await self.observe({"zoom"}, 3)
+        key = self.watch.active.id
+        await self.observe(set())
+        self.time += 20
+        await self.observe(set())
+        self.assertEqual(self.watch.active.stop_at, self.time + 30)
+        self.finish.assert_not_called()
+
+        self.time += 40
+        await self.observe(set())
+        self.finish.assert_awaited_once_with(key)
+        self.assertEqual(self.watch.status()["completed"], str(key))
+
+    async def test_returning_or_unreadable_call_audio_cancels_expired_stop(self):
+        for present, playback in (({"zoom"}, None), (set(), {"zoom"}), (None, set()), (set(), None)):
+            with self.subTest(present=present, playback=playback):
+                self.settings(auto_stop=True, zoom="auto")
+                self.watch = self.new_watcher()
+                await self.observe({"zoom"}, 3)
+                key = self.watch.active.id
+                await self.observe(set(), 4)
+                self.assertIsNotNone(self.watch.active.stop_at)
+
+                self.time += 40
+                await self.observe(present, playback=playback)
+                self.assertEqual(self.watch.active.id, key)
+                self.assertIsNone(self.watch.active.stop_at)
+                await self.observe(set())
+                self.assertIsNone(self.watch.active.stop_at)
+                self.finish.assert_not_called()
+                await self.saved(key)
+
     async def test_accepted_offer_waits_for_microphone_after_recording_starts(self):
         self.watch.settings({**self.watch.preferences, "enabled": True, "stopRequestedCalls": True})
         await self.observe({"Chrome.exe"}, 21)
@@ -630,6 +664,21 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
         await self.observe({"chrome"}, pages=third)
         self.assertNotEqual(self.watch.active.id, key)
         self.assertEqual(self.watch.active.call, third["chrome"])
+
+    async def test_room_change_requires_fresh_observations_after_a_gap(self):
+        self.settings(auto_stop=True, **{"google-meet": "auto"})
+        original = select_call("chrome", [BrowserPage(address="https://meet.google.com/abc-defg-hij")], True)
+        changed = select_call("chrome", [BrowserPage(address="https://meet.google.com/abc-defg-xyz")], True)
+        await self.observe({"chrome"}, 3, pages={"chrome": original})
+        await self.observe({"chrome"}, 5, pages={"chrome": changed})
+        self.assertEqual(current_control(self.watch).mode, "switching")
+
+        self.time += 40
+        await self.observe({"chrome"}, pages={"chrome": changed})
+        self.assertIsNone(self.watch.active.stop_at)
+        self.finish.assert_not_called()
+        await self.observe({"chrome"}, 4, pages={"chrome": changed})
+        self.assertEqual(current_control(self.watch).mode, "switching")
 
     async def test_chromium_room_hint_can_end_but_cannot_start_automatic_recording(self):
         self.settings(auto_stop=True, **{"google-meet": "auto"})
