@@ -7,8 +7,10 @@ private struct SyntheticSystemFallback: MeetingSystemAudioConnection {
     let openedAt = hostSeconds()
     let packets: Task<Void, Never>?
     var onStop: (() -> Void)?
+    var failsAfter: Double? = nil
 
     var readiness: MeetingSystemAudioReadiness {
+        if let failsAfter, hostSeconds() - openedAt >= failsAfter { return .failed }
         if packets != nil { return .ready }
         return hostSeconds() - openedAt < 0.4 ? .waiting : .failed
     }
@@ -23,23 +25,27 @@ private struct SyntheticSystemFallback: MeetingSystemAudioConnection {
 func startSyntheticInput(_ recorder: Recorder, input: InputDevice? = nil, usingDefault: Bool? = nil,
                          preRoll: [MicrophonePacket] = [], preRollLimit: Double = 0.45, includeMicrophone: Bool = true,
                          receive: (([Float], Double) -> Void)? = nil) throws {
-    if let name = ProcessInfo.processInfo.environment["JARD_TEST_DENIED_SOURCE"], let source = Source(rawValue: name) {
-        throw RecordingPermissionError(source: source)
-    }
+    let denied = ProcessInfo.processInfo.environment["JARD_TEST_DENIED_SOURCE"].flatMap(Source.init(rawValue:))
+    let microphoneDenied = denied == .mic && recorder.canStartWithoutMicrophone
+    if let denied, !microphoneDenied { throw RecordingPermissionError(source: denied) }
     if ProcessInfo.processInfo.environment["JARD_TEST_START_DELAY"] == "1" {
         Thread.sleep(forTimeInterval: 0.25)
     }
     if ProcessInfo.processInfo.environment["JARD_TEST_OPEN_FAILURE"] == "1" {
         throw MicrophoneOpenError("The fixture microphone could not open.")
     }
-    try recorder.beginWriting(input: input, usingDefault: usingDefault, from: preRoll.first?.time, preRollLimit: preRollLimit)
+    try recorder.beginWriting(input: microphoneDenied ? .unavailable : input, usingDefault: usingDefault,
+                             from: preRoll.first?.time, preRollLimit: preRollLimit, microphonePermissionDenied: microphoneDenied)
+    if recorder.skipSystemAudio { recorder.startSupervisedSystemAudio() }
     for packet in preRoll { recorder.enqueue(packet.samples, at: packet.time, from: .mic) }
     let start = CMClockGetTime(CMClockGetHostTimeClock()).seconds
     let fail = ProcessInfo.processInfo.environment["JARD_TEST_INPUT_LOSS"] == "1"
     let handoff = ProcessInfo.processInfo.environment["JARD_TEST_MIC_HANDOFF"] == "1"
     let systemRestart = ProcessInfo.processInfo.environment["JARD_TEST_SYSTEM_RESTART"] == "1"
     let latePackets = ProcessInfo.processInfo.environment["JARD_TEST_LATE_PACKETS"] == "1"
+    let micGap = ProcessInfo.processInfo.environment["JARD_TEST_SESSION_MIC_GAP"] == "1"
     let fallback = ProcessInfo.processInfo.environment["JARD_TEST_SYSTEM_FALLBACK"]
+    let systemStart = ProcessInfo.processInfo.environment["JARD_TEST_SYSTEM_START_PACKET"].flatMap(Int.init) ?? 0
     let initialSystem = UUID(), restartedSystem = UUID()
     let interruption = ProcessInfo.processInfo.environment["JARD_TEST_INTERRUPTION"]
     let speechEnd = ProcessInfo.processInfo.environment["JARD_TEST_SPEECH_FRAMES"].flatMap(Int.init)
@@ -49,7 +55,8 @@ func startSyntheticInput(_ recorder: Recorder, input: InputDevice? = nil, usingD
     let constant = [Float](repeating: 0.25, count: 960)
     if let fallback {
         var firstTap = true
-        recorder.startMeetingSystemAudio(open: { backend, _, forward in
+        var firstScreen = true
+        recorder.startSupervisedSystemAudio(open: { backend, _, _, forward in
             if fallback == "denied" {
                 if backend == .tap { throw CaptureError("Fixture audio tap is unavailable.") }
                 throw NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userDeclined.rawValue)
@@ -66,8 +73,11 @@ func startSyntheticInput(_ recorder: Recorder, input: InputDevice? = nil, usingD
                 }
                 if !recovering { return SyntheticSystemFallback(packets: nil) }
             }
+            let fails = fallback == "session-restart" && firstScreen
+            firstScreen = false
+            let level: Float = fallback == "session-restart" && !fails ? 0.375 : 0.5
             let packets = Task {
-                let samples = [Float](repeating: 0.5, count: 960)
+                let samples = [Float](repeating: level, count: 960)
                 var timestamp = hostSeconds()
                 while !Task.isCancelled {
                     forward(samples, timestamp)
@@ -75,7 +85,7 @@ func startSyntheticInput(_ recorder: Recorder, input: InputDevice? = nil, usingD
                     try? await Task.sleep(for: .seconds(max(0, timestamp - hostSeconds())))
                 }
             }
-            return SyntheticSystemFallback(packets: packets)
+            return SyntheticSystemFallback(packets: packets, failsAfter: fails ? 0.55 : nil)
         }, openTimeout: .milliseconds(400))
     }
     Task.detached {
@@ -94,7 +104,7 @@ func startSyntheticInput(_ recorder: Recorder, input: InputDevice? = nil, usingD
                     recorder.enqueue(quiet, at: start + Double(late) * 0.02, from: source)
                 }
             }
-            if recorder.mode != .system && includeMicrophone {
+            if recorder.mode != .system && includeMicrophone && !microphoneDenied && (!micGap || i < 20 || i >= 300) {
                 let samples = speechEnd.map { (speechStart..<max(speechStart, $0)).contains(i) ? speech : quiet } ?? constant
                 if handoff {
                     if i == 0 { recorder.simulateMicrophoneHandoff(to: 1) }
@@ -111,7 +121,7 @@ func startSyntheticInput(_ recorder: Recorder, input: InputDevice? = nil, usingD
                 } else if let receive { receive(samples, timestamp) }
                 else { recorder.enqueue(samples, at: timestamp, from: .mic) }
             }
-            if recorder.mode != .mic && fallback == nil {
+            if recorder.mode != .mic && !recorder.skipSystemAudio && fallback == nil && i >= systemStart {
                 if systemRestart {
                     if i < 20 || i >= 25 {
                         let systemLevel: Float = i < 20 ? 0.5 : 0.375

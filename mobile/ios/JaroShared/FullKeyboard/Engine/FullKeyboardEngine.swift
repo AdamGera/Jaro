@@ -167,6 +167,7 @@ final class FullKeyboardEngine {
     /// on its language's preferred accent (`AccentCatalog.primaryVariant`, Spanish "o" → "ó"),
     /// so letting go types it; sliding into another cell still picks that one.
     var quickAccentsEnabled = false
+    var keyFlicksEnabled = true
     /// Whether the keys have the number row's band: its switch is on and this is an iPhone (the
     /// iPad keeps Apple's rows; `KeyboardMetrics.for`).
     var hasNumberRow: Bool { showsNumberRow && pad == nil }
@@ -501,7 +502,7 @@ final class FullKeyboardEngine {
                 activeAccentMenu = nil
                 activeAccentTouchID = nil
             } else {
-                commitCharacter(touch.key, at: touch.startPoint, down: touch.downPoint)
+                commitHeldCharacter(touch)
             }
             touch.committed = true
             touches[other] = touch
@@ -544,7 +545,7 @@ final class FullKeyboardEngine {
     func openAccentMenuIfEligible(forTouch id: Int) -> Bool {
         guard activeAccentMenu == nil,
               let touch = touches[id],
-              !touch.committed,
+              !touch.committed, !touch.isFlick,
               let base = touch.key.character.map(heldBase) else { return false }
         let dx = touch.point.x - touch.startPoint.x
         let dy = touch.point.y - touch.startPoint.y
@@ -625,6 +626,7 @@ final class FullKeyboardEngine {
     func touchMoved(id: Int, to point: CGPoint, time: TimeInterval? = nil) {
         if moveTwoThumbSelection(id: id, to: point, time: time) { return }
         guard var touch = touches[id] else { return }
+        let previousPoint = touch.point
         touch.point = point
 
         // 1. Active long-press accent picker: horizontal drag selects the alternate character.
@@ -663,6 +665,14 @@ final class FullKeyboardEngine {
             return
         }
 
+        if touch.isFlick || startsFlick(touch, toward: point) {
+            let wasShowingAlternate = touch.isFlick && reachesFlickAlternate(touch, at: previousPoint)
+            touch.isFlick = true
+            touches[id] = touch
+            if wasShowingAlternate != reachesFlickAlternate(touch, at: point) { onChange?() }
+            return
+        }
+
         // 4. Sliding across character keys updates the active key and re-anchors the hold timer.
         // A letter the next-letter odds claimed keeps the touch while it stays within reach.
         if touch.key.character != nil, !touch.committed,
@@ -670,6 +680,7 @@ final class FullKeyboardEngine {
            !(touch.claimed && Self.distance(from: point, to: touch.key.hitFrame) < letterReach) {
             touch.claimed = false
             touch.key = under
+            touch.hasSlid = true
             touch.startPoint = point
             touches[id] = touch
             onChange?()
@@ -737,7 +748,8 @@ final class FullKeyboardEngine {
         switch touch.key.kind {
         case .character:
             if !touch.committed {
-                commitCharacter(touch.key, at: touch.startPoint, down: touch.downPoint)
+                touch.isFlick = touch.isFlick || startsFlick(touch, toward: point)
+                commitHeldCharacter(touch)
             }
         case .shift:
             // Hold shift, slide to a letter, let go: a capital, as on Apple's keyboard.
@@ -934,9 +946,39 @@ final class FullKeyboardEngine {
 
     // MARK: - Typing
 
+    func claimsFlick(id: Int, toward point: CGPoint) -> Bool {
+        guard let touch = touches[id], !touch.committed, activeAccentTouchID != id else { return false }
+        return touch.isFlick || startsFlick(touch, toward: point)
+    }
+
+    func showsFlickAlternate(for key: KeyboardKey) -> Bool {
+        touches.values.contains { touch in
+            !touch.committed && touch.key.kind == key.kind && touch.isFlick && reachesFlickAlternate(touch, at: touch.point)
+        }
+    }
+
+    private func startsFlick(_ touch: ActiveTouch, toward point: CGPoint) -> Bool {
+        guard keyFlicksEnabled, !touch.committed, !touch.hasSlid, touch.key.flick != nil else { return false }
+        let dy = point.y - touch.startPoint.y
+        return dy > 6 && dy > abs(point.x - touch.startPoint.x)
+    }
+
+    private func reachesFlickAlternate(_ touch: ActiveTouch, at point: CGPoint) -> Bool {
+        let dy = point.y - touch.startPoint.y
+        return dy >= 18 && dy > abs(point.x - touch.startPoint.x)
+    }
+
+    private func commitHeldCharacter(_ touch: ActiveTouch) {
+        if touch.isFlick, reachesFlickAlternate(touch, at: touch.point), let flick = touch.key.flick {
+            commitCharacter(touch.key, at: touch.startPoint, flick: flick)
+        } else {
+            commitCharacter(touch.key, at: touch.startPoint, down: touch.downPoint)
+        }
+    }
+
     /// `down`: where a tap's finger went down, for Adaptive touch (nil for a slide from shift).
-    private func commitCharacter(_ key: KeyboardKey, at point: CGPoint, down: CGPoint? = nil) {
-        guard let character = key.character else { return }
+    private func commitCharacter(_ key: KeyboardKey, at point: CGPoint, down: CGPoint? = nil, flick: String? = nil) {
+        guard let character = flick ?? key.character else { return }
         if typeHangul(character) {
             shift.didTypeOneShot()
             return
@@ -945,14 +987,14 @@ final class FullKeyboardEngine {
         // The Dvorak punctuation keys' symbols follow a shift you pressed, or caps lock, not
         // auto-capitalization; the docked iPad's two-symbol keys have always followed both.
         let shifted = layout.metrics.pad?.isDocked == true || shift.isUserShift ? key.shifted : nil
-        var text = layerState.layer == .letters && shift.isUppercase ? shifted ?? character.uppercased() : character
+        var text = flick == nil && layerState.layer == .letters && shift.isUppercase ? shifted ?? character.uppercased() : character
         if layerState.layer == .letters {
             shift.didType()
         }
         if layerState.layer == .letters, typeLayoutRules(&text) { return }
         if typeEmojiShortcode(text) { return }
         if dropsSuggestionSpace(before: text) || !correctWord(endingWith: text) {
-            insert(text, source: "key", at: point)
+            insert(text, source: flick == nil ? "key" : "flick", at: point)
         }
         if let down, layerState.layer == .letters, character.first?.isLetter == true {
             adaptiveLearning?.typed(character, down: down, slid: pointOnKeys(down) != point)
@@ -1360,6 +1402,7 @@ final class FullKeyboardEngine {
         let space = SwipeTyping.needsSpace(before: before)
         let capital = swipeCapital
         let word = swipeCased(first, capital: capital)
+        let alternatives = swipeAlternatives(readings, capital: capital)
         let inserted = (space ? " " : "") + word
         if space { learning?.didFinish(word: AutocorrectEngine.currentToken(in: before), language: autocorrect.language.rawValue) }
         tokenTaps.removeAll()
@@ -1380,7 +1423,7 @@ final class FullKeyboardEngine {
             word: word,
             before: (before ?? "") + SmartPunctuation.plain(rendered),
             after: target.documentContextAfterInput,
-            alternatives: swipeAlternatives(readings, capital: capital)
+            alternatives: alternatives
         )
         logState("typed")
         didEdit()

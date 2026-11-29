@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <wchar.h>
+#include <wctype.h>
 
 enum { OFFER, OFFER_OPTIONS, RECORDING, AUTOMATIC, ENDING, SWITCHING, SAVING, SCREEN,
        ANNOTATION_SEND, ANNOTATION_UNDO, ANNOTATION_RESULT };
@@ -16,6 +17,7 @@ static ULONGLONG started;
 static UINT dpi = 96;
 static HFONT title_font, body_font;
 static BOOL allow_always;
+static BOOL allow_pen;
 static BOOL annotation_held;
 static ULONGLONG annotation_remaining;
 static ULONGLONG annotation_changed;
@@ -165,6 +167,8 @@ static LRESULT CALLBACK panel(HWND window, UINT message, WPARAM w, LPARAM l) {
             if (LOWORD(w) == 1 && allow_always) result = "always";
             else if (LOWORD(w) == 2) result = "never";
             else if (LOWORD(w) == 3) result = "back";
+        } else if (mode == SCREEN && LOWORD(w) == 2 && allow_pen) {
+            if (!announce("pen\n")) DestroyWindow(window);
         } else if (mode == ANNOTATION_SEND && LOWORD(w) == 1) {
             result = "cancel";
         } else if (mode == ANNOTATION_UNDO && LOWORD(w) == 1) {
@@ -214,8 +218,26 @@ static BOOL announce(const char *message) {
     return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), message, size, &count, NULL) && count == size;
 }
 
+static HMONITOR screen_monitor(const wchar_t *target) {
+    wchar_t *end;
+    errno = 0;
+    unsigned long long handle = wcstoull(target, &end, 16);
+    if (!iswxdigit(*target) || errno || !handle || handle > UINTPTR_MAX) return NULL;
+    if (!*end) return (HMONITOR)(uintptr_t)handle;
+    if (*end != L':' || !iswdigit(end[1])) return NULL;
+    unsigned long expected = wcstoul(end + 1, &end, 10);
+    if (errno || *end) return NULL;
+    if (!expected) return (HMONITOR)(uintptr_t)handle;
+
+    HWND window = (HWND)(uintptr_t)handle;
+    DWORD process = 0;
+    if (!GetWindowThreadProcessId(window, &process) || process != expected ||
+        !IsWindowVisible(window) || IsIconic(window) || GetAncestor(window, GA_ROOT) != window) return NULL;
+    return MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+}
+
 int wmain(int argc, wchar_t **argv) {
-    if (argc != 4 && argc != 5) return 2;
+    if (argc < 4 || argc > 6) return 2;
     const wchar_t *const modes[] = {L"offer", L"offer-options", L"recording", L"automatic", L"ending", L"switching",
         L"saving", L"screen", L"annotation-send", L"annotation-undo", L"annotation-result"};
     while (mode < (int)ARRAYSIZE(modes) && wcscmp(modes[mode], argv[1])) mode++;
@@ -223,21 +245,16 @@ int wmain(int argc, wchar_t **argv) {
     long parsed = wcstol(argv[3], &end, 10);
     if (mode == (int)ARRAYSIZE(modes) || end == argv[3] || *end || parsed < 0 || parsed > 86400) return 2;
     allow_always = argc == 5 && mode == OFFER_OPTIONS && !wcscmp(argv[4], L"always");
-    if ((mode == SCREEN && argc != 5) || (argc == 5 && !allow_always && mode != SCREEN)) return 2;
+    allow_pen = argc == 6 && mode == SCREEN && !wcscmp(argv[5], L"pen");
+    if ((mode == SCREEN && argc < 5) || (argc == 5 && !allow_always && mode != SCREEN) ||
+        (argc == 6 && !allow_pen)) return 2;
     provider = argv[2];
     seconds = (int)parsed;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    HMONITOR monitor;
-    if (mode == SCREEN) {
-        errno = 0;
-        unsigned long long handle = wcstoull(argv[4], &end, 16);
-        if (errno || !handle || *end) return 2;
-        monitor = (HMONITOR)(uintptr_t)handle;
-    } else {
-        monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
-    }
+    HMONITOR monitor = mode == SCREEN ? screen_monitor(argv[4]) :
+        MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO screen = {.cbSize = sizeof(screen)};
-    if (!GetMonitorInfoW(monitor, &screen)) return 3;
+    if (!monitor || !GetMonitorInfoW(monitor, &screen)) return 3;
     UINT vertical_dpi;
     if (GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpi, &vertical_dpi) != S_OK) dpi = 96;
     HINSTANCE instance = GetModuleHandleW(NULL);
@@ -272,6 +289,8 @@ int wmain(int argc, wchar_t **argv) {
     case ANNOTATION_RESULT: controls = TRUE; break;
     case ANNOTATION_SEND: controls = button(window, instance, L"Cancel send", 1, 204, 109); break;
     case ANNOTATION_UNDO: controls = button(window, instance, L"Undo send", 1, 204, 109); break;
+    case SCREEN: controls = button(window, instance, L"Stop & Save", 1, 204, 109) &&
+                            (!allow_pen || button(window, instance, L"Toggle pen", 2, 96, 100)); break;
     default: controls = button(window, instance, L"Stop & Save", 1, 204, 109); break;
     }
     if (!controls) return 3;

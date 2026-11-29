@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { copyFetchedText } from "./clipboard"
 import type { DesktopBridge, DesktopMeeting, DesktopMeetingAction } from "@/desktop"
 
 export function meetingAudioWarning(meeting?: DesktopMeeting) {
@@ -17,22 +18,7 @@ export async function copySavedMeetingTranscript(id: string, native?: DesktopBri
     await native.request("copyMeetingTranscript", { id })
     return
   }
-  async function readText() {
-    const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/transcript-clipboard`, { cache: "no-store" })
-    if (!response.ok) {
-      const body = await response.json().catch(() => null)
-      throw new Error(typeof body?.detail === "string" ? body.detail : "Could not copy the meeting transcript.")
-    }
-    return response.text()
-  }
-  if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
-    // WebKit requires the clipboard operation to start during the click.
-    const contents = readText().then(text => new Blob([text], { type: "text/plain" }))
-    contents.catch(() => {})
-    await navigator.clipboard.write([new ClipboardItem({ "text/plain": contents })])
-  } else {
-    await navigator.clipboard.writeText(await readText())
-  }
+  await copyFetchedText(`/api/sessions/${encodeURIComponent(id)}/transcript-clipboard`, "Could not copy the meeting transcript.")
 }
 
 export function meetingTimeFormat(locale: string, weekday?: "short") {

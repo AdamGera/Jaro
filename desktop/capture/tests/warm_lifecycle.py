@@ -288,7 +288,7 @@ def exercise_shared_meeting(binary):
 
 
 def exercise_shared_session(binary):
-    for mode in ("mic", "both"):
+    for mode, skip_system in (("mic", False), ("both", False), ("both", True)):
         with tempfile.TemporaryDirectory(prefix=f"jaro-shared-session-{mode}-") as folder:
             root = Path(folder)
             helper = subprocess.Popen([binary, "warm"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -312,8 +312,16 @@ def exercise_shared_session(binary):
                 wait_for("warmAvailability")
                 session_id = str(uuid4())
                 session_path = root / f"session-{mode}.wav"
-                send({"meeting": session_id, "start": str(session_path), "mode": mode, "retainSources": False})
+                tracks = [Path(f"{session_path}.{source}.wav") for source in ("mic", "system")]
+                if mode == "both":
+                    for track in tracks:
+                        track.touch()
+                send({"meeting": session_id, "start": str(session_path), "mode": mode, "retainSources": False,
+                      "saveSourceTracks": mode == "both", "skipSystemAudio": skip_system})
                 assert wait_for("started", session_id)["microphone"] == "Fixture system microphone"
+                if skip_system:
+                    denied = wait_for("meetingSystemAudio", session_id)
+                    assert not denied["available"] and denied["permissionDenied"], denied
                 dictation_path = root / "dictation.wav"
                 send({"start": str(dictation_path), "preRoll": False})
                 assert wait_for("started")["microphone"] == "Fixture system microphone"
@@ -325,10 +333,17 @@ def exercise_shared_session(binary):
                 send({"meeting": session_id, "command": "stop"})
                 wait_for("finished", session_id)
                 wait_for("takeEnded", session_id)
-                assert not (root / (session_path.name + ".mic.wav")).exists()
-                assert not (root / (session_path.name + ".system.wav")).exists()
                 with wave.open(str(session_path), "rb") as audio:
-                    assert audio.getnframes() > 15_000
+                    frames = audio.getnframes()
+                    assert frames > 15_000
+                if mode == "both":
+                    for source, track in zip(("mic", "system"), tracks):
+                        with wave.open(str(track), "rb") as audio:
+                            assert audio.getnframes() == frames
+                            assert (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) == (48000, 1, 2)
+                            assert any(audio.readframes(frames)) == (source == "mic" or not skip_system)
+                else:
+                    assert all(not track.exists() for track in tracks)
                 with wave.open(str(dictation_path), "rb") as audio:
                     assert audio.getnframes() > 8_000
                 helper.stdin.close()
@@ -337,7 +352,7 @@ def exercise_shared_session(binary):
                 if helper.poll() is None:
                     helper.kill()
                     helper.wait()
-    print("Shared mic and both sessions ran on the warm microphone alongside dictation without creating extra source tracks.")
+    print("Shared Sessions ran alongside dictation with separate source tracks for combined capture.")
 
 
 def exercise_standalone_meeting(binary):

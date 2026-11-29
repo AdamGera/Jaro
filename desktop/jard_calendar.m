@@ -104,6 +104,25 @@ BOOL JardCalendarMatchesCall(JardCalendarMeeting *meeting, JardCall *call) {
     return [scheduled.identity isEqual:call.identity];
 }
 
+JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *meetings, JardCall *call, NSDate *now) {
+    JardCalendarMeeting *best = nil;
+    NSInteger priority = -1;
+    for (JardCalendarMeeting *event in meetings) {
+        NSTimeInterval untilStart = [event.start timeIntervalSinceDate:now];
+        if (untilStart > 15 * 60 || [event.end compare:now] != NSOrderedDescending) continue;
+        BOOL linkedCall = call && event.provider;
+        if (linkedCall && !JardCalendarMatchesCall(event, call)) continue;
+        NSInteger rank = (linkedCall ? 2 : 0) + (untilStart <= 0 ? 1 : 0);
+        if (rank > priority) {
+            best = event;
+            priority = rank;
+        } else if (rank == priority) {
+            best = nil;
+        }
+    }
+    return best;
+}
+
 @interface JardCalendar ()
 @property(nonatomic, copy) void (^changed)(void);
 @property(nonatomic, strong) dispatch_queue_t reader;

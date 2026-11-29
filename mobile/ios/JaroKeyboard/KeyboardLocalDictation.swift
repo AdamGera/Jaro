@@ -772,8 +772,8 @@ final class KeyboardLocalDictation {
         switch session {
         case .armed(.capturing(var state)), .active(var state):
             state.resources.discard()
-        case .transcribing(_, _, let task):
-            task?.cancel()
+        case .transcribing(let job, _, let task):
+            cancelTranscription(job: job, task: task)
         default:
             break
         }
@@ -916,9 +916,9 @@ final class KeyboardLocalDictation {
                 stopAndListenWhileIdleIfOwned()
                 fail(UserFacingError.Context.microphone.fallback, detail: "capture timed out before first audio")
             }
-        case .transcribing(_, let startedAt, let task) where KeyboardJobWatchdog.isStalled(.transcribing, lastProgress: startedAt, now: now):
+        case .transcribing(let job, let startedAt, let task) where KeyboardJobWatchdog.isStalled(.transcribing, lastProgress: startedAt, now: now):
             KeyboardProbeLog.shared.write("transcription stuck for \(Int(now - startedAt)) s: giving up")
-            task?.cancel()
+            cancelTranscription(job: job, task: task)
             setSession(.idle)
         case .idle:
             recoverLeftRecording(now: now)
@@ -929,6 +929,15 @@ final class KeyboardLocalDictation {
 
     /// A recording an earlier keyboard closed during and never transcribed (iOS ended it while
     /// the screen was locked): transcribe it now and hold its text, as that keyboard would have.
+    private func cancelTranscription(job: Job, task: Task<Void, Never>?) {
+        task?.cancel()
+        KeyboardInterruptedRecording.clear(jobID: job.id)
+        if let recording = job.recording {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(recording.fileName)
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
     private func recoverLeftRecording(now: TimeInterval) {
         guard #available(iOS 26.0, *), let record = KeyboardInterruptedRecording.load(),
               !Self.transcribingJobs.contains(record.jobID) else { return }
@@ -1058,12 +1067,18 @@ final class KeyboardLocalDictation {
         let hints = preferences.recognitionHints
         Self.transcribingJobs.insert(job.id)
         let task = Task { [weak self] in
-            defer { Self.transcribingJobs.remove(job.id) }
+            defer {
+                Self.transcribingJobs.remove(job.id)
+                // Formatting can suspend after recognition. Keep the WAV until it can
+                // no longer be needed by keyboardWillHide and interrupted recovery.
+                if !job.interrupted || !Task.isCancelled {
+                    try? FileManager.default.removeItem(at: url)
+                    if job.interrupted { KeyboardInterruptedRecording.clear(jobID: job.id) }
+                }
+            }
             let started = Date()
             do {
                 let (heard, language, engine) = try await KeyboardTranscription.transcribe(url, hints: hints, audioSeconds: seconds)
-                // A recording left for the next keyboard stays until its text is held.
-                if !job.interrupted { try? FileManager.default.removeItem(at: url) }
                 let locale = language.identifier
                 // The app's steps (but Apple Intelligence's cleanup), snapshotted at capture start.
                 let pipeline = DictationPipeline(preferences: preferences, language: locale)
@@ -1083,8 +1098,6 @@ final class KeyboardLocalDictation {
                     if !text.isEmpty {
                         Self.hold(resultID: resultID, text: text, heard: learnable, document: job.document, stoppedAfter: job.stoppedAfter)
                     }
-                    try? FileManager.default.removeItem(at: url)
-                    KeyboardInterruptedRecording.clear(jobID: job.id)
                     if let self, self.session.job === job {
                         self.setSession(.idle)
                     }
@@ -1117,11 +1130,6 @@ final class KeyboardLocalDictation {
                     )
                 ))
             } catch {
-                // Given up on with the keyboard gone, its recording waits for the next keyboard.
-                if !(job.interrupted && Task.isCancelled) {
-                    try? FileManager.default.removeItem(at: url)
-                    KeyboardInterruptedRecording.clear(jobID: job.id)
-                }
                 guard let self, !Task.isCancelled,
                       case .transcribing(let currentJob, _, _) = self.session, currentJob.id == jobID else { return }
                 if EmptyCapture.endsQuietly(error) {

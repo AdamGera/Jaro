@@ -24,12 +24,13 @@ static inline void capture_packet(CaptureTimeline *track, int64_t output_frame,
     // Device positions preserve continuity when adjacent QPC timestamps jitter.
     // Re-anchor on a reported discontinuity or a difference outside the jitter
     // budget. Both tracks still share the output clock.
-    if (track->has_packet && device_frame >= track->device_through) {
+    if (!discontinuity && track->has_packet && device_frame >= track->device_through) {
         uint64_t gap = device_frame - track->device_through;
         if (gap < QUEUE_FRAMES) {
             int64_t expected = track->through + (int64_t)gap;
             int64_t difference = first_frame - expected;
-            if (!timed || (!discontinuity && difference >= -TIMESTAMP_JITTER && difference <= TIMESTAMP_JITTER)) {
+            int64_t jitter = timed ? TIMESTAMP_JITTER : CAPTURE_RATE / 20;
+            if (expected + length > output_frame && difference >= -jitter && difference <= jitter) {
                 first_frame = expected;
             }
         }

@@ -132,6 +132,9 @@ internal class LetterFeedback(private val host: ViewGroup) {
                 "de" -> when (lower) {
                     'a' -> "aàáâæãåā"; 'o' -> "oôòóœøōõ"; 'u' -> "uûùúū"; else -> accents[lower]
                 }
+                KeyboardLetters.COMPACT_GERMAN -> when (lower) {
+                    'a' -> "aäàáâæãåā"; 'o' -> "oöôòóœøōõ"; 'u' -> "uüûùúū"; else -> accents[lower]
+                }
                 "pt" -> when (lower) {
                     'a' -> "aáãàâäåæª"; 'e' -> "eéêèęėēë"; 'i' -> "iíîìïįī"
                     'o' -> "oôóõòöœøōº"; 'u' -> "uúüùûū"; 'c' -> "cç"; 'n' -> "nñ"; else -> null
@@ -153,6 +156,9 @@ internal class LetterFeedback(private val host: ViewGroup) {
                   topRow: Boolean = false): List<String> {
             val accents = options(c, language)
             val first = digit?.toString() ?: (if (symbolsOnLetters) letterSymbol(c, topRow)?.toString() else null)
+            if (language == KeyboardLetters.COMPACT_GERMAN && c.lowercaseChar() in "aou") {
+                return listOf(accents[1]) + listOfNotNull(first) + accents.filterIndexed { index, _ -> index != 1 }
+            }
             return if (first == null) accents else listOf(first) + accents
         }
 

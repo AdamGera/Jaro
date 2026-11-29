@@ -289,12 +289,105 @@ class CliAndMcpTests(unittest.TestCase):
         # macOS-only commands exit cleanly with a clear error on Linux instead of crashing
         errors = io.StringIO()
         with patch.object(jardctl.sys, "platform", "linux"), \
-                patch("sys.argv", ["jardctl", "start"]), \
+                patch("sys.argv", ["jardctl", "window", "show"]), \
                 patch("sys.stderr", errors):
             with self.assertRaises(SystemExit) as failure:
                 jardctl.main()
         self.assertEqual(failure.exception.code, 2)
         self.assertIn("macOS", errors.getvalue())
+
+    def test_portable_start_uses_the_installed_launcher_and_an_authenticated_library(self):
+        launcher = self.root / "jaro"
+        output = io.StringIO()
+        with (patch.object(jardctl.sys, "platform", "linux"),
+              patch.object(jardctl, "library_path", return_value=self.library_root),
+              patch.object(jardctl, "portable_engine_health", side_effect=[None, {"status": "loading"}]) as check,
+              patch("portable_login.installed_launcher", return_value=launcher),
+              patch.object(jardctl.subprocess, "Popen") as spawn,
+              patch.object(jardctl, "open_log", return_value=io.BytesIO()),
+              patch.dict(os.environ, {"JARO_UPDATE_PROBE": "1", "JARO_UPDATE_STARTUP": "staged"}),
+              patch("sys.argv", ["jardctl", "start", "--hidden", "--json"]), patch("sys.stdout", output)):
+            spawn.return_value.poll.return_value = None
+            jardctl.main()
+        self.assertEqual(json.loads(output.getvalue()), {"status": "running", "engine": "loading", "changed": True})
+        self.assertEqual(spawn.call_args.args, ([launcher, "--background"],))
+        options = spawn.call_args.kwargs
+        self.assertTrue(options["start_new_session"])
+        self.assertEqual(options["env"]["RUMBLE_DATA_DIR"], str(self.library_root))
+        self.assertNotIn("JARO_UPDATE_PROBE", options["env"])
+        self.assertNotIn("JARO_UPDATE_STARTUP", options["env"])
+        self.assertTrue(all(entry.kwargs["require_desktop"] for entry in check.call_args_list))
+
+        transient = RuntimeError("Could not check the local service.")
+        transient.__cause__ = ConnectionResetError()
+        with (patch.object(jardctl, "portable_engine_health", side_effect=[
+                  None, transient, {"status": "loading", "workspaceOpen": False}, {"status": "error", "workspaceOpen": True},
+              ]) as check,
+              patch("portable_login.installed_launcher", return_value=launcher),
+              patch.object(jardctl, "open_log", return_value=io.BytesIO()),
+              patch.object(jardctl.time, "sleep"),
+              patch.object(jardctl.subprocess, "Popen") as spawn):
+            spawn.return_value.poll.return_value = None
+            self.assertEqual(jardctl.start_portable_desktop(self.library_root),
+                             {"status": "running", "engine": "error", "changed": True})
+            self.assertEqual(spawn.call_args.args, ([launcher],))
+            self.assertEqual(check.call_count, 4)
+
+        with (patch.object(jardctl, "portable_engine_health", side_effect=[
+                  None, RuntimeError("Jaro engine has not confirmed desktop ownership."),
+              ]),
+              patch("portable_login.installed_launcher", return_value=launcher),
+              patch.object(jardctl, "open_log", return_value=io.BytesIO()),
+              patch.object(jardctl.subprocess, "Popen") as spawn):
+            spawn.return_value.poll.return_value = None
+            with self.assertRaisesRegex(RuntimeError, "ownership"):
+                jardctl.start_portable_desktop(self.library_root)
+
+        with (patch.object(jardctl, "portable_engine_health", return_value={"status": "ready"}),
+              patch.object(jardctl.subprocess, "Popen") as spawn):
+            self.assertEqual(jardctl.start_portable_desktop(self.library_root),
+                             {"status": "running", "engine": "ready", "changed": False})
+            spawn.assert_not_called()
+
+    def test_portable_restart_uses_guarded_quit_and_waits_before_relaunching(self):
+        launcher = self.root / "jaro"
+        with (patch("portable_login.installed_launcher", return_value=None) as installed,
+              patch.object(jardctl, "quit_portable_desktop") as quit_app,
+              patch("desktop_owner.wait_for_desktop_release") as wait,
+              patch.object(jardctl, "start_portable_desktop") as start):
+            with self.assertRaisesRegex(RuntimeError, "Install Jaro"):
+                jardctl.restart_portable_desktop(self.library_root)
+            quit_app.assert_not_called()
+
+            installed.return_value = launcher
+            quit_app.side_effect = RuntimeError("Active recording")
+            with self.assertRaisesRegex(RuntimeError, "Active recording"):
+                jardctl.restart_portable_desktop(self.library_root)
+            wait.assert_not_called()
+
+            quit_app.side_effect = None
+            wait.return_value = False
+            with self.assertRaisesRegex(RuntimeError, "still finishing shutdown"):
+                jardctl.restart_portable_desktop(self.library_root)
+            start.assert_not_called()
+
+            quit_app.reset_mock()
+            wait.reset_mock()
+            wait.return_value = True
+
+            def launch(root, *, launcher):
+                quit_app.assert_called_once_with(root, force=False)
+                wait.assert_called_once_with(root)
+                self.assertEqual(launcher, self.root / "jaro")
+                return {"status": "running", "changed": True}
+
+            start.side_effect = launch
+            output = io.StringIO()
+            with (patch.object(jardctl.sys, "platform", "linux"),
+                  patch.object(jardctl, "library_path", return_value=self.library_root),
+                  patch("sys.argv", ["jardctl", "restart", "--json"]), patch("sys.stdout", output)):
+                jardctl.main()
+            self.assertEqual(json.loads(output.getvalue()), {"status": "running", "changed": True})
 
     def test_portable_agent_setup_endpoint(self):
         from types import SimpleNamespace

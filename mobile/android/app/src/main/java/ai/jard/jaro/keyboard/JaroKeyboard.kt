@@ -1,20 +1,35 @@
 package ai.jard.jaro.keyboard
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.database.ContentObserver
+import android.graphics.drawable.Icon
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.UserDictionary
+import android.util.Size
+import android.util.TypedValue
 import java.util.concurrent.Executors
 import android.inputmethodservice.InputMethodService
 import android.view.View
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowInsetsController
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InlineSuggestionsRequest
+import android.view.inputmethod.InlineSuggestionsResponse
 import android.view.inputmethod.InputMethodManager
+import android.widget.inline.InlinePresentationSpec
+import androidx.autofill.inline.UiVersions
+import androidx.autofill.inline.common.TextViewStyle
+import androidx.autofill.inline.common.ViewStyle
+import androidx.autofill.inline.v1.InlineSuggestionUi
 import ai.jard.jaro.MainActivity
 import ai.jard.jaro.R
 import ai.jard.jaro.updates.Updates
@@ -27,10 +42,12 @@ import ai.jard.jaro.speech.SpeechModel
 import ai.jard.jaro.speech.SpeechPreferences
 import ai.jard.jaro.speech.Spoken
 import ai.jard.jaro.speech.typingLayout
+import ai.jard.jaro.typing.LearnedWords
 import ai.jard.jaro.typing.PersonalWords
 import ai.jard.jaro.typing.SpatialDecoder
 import ai.jard.jaro.typing.TypingModel
 import ai.jard.jaro.typing.TypingPreferences
+import kotlin.math.roundToInt
 
 /** The input method: the editor's lifecycle, the views and dictation. Typing lives in [KeyboardEngine]. */
 /** Dictation's notes arrive from MicCapture as English sentences: the ones a person sees, in the phone's
@@ -66,14 +83,21 @@ class JaroKeyboard : InputMethodService() {
         KeyboardEngine(InputConnectionTarget(this), feedback, { layoutLanguage }, { typingLanguage },
             { SpatialDecoder(TypingModel.asset(assets, it)) },
             readPersonal = { PersonalWords.read(contentResolver, it) }, background = words,
-            emoji = EmojiWords(assets, words))
+            emoji = EmojiWords(assets, words),
+            learnWord = { word, language ->
+                words.execute { if (feedback.learnWords) LearnedWords.add(this, word, language) }
+            })
     }
     private val typingChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == TypingPreferences.SUGGEST_SWEAR_WORDS) engine.swearWordsChanged()
         if (key == TypingPreferences.NUMBER_ROW) engine.numberRowChanged()
+        if (key == TypingPreferences.COMPACT_GERMAN) engine.compactGermanChanged()
         if (key == TypingPreferences.LOCAL_CURRENCY) engine.localCurrencyChanged()
         if (key == TypingPreferences.EMOJI_SUGGESTIONS) engine.emojiSuggestionsChanged()
         if (key == TypingPreferences.KEYBOARD_TOOLS) { engine.keyboardToolsChanged(); watchClipboard() }
+        if (key == TypingPreferences.PASSWORD_MANAGER_SUGGESTIONS && !feedback.passwordManagerSuggestions) {
+            clearInlineSuggestions()
+        }
     }
     // The strip's Paste tool comes and goes with the clipboard (Labs › Keyboard › Keyboard tools): the
     // listener exists only while the lab is on and the input view is shown.
@@ -100,10 +124,27 @@ class JaroKeyboard : InputMethodService() {
             meter = { view?.setLevel(it) }, insert = ::commitSpeech)
     }
     override fun onEvaluateFullscreenMode() = false
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateNavigationBar()
+    }
+
+    private fun updateNavigationBar() {
+        val imeWindow = window?.window ?: return
+        // Older Android versions draw this color instead of the keyboard behind the buttons.
+        @Suppress("DEPRECATION")
+        imeWindow.navigationBarColor = getColor(R.color.keyboard)
+        val lightBar = WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        val appearance = if (resources.getBoolean(R.bool.light_bars)) lightBar else 0
+        imeWindow.insetsController?.setSystemBarsAppearance(appearance, lightBar)
+    }
+
     override fun onCreateInputView(): View = KeyboardView(this, this).also {
         it.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) = Unit
             override fun onViewDetachedFromWindow(v: View) {
+                if (view === v) clearInlineSuggestions()
                 Updates.keyboardHidden()
                 viewing = false
                 watchClipboard()
@@ -117,6 +158,8 @@ class JaroKeyboard : InputMethodService() {
     private var typeChanged = false
     override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        clearInlineSuggestions()
+        view?.cancelGestures()
         typeChanged = restarting && fieldType != attribute.inputType to attribute.imeOptions
         fieldType = attribute.inputType to attribute.imeOptions
         nextEnglish = null
@@ -127,6 +170,7 @@ class JaroKeyboard : InputMethodService() {
     }
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        updateNavigationBar()
         view?.cancelGestures()
         // Another type in the same box: back to its keys, as a new field opens (configureTyping draws them).
         if (typeChanged) view?.closeMenu(configure = false)
@@ -135,11 +179,75 @@ class JaroKeyboard : InputMethodService() {
         Updates.keyboardShown(this, engine.secure) { view?.notice(it) }
         viewing = true
         watchClipboard()
+        pendingInlineResponse?.let(::showInlineSuggestions)
     }
     override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
                                    candidatesStart: Int, candidatesEnd: Int) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         engine.updateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd)
+    }
+
+    private var inlineGeneration = 0
+    private var pendingInlineResponse: InlineSuggestionsResponse? = null
+
+    private fun clearInlineSuggestions() {
+        inlineGeneration++
+        pendingInlineResponse = null
+        view?.clearInlineSuggestions()
+    }
+
+    override fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest? {
+        if (!feedback.passwordManagerSuggestions) return null
+        val density = resources.displayMetrics.density
+        val height = (30 * density).roundToInt()
+        val style = InlineSuggestionUi.newStyleBuilder()
+            .setChipStyle(autofillChipStyle())
+            .setSingleIconChipStyle(autofillChipStyle())
+            .setTitleStyle(TextViewStyle.Builder().setTextColor(getColor(R.color.ink))
+                .setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f).build())
+            .setSubtitleStyle(TextViewStyle.Builder().setTextColor(getColor(R.color.quiet))
+                .setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f).build())
+            .build()
+        val spec = InlinePresentationSpec.Builder(Size((56 * density).roundToInt(), height),
+            Size((240 * density).roundToInt(), height))
+            .setStyle(UiVersions.newStylesBuilder().addStyle(style).build())
+            .build()
+        return InlineSuggestionsRequest.Builder(listOf(spec)).setMaxSuggestionCount(6).build()
+    }
+
+    // InlineSuggestionUi documents setBackground on ViewStyle.Builder. Lint resolves the
+    // method against its library-restricted base builder.
+    @SuppressLint("RestrictedApi")
+    private fun autofillChipStyle(): ViewStyle {
+        val background = Icon.createWithResource(this, R.drawable.autofill_chip).setTint(getColor(R.color.key))
+        return ViewStyle.Builder().setBackground(background).build()
+    }
+
+    override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
+        if (!feedback.passwordManagerSuggestions) return false
+        clearInlineSuggestions()
+        if (viewing) showInlineSuggestions(response) else pendingInlineResponse = response
+        return true
+    }
+
+    private fun showInlineSuggestions(response: InlineSuggestionsResponse) {
+        pendingInlineResponse = null
+        val keyboard = view ?: return
+        val generation = inlineGeneration
+        // The provider supplies the content and handles the tap. Insert chips in provider order
+        // as they arrive, and ignore late inflation after a field change or dismissal.
+        for (pinned in listOf(false, true)) {
+            val suggestions = response.inlineSuggestions.filter { it.info.isPinned == pinned }
+            val displayed = BooleanArray(suggestions.size)
+            suggestions.forEachIndexed { index, suggestion ->
+                suggestion.inflate(this, Size(WRAP_CONTENT, WRAP_CONTENT), mainExecutor) { chip ->
+                    if (chip == null || generation != inlineGeneration || view !== keyboard) return@inflate
+                    val position = (0 until index).count { displayed[it] }
+                    keyboard.addInlineSuggestion(chip, position, pinned)
+                    displayed[index] = true
+                }
+            }
+        }
     }
 
     /** The strip's Paste tool: the editor's own paste, so Jaro never reads the clipboard itself. */
@@ -192,6 +300,7 @@ class JaroKeyboard : InputMethodService() {
         engine.insertDictation(signed ?: result.text, result.language, signed != null)
     }
     private fun leaveEditor(fieldGone: Boolean) {
+        clearInlineSuggestions()
         if (fieldGone) {
             dictationField.finish()
             capture.cancel()
@@ -215,6 +324,7 @@ class JaroKeyboard : InputMethodService() {
         if (level >= TRIM_MEMORY_RUNNING_LOW && level != TRIM_MEMORY_UI_HIDDEN) SpeechModel.releaseSoon()
     }
     override fun onDestroy() {
+        clearInlineSuggestions()
         Updates.keyboardHidden()
         getSharedPreferences("typing", MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(typingChanged)
         contentResolver.unregisterContentObserver(dictionaryChanged); words.shutdownNow()

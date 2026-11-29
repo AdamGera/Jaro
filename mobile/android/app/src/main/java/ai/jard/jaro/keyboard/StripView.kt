@@ -14,12 +14,15 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
+import android.widget.inline.InlineContentView
 import ai.jard.jaro.R
 import ai.jard.jaro.speech.SpeechPhase
 import ai.jard.jaro.typing.Suggestion
@@ -51,6 +54,10 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
     private val idleRow = LinearLayout(context)
     private val statusText = TextView(context)
     private val slotRow = LinearLayout(context)
+    private val autofillRow = LinearLayout(context)
+    private val autofillScroll = HorizontalScrollView(context)
+    private val autofillScrollable = LinearLayout(context)
+    private val autofillPinned = LinearLayout(context)
     private val slotViews = List(3) { FrameLayout(context) }
     private val words = List(3) { Word(context) }
     private val measurePaint = TextPaint()
@@ -148,6 +155,18 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
             slotRow.addView(slotViews[i], LinearLayout.LayoutParams(0, -1, 1f))
         }
         idleRow.addView(slotRow, LinearLayout.LayoutParams(0, -1, 1f))
+        autofillScrollable.gravity = Gravity.CENTER_VERTICAL
+        autofillPinned.gravity = Gravity.CENTER_VERTICAL
+        autofillScroll.apply {
+            isHorizontalScrollBarEnabled = false
+            addView(autofillScrollable, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+            setOnScrollChangeListener { _, _, _, _, _ -> clipAutofillSuggestions() }
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> clipAutofillSuggestions() }
+        }
+        autofillRow.addView(autofillScroll, LinearLayout.LayoutParams(0, -1, 1f))
+        autofillRow.addView(autofillPinned, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, -1))
+        autofillRow.visibility = GONE
+        idleRow.addView(autofillRow, LinearLayout.LayoutParams(0, -1, 1f))
         toolsRow.gravity = Gravity.CENTER_VERTICAL
         listOf(toolEmoji, toolPaste, toolSettings, toolUndo).forEach {
             toolsRow.addView(it, LinearLayout.LayoutParams(dp(40), -1))
@@ -239,16 +258,12 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
         return true
     }
 
-    /** The typing model's slots in their display order ([Suggestion.place]): with what was typed among
-     * them, typed in quotes on the left then the fix (in a chip) or the likeliest word in the middle;
-     * otherwise the likeliest word in the middle and the next on the left, as Gboard and iPhone place
-     * them. The emoji always keeps the last slot (Labs › Keyboard › Emoji suggestions). */
-    fun suggestions(slots: List<Suggestion>) {
+    /** Displays each supplied slot with its label, tap target, and accessibility description. */
+    fun suggestions(shown: List<Suggestion?>) {
         // Typing or swiping started: the suggestions (a swipe's word so far) matter more than the notice, which comes
         // back in the next field.
-        typingInStrip = slots.any { it.kind == Suggestion.Kind.Typed }
+        typingInStrip = shown.any { it?.kind == Suggestion.Kind.Typed }
         if (typingInStrip || ime.engine.swiping) notice = null
-        val shown = Suggestion.place(slots)
         offered = Array(Suggestion.SLOTS) { shown[it]?.text }
         var chip = -1
         for (i in 0..2) {
@@ -305,15 +320,47 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
         noticeClose.contentDescription = notice?.dismissLabel
         update()
     }
+
+    fun addInlineSuggestion(chip: View, position: Int, pinned: Boolean) {
+        // Android's content view already has the rendered size and must keep it when added here.
+        val params = LinearLayout.LayoutParams(chip.layoutParams ?: ViewGroup.LayoutParams(dp(56), dp(30)))
+        params.marginEnd = dp(6)
+        val row = if (pinned) autofillPinned else autofillScrollable
+        if (!pinned && chip is InlineContentView)
+            chip.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> clipAutofillSuggestions() }
+        row.addView(chip, position, params)
+        update()
+    }
+
+    private fun clipAutofillSuggestions() {
+        val start = autofillScroll.scrollX - autofillScrollable.left
+        for (index in 0 until autofillScrollable.childCount) {
+            val chip = autofillScrollable.getChildAt(index) as? InlineContentView ?: continue
+            val left = (start - chip.left).coerceIn(0, chip.width)
+            val right = (start + autofillScroll.width - chip.left).coerceIn(left, chip.width)
+            // This view renders on a separate surface outside the normal parent clip.
+            chip.clipBounds = if (left == 0 && right == chip.width) null else Rect(left, 0, right, chip.height)
+        }
+    }
+
+    fun clearInlineSuggestions() {
+        if (autofillScrollable.childCount == 0 && autofillPinned.childCount == 0) return
+        autofillScrollable.removeAllViews()
+        autofillPinned.removeAllViews()
+        update()
+    }
+
     fun update() {
         // A dictation's note wins over the notice (Jaro Preview's update line), which returns with the idle hint:
         // after typing, a tap or the next dictation.
         val spoken = idle && !choosing && noting
         val noted = idle && !choosing && notice != null && !spoken
         val undo = idle && !choosing && undoing && !noted
-        val show = idle && !choosing && !undo && !noted && offered.any { it != null }
+        val autofill = idle && !choosing && !undo && !noted && !spoken &&
+            (autofillScrollable.childCount > 0 || autofillPinned.childCount > 0)
+        val show = idle && !choosing && !undo && !noted && !autofill && offered.any { it != null }
         val tools = KeyboardTools.tools(enabled = ime.feedback.keyboardTools,
-            busy = !idle || choosing || show || undo || noted || hint != holdHint, secure = { ime.engine.secure },
+            busy = !idle || choosing || show || autofill || undo || noted || hint != holdHint, secure = { ime.engine.secure },
             emoji = { ime.engine.emojiAvailable }, canUndo = { ime.engine.canUndoAutocorrection },
             clipboard = { clipboard.hasPrimaryClip() })
         noticeRow.visibility = if (noted) VISIBLE else GONE
@@ -325,12 +372,13 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
             if ((weight == 0f) != shared) { width = if (shared) LinearLayout.LayoutParams.WRAP_CONTENT else 0; weight = if (shared) 0f else 1f; undoBox.layoutParams = this }
         }
         slotRow.visibility = if (show) VISIBLE else GONE
+        autofillRow.visibility = if (autofill) VISIBLE else GONE
         toolsRow.visibility = if (tools.isNotEmpty()) VISIBLE else GONE
         toolEmoji.visibility = if (StripTool.Emoji in tools) VISIBLE else GONE
         toolPaste.visibility = if (StripTool.Paste in tools) VISIBLE else GONE
         toolUndo.visibility = if (StripTool.Undo in tools) VISIBLE else GONE
-        statusText.visibility = if (idle && !show && (!undo || spoken) && !noted && tools.isEmpty()) VISIBLE else GONE
-        menuKey.text = context.getString(when { choosing -> R.string.keyboard_menu_done; show || shared -> R.string.keyboard_menu_more; else -> R.string.keyboard_menu_open })
+        statusText.visibility = if (idle && !show && !autofill && (!undo || spoken) && !noted && tools.isEmpty()) VISIBLE else GONE
+        menuKey.text = context.getString(when { choosing -> R.string.keyboard_menu_done; show || shared || autofill -> R.string.keyboard_menu_more; else -> R.string.keyboard_menu_open })
         menuKey.contentDescription = context.getString(if (choosing) R.string.keyboard_menu_done else R.string.keyboard_menu)
     }
     /** The menu opened: the hint line shows its page's title and goes back a page when tapped. */

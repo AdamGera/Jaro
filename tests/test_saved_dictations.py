@@ -12,6 +12,7 @@ from unittest.mock import patch
 from engine_paths import ENGINE_ROOT
 from meeting_brief import editorial_context
 from meeting_search import meeting_passages
+from portable_dictation_history import PortableDictationHistory
 from saved_dictations import DEFAULT_BUNDLE_ID, history_page, render_history
 
 
@@ -101,9 +102,17 @@ class SavedDictationTests(unittest.TestCase):
         self.assertEqual(self.history(snapshot={"JardSystemDictationHistory": []})["entries"], [])
         self.assertEqual(self.history()["entries"][0]["id"], "previous")
 
-    def test_meeting_brief_uses_shared_vocabulary_from_private_preferences(self):
-        self.store([], {"vocabulary": "Jaro\n\n Rumble2 Flash "})
-        with patch("saved_dictations.preferences_path", return_value=self.path):
+    def test_meeting_brief_uses_shared_vocabulary_from_private_storage(self):
+        if sys.platform == "darwin":
+            self.store([], {"vocabulary": "Jaro\n\n Rumble2 Flash "})
+        else:
+            history = PortableDictationHistory(self.home)
+            history.initialize()
+            self.assertTrue(history.save_vocabulary([], [
+                {"term": "Jaro", "soundsLike": []}, {"term": "Rumble2 Flash", "soundsLike": []},
+            ]))
+        with patch.dict(os.environ, {"RUMBLE_DATA_DIR": str(self.home)}), \
+                patch("saved_dictations.preferences_path", return_value=self.path):
             self.assertEqual(editorial_context(None), {"vocabulary": ["Jaro", "Rumble2 Flash"]})
 
     def test_ranked_history_uses_original_spellings_and_the_current_snapshot(self):
@@ -190,25 +199,39 @@ class SavedDictationTests(unittest.TestCase):
 
     def test_cli_reads_a_legacy_page_and_versioned_history_without_creating_a_library(self):
         self.now = datetime.now(timezone.utc)
-        row = self.entry("match", 1, "Finished.", raw="Paperbacks finished.")
-        row.update(mode="app:Notes", kind="dictation")
-        self.store([row])
-        before = self.path.read_bytes(), self.path.stat().st_mtime_ns
         missing = self.home / "missing-library"
         environment = {**os.environ, "HOME": str(self.home), "RUMBLE_DATA_DIR": str(missing),
                        "JARD_DESKTOP_BUNDLE_ID": DEFAULT_BUNDLE_ID, "PYTHONDONTWRITEBYTECODE": "1"}
         cli = [sys.executable, str(ENGINE_ROOT / "jardctl.py")]
-        old = json.loads(subprocess.check_output(cli + ["--json", "history", "--query", "paperbacks"], env=environment))
+        row = self.entry("match", 1, "Finished.")
+        row["kind"] = "dictation"
+        mac = sys.platform == "darwin"
+        if mac:
+            row.update(raw="Paperbacks finished.", mode="app:Notes")
+            self.store([row])
+            source, query = self.path, "paperbacks"
+        else:
+            empty = json.loads(subprocess.check_output(cli + ["--json", "history"], env=environment))
+            self.assertEqual(empty, {"entries": [], "total": 0, "words": 0, "seconds": 0})
+            self.assertFalse(missing.exists())
+            environment["RUMBLE_DATA_DIR"] = str(self.home)
+            history = PortableDictationHistory(self.home)
+            history.initialize()
+            self.assertTrue(history.record({**row, "inferenceMs": 100, "totalMs": 150})[0])
+            source, query = history.path, "finished"
+        before = source.read_bytes(), source.stat().st_mtime_ns
+        old = json.loads(subprocess.check_output(cli + ["--json", "history", "--query", query], env=environment))
         self.assertEqual(old, {"entries": [row], "total": 1, "words": 1, "seconds": 2.5})
         skipped = json.loads(subprocess.check_output(cli + ["history", "--offset", "1"], env=environment))
         self.assertEqual((skipped["entries"], skipped["total"]), ([], 1))
         versioned = json.loads(subprocess.check_output(cli + ["history", "--since", "3h", "--raw", "--json"], env=environment))
         self.assertEqual(versioned["version"], 1)
-        self.assertEqual(versioned["entries"][0]["mode"], "app:Notes")
-        self.assertIn("Paperbacks finished.", render_history(versioned))
+        self.assertEqual(versioned["entries"][0]["mode"], row.get("mode"))
+        self.assertEqual(versioned["entries"][0]["raw_text"], row.get("raw"))
+        self.assertIn(row.get("raw", row["text"]), render_history(versioned))
         invalid = subprocess.run(cli + ["history", "--limit", "10001", "--json"], env=environment, capture_output=True)
         self.assertEqual(invalid.returncode, 1)
         self.assertFalse(invalid.stdout)
         self.assertIn("history limit", json.loads(invalid.stderr)["error"])
         self.assertFalse(missing.exists())
-        self.assertEqual((self.path.read_bytes(), self.path.stat().st_mtime_ns), before)
+        self.assertEqual((source.read_bytes(), source.stat().st_mtime_ns), before)

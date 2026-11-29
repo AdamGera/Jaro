@@ -1,10 +1,10 @@
 import { TranscriptEditingPreference } from "./meeting-transcript-edit"
 import { useInterfaceLanguage } from "@/interface-language"
-import { useEffect, useState } from "react"
+import { useEffect, useEffectEvent, useState } from "react"
 import { Activity, AudioLines, Bell, BookOpen, CalendarDays, Clock, FileText, Folder, HardDrive, History, Monitor, Pencil, SlidersHorizontal, Sparkles, Square, Video } from "lucide-react"
 import { AlertDialog } from "radix-ui"
 import { meetingAudioWarning, meetingTimeFormat, useDesktopMeeting } from "@/desktop-meeting"
-import type { DesktopBridge, DesktopMeetingAction, DesktopMeetingCalendar, MeetingIndicatorCorner } from "@/desktop"
+import type { DesktopBridge, DesktopMeetingAction, DesktopMeetingCalendar, DesktopMeetingOutput, MeetingIndicatorCorner } from "@/desktop"
 import { useNoiseCleanup } from "@/system-dictation"
 import { MeetingCalls } from "./meeting-calls"
 import { MeetingAudioAccess } from "./meeting-audio-access"
@@ -66,6 +66,7 @@ export function PortableMeetingSettings({ controls, calls }: { controls: Portabl
         </Button>
       </SettingRow>
       {controls.feedback && <p className="meeting-status" role="status">{controls.feedback}</p>}
+      <MeetingOutputSettings />
     </SettingGroup>
     <SettingGroup id="meeting-voice-title" title={t("Voice input")}>
       <SettingRow icon={Sparkles} title={t("Noise cleanup (StuPASE)")}
@@ -93,6 +94,104 @@ export function PortableMeetingSettings({ controls, calls }: { controls: Portabl
   </section>
 }
 
+function MeetingOutputSettings({ native }: { native?: DesktopBridge }) {
+  const { t } = useInterfaceLanguage()
+  const endpoint = "/api/portable/meeting-output"
+  const [settings, setSettings] = useState<DesktopMeetingOutput>()
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState(false)
+  const outputSelectionEnabled = useEffectEvent(() => settings?.enabled)
+
+  useEffect(() => {
+    if (pending) return
+    const controller = new AbortController()
+    let timer: number | undefined
+    let unavailable = false
+    const schedule = () => {
+      if (!controller.signal.aborted && !unavailable && outputSelectionEnabled() !== false)
+        timer = window.setTimeout(() => void read(), 4000)
+    }
+    const read = async () => {
+      try {
+        let next: DesktopMeetingOutput
+        if (native) {
+          next = await native.request("meetingOutput", { action: "status" })
+        } else {
+          const result = await fetch(endpoint, { signal: controller.signal, cache: "no-store" })
+          unavailable = result.status === 403 || result.status === 404
+          if (!result.ok) return
+          next = await result.json()
+        }
+        if (!controller.signal.aborted && typeof next?.enabled === "boolean") setSettings(next)
+      } catch {
+        // Keep the last saved selection visible while an inventory request is unavailable.
+      } finally {
+        schedule()
+      }
+    }
+    // Saving already returns the current selection. Poll for device changes once capture is scoped.
+    if (error || outputSelectionEnabled() === undefined) void read()
+    else schedule()
+    return () => {
+      window.clearInterval(timer)
+      controller.abort()
+    }
+  }, [endpoint, native, pending, error])
+
+  async function save(nextEnabled: boolean, outputId?: string) {
+    setPending(true)
+    setError(false)
+    try {
+      if (native) {
+        setSettings(await native.request("meetingOutput", { action: "set", enabled: nextEnabled, outputId }))
+      } else {
+        const response = await fetch(endpoint, { method: "PUT", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: nextEnabled, outputId }) })
+        if (!response.ok) throw new Error()
+        setSettings(await response.json())
+      }
+    } catch {
+      setError(true)
+    } finally {
+      setPending(false)
+    }
+  }
+
+  if (!settings) return null
+  const selectedApp = settings.outputId.startsWith("app:")
+  const options = selectedApp ? settings.apps ?? [] : settings.outputs
+  const unavailable = settings.outputId && !options.some(item => item.id === settings.outputId)
+  const label = settings.outputLabel || settings.outputId
+  return <>
+    <SettingRow icon={SlidersHorizontal} title={t("Choose meeting audio")} detail={settings.apps
+      ? t("Limit computer audio to one app or playback device.") : t("Limit computer audio to one playback device.")}>
+      {labels => <input {...labels} type="checkbox" role="switch" checked={settings.enabled} disabled={pending}
+        onChange={event => void save(event.target.checked)} />}
+    </SettingRow>
+    {settings.enabled && <SettingRow icon={AudioLines} title={t("Computer audio")}
+      detail={unavailable ? selectedApp ? t("Computer audio records silence until this app plays again.")
+        : t("Computer audio records silence until this device reconnects.")
+        : !settings.outputsAvailable ? t("Playback devices are unavailable.")
+        : settings.apps?.length === 0 ? t("Start playing audio in an app to show it here.")
+        : t("Applies to the current meeting and future meetings.")}>
+      {labels => <select {...labels} value={settings.outputId} disabled={pending}
+        onChange={event => void save(true, event.target.value)}>
+        <option value="">{t("All computer audio")}</option>
+        {unavailable && <option value={settings.outputId}>{selectedApp
+          ? t("{app} (not playing)", { app: label })
+          : t("{device} (unavailable)", { device: label })}</option>}
+        {!!settings.apps?.length && <optgroup label={t("Apps playing audio")}>
+          {settings.apps.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+        </optgroup>}
+        {!!settings.outputs.length && <optgroup label={t("Playback devices")}>
+          {settings.outputs.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+        </optgroup>}
+      </select>}
+    </SettingRow>}
+    {error && <p className="meeting-status" role="alert">{t("Could not save the meeting audio selection.")}</p>}
+  </>
+}
+
 export function DesktopMeetingControls({ native, busy, languages }: { native: DesktopBridge; busy: boolean; languages: string[] }) {
   const { t } = useInterfaceLanguage()
   const { meeting, pending, feedback, act } = useDesktopMeeting(native)
@@ -115,23 +214,19 @@ export function DesktopMeetingControls({ native, busy, languages }: { native: De
         <Button size="sm" variant="outline" disabled={pending || !!meeting.permission || meeting.recoveryAvailable || (meeting.busy ? !recording : busy)}
           onClick={() => void act(recording ? { action: "stop" } : { action: "start", languages })}>
           {recording ? <Square /> : <AudioLines />}
-          {meeting.phase === "saving" ? t("Saving…") : meeting.phase === "starting" ? t("Starting…") : recording ? t("Stop & Save") : t("Record Meeting")}
+          {meeting.phase === "stopping" ? t("Stopping…") : meeting.phase === "saving" ? t("Saving…") :
+            meeting.phase === "starting" ? t("Starting…") : recording ? t("Stop & Save") : t("Record Meeting")}
         </Button>
       </SettingRow>
       <MeetingAudioAccess native={native} busy={pending || busy || meeting.busy} />
+      <MeetingOutputSettings native={native} />
       {recording && !meeting.microphoneUnavailable && meeting.microphone && <p className="meeting-status">
         {t("Microphone")} · <bdi>{meeting.microphone}</bdi>
       </p>}
       {(feedback || meeting.message) && <p className="meeting-status" role="status">{feedback || meeting.message}</p>}
       {audioWarning && <p className="meeting-status" role="alert">{t(audioWarning)}</p>}
       {meeting.permission && <SettingRow icon={Monitor} title={t("Recording permission")} label={false}>
-        <div className="dictation-row-actions">
-          <Button size="sm" variant="outline" disabled={pending} onClick={() => void act({ action: "recordingPrivacy" })}>
-            {t(meeting.permission === "mic" ? "Open Microphone Settings" : "Open Screen & System Audio Settings")}
-          </Button>
-          <Button size="sm" variant="outline" disabled={pending || busy} onClick={() => void act({ action: "retryPermission" })}>{t("Try Again")}</Button>
-          <Button size="sm" variant="ghost" disabled={pending} onClick={() => void act({ action: "dismissPermission" })}>{t("Not Now")}</Button>
-        </div>
+        <MeetingPermissionActions permission={meeting.permission} act={act} pending={pending} busy={busy} />
       </SettingRow>}
       {!!meeting.recoveryAvailable && !meeting.busy && <SettingRow icon={History} title={t("Interrupted meeting")} label={false}>
         <div className="dictation-row-actions">
@@ -205,19 +300,39 @@ export function DesktopMeetingControls({ native, busy, languages }: { native: De
   </section>
 }
 
+export function MeetingPermissionActions({ permission, act, pending, busy }: {
+  permission: "mic" | "system"; act: (action: DesktopMeetingAction) => Promise<void>; pending: boolean; busy: boolean
+}) {
+  const { t } = useInterfaceLanguage()
+  return <div className="dictation-row-actions">
+    <Button size="sm" variant="outline" disabled={pending} onClick={() => void act({ action: "recordingPrivacy" })}>
+      {t(permission === "mic" ? "Open Microphone Settings" : "Open Screen & System Audio Settings")}
+    </Button>
+    <Button size="sm" variant="outline" disabled={pending || busy} onClick={() => void act({ action: "retryPermission" })}>{t("Try Again")}</Button>
+    <Button size="sm" variant="ghost" disabled={pending} onClick={() => void act({ action: "dismissPermission" })}>{t("Not Now")}</Button>
+  </div>
+}
+
+export function MeetingCalendarAccess({ calendar, act, pending }: {
+  calendar: DesktopMeetingCalendar; act: (action: DesktopMeetingAction) => Promise<void>; pending: boolean
+}) {
+  const { t } = useInterfaceLanguage()
+  return <SettingRow icon={CalendarDays} title={t("Mac calendar")} label={false} detail={t(calendar.connected ? "Connected" :
+    calendar.access === "denied" ? "Allow full calendar access in System Settings." : "Connect your calendar for upcoming meetings and reminders.")}>
+    <Button size="sm" variant="outline" disabled={pending} onClick={() => void act({ action: calendar.connected ?
+      "calendarDisconnect" : calendar.access === "denied" ? "calendarSettings" : "calendarConnect" })}>
+      {t(calendar.connected ? "Disconnect" : calendar.access === "denied" ? "Open Calendar Settings" : "Connect Calendar")}
+    </Button>
+  </SettingRow>
+}
+
 function MeetingCalendar({ calendar, act, pending, busy }: {
   calendar: DesktopMeetingCalendar; act: (action: DesktopMeetingAction) => Promise<void>; pending: boolean; busy: boolean
 }) {
   const { t, locale } = useInterfaceLanguage()
   const eventTime = meetingTimeFormat(locale, "short")
   return <SettingGroup id="meeting-calendar-title" title={t("Calendar")}>
-    <SettingRow icon={CalendarDays} title="Mac calendar" label={false} detail={calendar.connected ? "Connected" :
-      calendar.access === "denied" ? "Allow full calendar access in System Settings." : "Connect your calendar for upcoming meetings and reminders."}>
-      <Button size="sm" variant="outline" disabled={pending} onClick={() => void act({ action: calendar.connected ?
-        "calendarDisconnect" : calendar.access === "denied" ? "calendarSettings" : "calendarConnect" })}>
-        {calendar.connected ? "Disconnect" : calendar.access === "denied" ? "Open Calendar Settings" : t("Connect Calendar")}
-      </Button>
-    </SettingRow>
+    <MeetingCalendarAccess calendar={calendar} act={act} pending={pending} />
     {!!calendar.connected && <>
       <SettingRow icon={Bell} title={t("Remind me before meetings")}>
         {labels => (

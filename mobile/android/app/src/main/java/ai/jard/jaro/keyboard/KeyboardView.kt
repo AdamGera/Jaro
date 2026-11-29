@@ -52,7 +52,9 @@ internal class KeyboardView(context: Context, private val ime: JaroKeyboard) : L
         val title = context.getString(R.string.keyboard_pane, page.language.label)
         if (accessibilityPaneTitle != title) accessibilityPaneTitle = title
     }
-    override fun suggestions(slots: List<Suggestion>) = strip.suggestions(slots)
+    override fun suggestions(slots: List<Suggestion?>) = strip.suggestions(slots)
+    fun addInlineSuggestion(chip: View, position: Int, pinned: Boolean) = strip.addInlineSuggestion(chip, position, pinned)
+    fun clearInlineSuggestions() = strip.clearInlineSuggestions()
     fun notice(notice: StripNotice?) = strip.notice(notice)
 
     override fun undoDictation(shown: Boolean) = strip.undo(shown)

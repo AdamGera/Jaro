@@ -85,3 +85,13 @@ export function discardSessionDrafts(id: string) {
     }
   } catch { /* The saved session is already gone. */ }
 }
+
+export function hasSessionDrafts(id: string) {
+  const notes = `jard.personalNotes.${id}`
+  const overview = `jard.overviewDraft.${id}.`
+  const matches = (key: string) => key === notes || key.startsWith(overview)
+  if ([...savedValues.keys()].some(matches)) return true
+  try {
+    return Object.keys(draftStorage()).some(matches) || Object.keys(sessionStorage).some(matches)
+  } catch { return false }
+}

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic, time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 from uuid import uuid4
 
 
@@ -44,12 +44,13 @@ class X11PasteTests(unittest.IsolatedAsyncioTestCase):
         self.paster, self.source, self.reader = map(X11Paste, self.connections)
         self.root = self.reader.connection.screen().root
         self.target = self.root.create_window(0, 0, 640, 480, 0, X.CopyFromParent,
-                                              event_mask=X.KeyPressMask)
+                                              event_mask=X.KeyPressMask | X.ButtonPressMask | X.ButtonReleaseMask)
         self.target.map()
         self.target.set_input_focus(X.RevertToParent, X.CurrentTime)
         self.reader.connection.sync()
         self.target_focus = self.paster.connection.get_input_focus().focus
         self.keys = asyncio.Queue()
+        self.buttons = asyncio.Queue()
         pump = asyncio.create_task(self.pump_events())
         self.addAsyncCleanup(self.stop_task, pump)
 
@@ -67,6 +68,8 @@ class X11PasteTests(unittest.IsolatedAsyncioTestCase):
                     client.handle(item)
                     if client is self.reader and item.type == self.X.KeyPress:
                         self.keys.put_nowait(item)
+                    if client is self.reader and item.type in (self.X.ButtonPress, self.X.ButtonRelease):
+                        self.buttons.put_nowait((item.type, item.detail))
             await asyncio.sleep(.003)
 
     async def set_clipboard(self, data):
@@ -350,6 +353,165 @@ class X11PasteTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(restored_toggle.call_count, 1)
                 await press("F9")
                 self.assertEqual(restored_toggle.call_count, 2)
+
+    async def test_mouse_shortcuts_grab_only_the_configured_click_and_keep_the_release(self):
+        from portable_capture import CaptureError
+        from portable_dictation_history import PortableDictationHistory
+        from x11_dictation import DEFAULT_SHORTCUT, X11Dictation, lock_masks, resolve_shortcut
+
+        with TemporaryDirectory() as workspace:
+            history = PortableDictationHistory(workspace)
+            history.initialize()
+            state = SimpleNamespace(draining=False)
+            controller = X11Dictation(state, None, history)
+            self.addAsyncCleanup(controller.close)
+            connection = self.reader.connection
+            X = self.X
+            mapping = connection.get_modifier_mapping()
+            locks = lock_masks(connection, mapping)
+            self.assertEqual(resolve_shortcut(connection, "mouse32", mapping, locks), ((X.ButtonPress, 36), 0))
+            with self.assertRaises(CaptureError):
+                resolve_shortcut(connection, "mouse33", mapping, locks)
+
+            def button(event, detail):
+                connection.xtest_fake_input(event, detail)
+                connection.sync()
+
+            async def click(detail):
+                button(X.ButtonPress, detail)
+                button(X.ButtonRelease, detail)
+                await asyncio.sleep(.10)
+
+            with patch.dict(os.environ, DISPLAY=self.address), patch.object(controller, "shortcut_edge") as edge:
+                controller.enable()
+                with self.assertRaisesRegex(CaptureError, "Add a modifier"):
+                    await controller.change_shortcut("Mouse 1")
+                self.root.grab_button(8, X.LockMask, False, X.ButtonPressMask | X.ButtonReleaseMask,
+                                      X.GrabModeAsync, X.GrabModeAsync, X.NONE, X.NONE)
+                connection.sync()
+                with self.assertRaisesRegex(CaptureError, "already in use"):
+                    await controller.change_shortcut("Mouse 4")
+                self.assertEqual(controller.shortcut, DEFAULT_SHORTCUT)
+                self.assertEqual(history.desktop_shortcut(), "")
+                await click(8)
+                self.assertEqual(self.buttons.get_nowait(), (X.ButtonPress, 8))
+                self.assertEqual(self.buttons.get_nowait(), (X.ButtonRelease, 8))
+                self.root.ungrab_button(8, X.LockMask)
+                connection.sync()
+
+                await controller.change_shortcut("mouse4")
+                with self.assertRaisesRegex(CaptureError, "different shortcuts"):
+                    await controller.change_shortcut("Mouse 4", raw=True)
+                await controller.change_shortcut("Shift+Mouse 2", raw=True)
+                await click(8)
+                shift = connection.keysym_to_keycode(self.XK.string_to_keysym("Shift_L"))
+                connection.xtest_fake_input(X.KeyPress, shift)
+                button(X.ButtonPress, 3)
+                connection.xtest_fake_input(X.KeyRelease, shift)
+                button(X.ButtonRelease, 3)
+                await asyncio.sleep(.10)
+                self.assertEqual(edge.call_args_list, [call(True), call(False, raw=False),
+                                                      call(True, raw=True), call(False, raw=True)])
+                self.assertTrue(self.buttons.empty())
+                for detail in (1, 3, 4):
+                    await click(detail)
+                    self.assertEqual(self.buttons.get_nowait(), (X.ButtonPress, detail))
+                    self.assertEqual(self.buttons.get_nowait(), (X.ButtonRelease, detail))
+                self.assertEqual(history.desktop_shortcut(), "Mouse 4")
+                self.assertEqual(history.desktop_shortcut(raw=True), "Shift+Mouse 2")
+
+                button(X.ButtonPress, 8)
+                await asyncio.sleep(.10)
+                self.assertEqual(controller.held_buttons, {8: False})
+                await controller.disable()
+                self.assertFalse(controller.held_buttons)
+                await click(1)
+                self.assertEqual(self.buttons.get_nowait(), (X.ButtonPress, 1))
+                self.assertEqual(self.buttons.get_nowait(), (X.ButtonRelease, 1))
+                button(X.ButtonRelease, 8)
+
+    async def test_mouse_shortcut_recorder_owns_only_the_focused_workspace(self):
+        from portable_capture import CaptureError
+        from portable_dictation_history import PortableDictationHistory
+        from x11_dictation import X11Dictation
+
+        with TemporaryDirectory() as workspace:
+            history = PortableDictationHistory(workspace)
+            history.initialize()
+            history.save_desktop_shortcut("Shift+Mouse 4")
+            controller = X11Dictation(SimpleNamespace(draining=False), None, history)
+            self.addAsyncCleanup(controller.close)
+            connection = self.reader.connection
+            X = self.X
+            self.target.change_property(connection.intern_atom("_NET_WM_PID"), self.Xatom.CARDINAL, 32, [os.getpid()])
+            connection.sync()
+            shift = connection.keysym_to_keycode(self.XK.string_to_keysym("Shift_L"))
+            cancelled = asyncio.Event()
+
+            async def disconnected():
+                return cancelled.is_set()
+
+            def send(*events):
+                for event, code in events:
+                    connection.xtest_fake_input(event, code)
+                connection.sync()
+
+            async def stop_recording(task):
+                if not task.done():
+                    await self.stop_task(task)
+
+            async def record():
+                capture = uuid4()
+                task = asyncio.create_task(controller.record_mouse_shortcut(capture, os.getpid(), disconnected))
+                self.addAsyncCleanup(stop_recording, task)
+                await asyncio.sleep(.10)
+                return task, capture
+
+            with patch.dict(os.environ, DISPLAY=self.address), patch.object(controller, "shortcut_edge") as edge:
+                controller.enable()
+                send((X.ButtonPress, 1))
+                attempt, _ = await record()
+                send((X.ButtonRelease, 1))
+                await asyncio.sleep(.10)
+                self.assertFalse(attempt.done())
+                send((X.KeyPress, shift), (X.ButtonPress, 8), (X.KeyRelease, shift))
+                await asyncio.sleep(.10)
+                self.assertFalse(attempt.done())
+                send((X.ButtonRelease, 8))
+                self.assertEqual(await asyncio.wait_for(attempt, 2), "Shift+Mouse 4")
+                edge.assert_not_called()
+                self.assertEqual(history.desktop_shortcut(), "Shift+Mouse 4")
+
+                attempt, _ = await record()
+                with self.assertRaisesRegex(CaptureError, "already being recorded"):
+                    await controller.record_mouse_shortcut(uuid4(), os.getpid(), disconnected)
+                send((X.ButtonPress, 1), (X.ButtonRelease, 1))
+                with self.assertRaisesRegex(CaptureError, "Add a modifier"):
+                    await asyncio.wait_for(attempt, 2)
+
+                attempt, capture = await record()
+                controller.cancel_mouse_shortcut(uuid4())
+                await asyncio.sleep(.10)
+                self.assertFalse(attempt.done())
+                controller.cancel_mouse_shortcut(capture)
+                self.assertIsNone(await asyncio.wait_for(attempt, 2))
+
+                attempt, _ = await record()
+                cancelled.set()
+                self.assertIsNone(await asyncio.wait_for(attempt, 2))
+                cancelled.clear()
+                attempt, _ = await record()
+                self.root.set_input_focus(X.RevertToParent, X.CurrentTime)
+                connection.sync()
+                with self.assertRaisesRegex(CaptureError, "lost focus"):
+                    await asyncio.wait_for(attempt, 2)
+                with self.assertRaisesRegex(CaptureError, "Focus Jaro"):
+                    await controller.record_mouse_shortcut(uuid4(), os.getpid(), disconnected)
+
+                self.target.set_input_focus(X.RevertToParent, X.CurrentTime)
+                send((X.KeyPress, shift), (X.ButtonPress, 8), (X.ButtonRelease, 8), (X.KeyRelease, shift))
+                await asyncio.sleep(.10)
+                self.assertEqual(edge.call_args_list, [call(True), call(False, raw=False)])
 
     async def test_raw_shortcut_preserves_text_and_only_stops_its_own_take(self):
         from pathlib import Path

@@ -38,5 +38,13 @@
         <activity android:name=".QuickDictationActivity" android:exported="false" android:theme="@style/JaroSheet"
             android:taskAffinity="" android:launchMode="singleTask" android:excludeFromRecents="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density|fontScale" />
+        <activity android:name=".SpeechRequestActivity" android:exported="true" android:enabled="false"
+            android:theme="@style/JaroSheet" android:windowSoftInputMode="stateUnchanged|adjustNothing"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density|fontScale">
+            <intent-filter>
+                <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>

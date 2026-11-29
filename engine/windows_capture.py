@@ -49,9 +49,24 @@ async def capture_inventory(command, *arguments, partial=False, timeout=None):
 
 async def microphone_inputs():
     try:
-        return parse_microphones(await capture_inventory("microphones"))
+        return parse_audio_devices(await capture_inventory("microphones"))
     except (UnicodeError, ValueError):
         raise CaptureError("Jaro could not read the available microphones.") from None
+
+
+async def playback_outputs():
+    try:
+        return parse_audio_devices(await capture_inventory("outputs"))
+    except (UnicodeError, ValueError):
+        raise CaptureError("Jaro could not read the available playback devices.") from None
+
+
+async def playback_apps():
+    try:
+        apps = parse_audio_devices(await capture_inventory("playing-apps"))
+    except (UnicodeError, ValueError):
+        raise CaptureError("Jaro could not read the apps playing audio.") from None
+    return sorted({app["id"]: app for app in apps}.values(), key=lambda app: (app["label"].casefold(), app["id"]))
 
 
 def microphone_privacy_denied():
@@ -124,20 +139,25 @@ def parse_browser_calls(output, sources):
     return result
 
 
-def parse_microphones(output):
+def parse_audio_devices(output):
     result = []
     for line in output.decode("utf-8").rstrip("\n").split("\n") if output else ():
         default, device, label = line.split("\t", 2)
         if default not in ("0", "1") or not device or not label:
-            raise ValueError("Invalid microphone description.")
+            raise ValueError("Invalid audio device description.")
         result.append({"id": device, "label": label, "default": default == "1"})
     return result
 
 
 class WindowsRecording(PortableRecording):
     helper_mode = None
+    clocked = False
 
-    async def spawn(self, *options, stderr=asyncio.subprocess.DEVNULL):
+    def __init__(self, *args, **options):
+        super().__init__(*args, **options)
+        self.unavailable = set()
+
+    async def spawn(self, *options):
         helper = helper_path()
         if helper is None:
             raise CaptureError("Jaro’s Windows audio recorder is missing. Rebuild the desktop host.")
@@ -146,50 +166,18 @@ class WindowsRecording(PortableRecording):
             options = (*options, "device", self.microphone)
         return await asyncio.create_subprocess_exec(
             helper, mode, str(self.seconds), *options, creationflags=subprocess.CREATE_NO_WINDOW,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=stderr,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL if self.dictation else asyncio.subprocess.PIPE,
         )
 
     def request_stop(self):
         self.process.stdin.close()
 
-    async def collect(self):
-        if self.dictation:
-            try:
-                stamp = await self.process.stdout.readexactly(8)
-            except asyncio.IncompleteReadError:
-                self.ready.set()
-                return
-            # WASAPI and CPython's Windows monotonic clock both use QPC.
-            self.pcm_epoch = struct.unpack("<q", stamp)[0] / 10_000_000
-        await super().collect()
-
-
-class WindowsMeetingRecording(WindowsRecording):
-    helper_mode = "meeting"
-
-    def __init__(self, key, path, mode, *, call_binaries=(), **options):
-        super().__init__(key, path, mode, **options)
-        self.call_binaries = tuple(f"{binary}.exe" for binary in call_binaries)
-
-    async def spawn(self):
-        arguments = ("call", *self.call_binaries) if self.call_binaries else ()
-        return await super().spawn(*arguments)
-
-
-class WindowsScreenAudio(WindowsRecording):
-    started_ticks = None
-
-    def __init__(self, *args, **options):
-        super().__init__(*args, **options)
-        self.unavailable = set()
-
-    async def spawn(self):
-        return await super().spawn("clock", stderr=asyncio.subprocess.PIPE)
-
     async def read_source_status(self):
         while line := await self.process.stderr.readline():
             fields = line.split()
-            if len(fields) != 3 or fields[0] != b"jaro-screen-audio" or fields[1] not in (b"mic", b"system"):
+            if (len(fields) != 3 or fields[0] not in (b"jaro-audio-source", b"jaro-screen-audio")
+                    or fields[1] not in (b"mic", b"system")):
                 continue
             source = fields[1].decode("ascii")
             if fields[2] == b"unavailable":
@@ -198,15 +186,45 @@ class WindowsScreenAudio(WindowsRecording):
                 self.unavailable.discard(source)
 
     async def collect(self):
-        status = asyncio.create_task(self.read_source_status())
+        status = asyncio.create_task(self.read_source_status()) if self.process.stderr is not None else None
         try:
-            try:
-                stamp = await self.process.stdout.readexactly(8)
-                self.started_ticks, = struct.unpack("<q", stamp)
-            except asyncio.IncompleteReadError:
-                self.ready.set()
-            else:
-                await super().collect()
+            if self.dictation or self.clocked:
+                await self.read_clock()
+            await super().collect()
+        except asyncio.IncompleteReadError:
+            self.ready.set()
         finally:
-            status.cancel()
-            await asyncio.gather(status, return_exceptions=True)
+            if status:
+                status.cancel()
+                await asyncio.gather(status, return_exceptions=True)
+
+    async def read_clock(self):
+        stamp, = struct.unpack("<q", await self.process.stdout.readexactly(8))
+        if self.dictation:
+            # WASAPI and CPython's Windows monotonic clock both use QPC.
+            self.pcm_epoch = stamp / 10_000_000
+        else:
+            self.started_ticks = stamp
+
+
+class WindowsMeetingRecording(WindowsRecording):
+    helper_mode = "meeting"
+    meeting_output_settings = None
+
+    def __init__(self, key, path, mode, *, call_binaries=(), **options):
+        super().__init__(key, path, mode, **options)
+        self.call_binaries = tuple(f"{binary}.exe" for binary in call_binaries)
+
+    async def spawn(self):
+        arguments = ("call", *self.call_binaries) if self.call_binaries else ()
+        if self.meeting_output_settings:
+            arguments = ("output-settings", str(self.meeting_output_settings), *arguments)
+        return await super().spawn(*arguments)
+
+
+class WindowsScreenAudio(WindowsRecording):
+    clocked = True
+    started_ticks = None
+
+    async def spawn(self):
+        return await super().spawn("clock")

@@ -25,7 +25,10 @@ FetchContent_Declare(whisper_cpp
     URL https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/d1be6fde11ac6e0407606b4e42fe72d34add8037
     URL_HASH SHA256=645445da884df6dbd52b30f82d7be7c01d1767c938714e477e786b88d529e9f4
     TLS_VERIFY ON
-    PATCH_COMMAND ${PATCH_EXECUTABLE} -p1 -N -t -F0 -i ${CMAKE_CURRENT_LIST_DIR}/ggml-no-debugger.patch)
+    PATCH_COMMAND ${CMAKE_COMMAND} -DPATCH_EXECUTABLE=${PATCH_EXECUTABLE}
+        -DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/ggml-no-debugger.patch -P ${CMAKE_CURRENT_LIST_DIR}/apply-patch.cmake
+          COMMAND ${CMAKE_COMMAND} -DPATCH_EXECUTABLE=${PATCH_EXECUTABLE}
+        -DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/whisper-threadpool.patch -P ${CMAKE_CURRENT_LIST_DIR}/apply-patch.cmake)
 FetchContent_MakeAvailable(whisper_cpp)
 
 add_library(jarospeech SHARED jarospeech.cpp)

@@ -279,6 +279,53 @@ class MeetingExportTests(unittest.TestCase):
         self.assertIn("Recovered and refreshed.", transcript.read_text())
         self.assertEqual(list(self.folder.iterdir()), [transcript])
 
+    def test_restart_does_not_adopt_an_editor_copy_after_refresh(self):
+        for kind, legacy in (("transcript", False), ("notes", False), ("transcript", True)):
+            with self.subTest(kind=kind, legacy=legacy):
+                key, transcript, notes = self.pair()
+                saved_file = transcript if kind == "transcript" else notes
+                other_file = notes if kind == "transcript" else transcript
+                self.summarize(key, "Timeline", "A summary saved before interruption.", regenerate=True)
+                real_recover = meeting_exports.recover_edit
+
+                def interrupt(store, edit, directory):
+                    if edit["kind"] == kind:
+                        raise KeyboardInterrupt
+                    return real_recover(store, edit, directory)
+
+                with patch("meeting_exports.recover_edit", side_effect=interrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        meeting_exports.flush(self.store, key=key)
+                if legacy:
+                    with self.store.connection() as db:
+                        pending = db.execute("SELECT * FROM meeting_export_edits WHERE id=? AND kind=?", (key, kind)).fetchone()
+                        db.execute("DELETE FROM meeting_export_edits WHERE id=? AND kind=?", (key, kind))
+                        db.execute("INSERT INTO meeting_export_edits VALUES(?,?,?,?,?,?)", tuple(pending))
+                contents = saved_file.read_bytes()
+                self.assertIn(b"A summary saved before interruption.", contents)
+                editor_copy = self.folder / "External editor save.tmp"
+                editor_copy.write_bytes(contents)
+                self.assertNotEqual(editor_copy.stat().st_ino, saved_file.stat().st_ino)
+                editor_copy.replace(saved_file)
+
+                self.store = SessionStore(self.store.root)
+                meeting_exports.flush(self.store, key=key)
+                self.assertEqual(self.store.rename_meeting(key, "Review after restart"), "Review after restart")
+                self.summarize(key, "New generated title", "A later summary.", regenerate=True)
+                meeting_exports.flush(self.store, key=key)
+                self.assertEqual(self.store.get(key)["name"], "Review after restart")
+                self.assertEqual(saved_file.read_bytes(), contents)
+                self.assertIn("A later summary.", other_file.read_text())
+
+                self.age(key)
+                trash = self.root / key
+                trash.mkdir()
+                self.assertEqual(self.store.expire_meetings(lambda path: shutil.move(path, trash / path.name)), [])
+                self.assertEqual(saved_file.read_bytes(), contents)
+                self.assertFalse(other_file.exists())
+                self.assertTrue((trash / other_file.name).exists())
+                self.assertEqual(list(self.folder.glob(".jard-export-*")), [])
+
     def test_expiry_keeps_manual_copy_even_when_it_replaces_the_original_bytes(self):
         key, transcript, notes = self.pair()
         saved = transcript.read_bytes()
@@ -426,6 +473,32 @@ class MeetingExportTests(unittest.TestCase):
         self.assertEqual(set(self.folder.iterdir()), targets)
         self.assertIn(quote(export["filename"]), (self.folder / export["notesFilename"]).read_text())
         self.assertEqual(restarted.get(key)["name"], "Morning handoff")
+
+    def test_rename_cleanup_preserves_a_save_to_the_previous_filename(self):
+        key, transcript, notes = self.pair()
+        with self.store.connection() as db:
+            meeting_exports.set_descriptive_names(db, True)
+        self.store.rename_meeting(key, "Morning handoff")
+        real_listdir = os.listdir
+        saved = False
+
+        def save_after_publication(directory):
+            nonlocal saved
+            with self.store.connection() as db:
+                applied = db.execute("SELECT applied FROM meeting_export_renames WHERE id=?", (key,)).fetchone()
+            if not saved and applied and applied[0]:
+                saved = True
+                transcript.write_text("The editor saved to the previous filename.")
+            return real_listdir(directory)
+
+        with patch("meeting_exports.os.listdir", side_effect=save_after_publication):
+            meeting_exports.flush(self.store, key=key)
+        self.assertTrue(saved)
+        self.assertTrue(transcript.is_file())
+        self.assertEqual(transcript.read_text(), "The editor saved to the previous filename.")
+        export = self.store.get(key)["meetingExport"]
+        self.assertEqual((self.folder / export["filename"]).read_bytes(), transcript.read_bytes())
+        self.assertFalse(notes.exists())
 
     def test_title_updates_markdown_with_stable_filenames_by_default(self):
         key, transcript, notes = self.pair()

@@ -24,7 +24,12 @@ async function run() {
     await page.addInitScript(path => {
       window.copied = []
       window.guideActions = []
+      window.ruleActions = []
       Object.defineProperty(navigator, "clipboard", {value: {writeText: async text => window.copied.push(text)}})
+      const rules = Array.from({length: 20}, (_, i) => ({
+        id: String(i), kind: "site", source: `project-${i}.example.test`, target: "old-chat", title: "Old chat", automatic: false,
+      }))
+      const directory = "/projects/" + "nested-project-folder/".repeat(16)
       const agents = [
         {agent: "codex", found: true, state: "missing", path: "/fixture/.agents/skills/jaro-annotate/SKILL.md"},
         {agent: "claude", found: true, state: "different", path: "/fixture/.claude/skills/jaro-annotate/SKILL.md"},
@@ -35,6 +40,13 @@ async function run() {
         if (command === "jard.agentSetup") return {cli: path}
         if (command === "jard.permission") return {status: "granted"}
         if (command === "jard.annotation") return {phase: "idle"}
+        if (command === "jard.annotationRules") {
+          window.ruleActions.push(payload)
+          return {managed: false, rules}
+        }
+        if (command === "jard.annotationDestinations") {
+          return {service: "local-fixture", sessions: [{id: "new-chat", title: "New chat", directory}]}
+        }
         if (command === "jard.annotationAgentSkill") {
           window.guideActions.push(payload)
           if (payload.action === "guide") return {markdown: "# Jaro guide fixture\n"}
@@ -86,6 +98,36 @@ async function run() {
     }
     await page.setViewportSize({width: 1050, height: 760})
     await page.getByRole("tablist", {name: "Settings", exact: true}).getByRole("tab", {name: "Annotate"}).click()
+    await page.setViewportSize({width: 360, height: 440})
+    const manage = page.getByRole("button", {name: "Manage rules", exact: true})
+    await manage.click()
+    const ruleDialog = page.getByRole("dialog", {name: "Auto-send rules"})
+    const lastRule = ruleDialog.getByRole("button", {name: "Change chat for project-19.example.test"})
+    await lastRule.waitFor()
+    const body = ruleDialog.locator(".meeting-calls-body")
+    assert(await body.evaluate(el => el.scrollHeight > el.clientHeight))
+    assert(await body.evaluate(el => el.scrollWidth <= el.clientWidth), "Saved rules must fit the dialog")
+    await lastRule.click()
+    const chat = ruleDialog.getByRole("combobox", {name: "OpenCode chat", exact: true})
+    await chat.waitFor()
+    assert(await body.evaluate(el => el.scrollWidth <= el.clientWidth), "A long chat path must fit the dialog")
+    await ruleDialog.getByRole("combobox", {name: "Destination", exact: true}).selectOption("project")
+    const projects = ruleDialog.getByRole("combobox", {name: "Known OpenCode projects", exact: true})
+    await projects.selectOption({index: 1})
+    assert(await body.evaluate(el => el.scrollWidth <= el.clientWidth), "A long project path must fit the dialog")
+    const folder = await ruleDialog.getByRole("textbox", {name: "OpenCode project folder"}).inputValue()
+    await ruleDialog.getByRole("button", {name: "Save destination", exact: true}).click()
+    await lastRule.waitFor()
+    assert.deepEqual(await page.evaluate(() => window.ruleActions.at(-1)), {
+      action: "retarget", id: "19", target: folder, project: true, service: "local-fixture",
+    })
+    const done = ruleDialog.getByRole("button", {name: "Done", exact: true})
+    const bounds = await done.boundingBox()
+    assert(bounds && bounds.y >= 0 && bounds.y + bounds.height <= 440, "Done stays visible in the short window")
+    await done.click()
+    await ruleDialog.waitFor({state: "hidden"})
+    await page.waitForFunction(() => document.activeElement?.textContent?.trim() === "Manage rules")
+    await page.setViewportSize({width: 1050, height: 760})
     const agents = page.getByRole("region", {name: "Agents"})
     assert.deepEqual(await page.evaluate(() => window.guideActions), [])
     await agents.getByText("Capture review guides", {exact: true}).click()
@@ -134,7 +176,7 @@ async function run() {
         assert.equal(await portable.evaluate(() => window.copied.at(-1)), `codex mcp add jaro -- ${quotedCLI} mcp`)
       } finally { await portable.close() }
     }
-    console.log("WebKit verified CLI and MCP setup for macOS, Linux, and Windows, and annotation guide management.")
+    console.log("WebKit verified CLI and MCP setup, annotation guide management, and editing auto-send rules in a short window.")
   } finally { await browser.close() }
 }
 

@@ -16,22 +16,26 @@ from uuid import uuid4
 def exercise(executable, folder, mode):
     path = folder / (mode + ".wav")
     path.touch()
-    tracks = {source: Path(f"{path}.{source}.wav") for source in ("mic", "system")} if mode == "stop" else {}
+    keep_tracks = mode in ("stop", "ordinary")
+    tracks = {source: Path(f"{path}.{source}.wav") for source in ("mic", "system")} if keep_tracks else {}
     for track in tracks.values():
         track.touch()
-    options = ["--separate-tracks"] if tracks else []
+    options = [{"stop": "--separate-tracks", "ordinary": "--source-tracks"}[mode]] if keep_tracks else []
     child = subprocess.Popen([executable, "record", "--mode", "both", "--output", str(path), *options],
                              env={**os.environ, "JARD_TEST_INPUT_LOSS": str(int(mode == "loss"))},
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         events = []
-        request = str(uuid4()) if tracks else None
+        request = str(uuid4()) if mode == "stop" else None
         for line in child.stdout:
             item = json.loads(line)
             events.append(item)
             if item["event"] == "levels" and item["seconds"] >= 2.25:
                 if mode == "stop":
                     child.stdin.write(f"copy {request}\nstop\n")
+                    child.stdin.flush()
+                elif mode == "ordinary":
+                    child.stdin.write("stop\n")
                     child.stdin.flush()
                 elif mode == "eof":
                     child.stdin.close()
@@ -45,7 +49,7 @@ def exercise(executable, folder, mode):
         assert events[0]["event"] == "started", events
         assert any(e["event"] == "levels" and e["system"] == .5 and e["mic"] == .25 for e in events)
         readings = [e["meetingRms"] for e in events if "meetingRms" in e]
-        if tracks:
+        if mode == "stop":
             assert 0.5 in readings, events
         else:
             assert not readings, events
@@ -298,6 +302,112 @@ def exercise_system_fallback(executable, root, *, scenario="waiting"):
         print("A waiting tap never reported ready. ScreenCaptureKit fallback began on the same clock while the mic kept recording.")
 
 
+def exercise_combined_session_recovery(executable, root, source):
+    mix = root / f"session-reconnect-{source}.wav"
+    mic = Path(f"{mix}.mic.wav")
+    system = Path(f"{mix}.system.wav")
+    for path in (mix, mic, system):
+        path.touch()
+    scenario = {"JARD_TEST_SESSION_MIC_GAP": "1"} if source == "mic" else {"JARD_TEST_SYSTEM_FALLBACK": "session-restart"}
+    stop_after = 6.6 if source == "mic" else 2.8
+    with subprocess.Popen(
+        [executable, "record", "--mode", "both", "--output", str(mix), "--source-tracks"],
+        env={**os.environ, **scenario}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as child:
+        statuses = []
+        try:
+            for line in child.stdout:
+                event = json.loads(line)
+                if event["event"] == "meetingSystemAudio":
+                    statuses.append(event["available"])
+                elif event["event"] == "levels":
+                    assert "meetingRms" not in event
+                    if event["seconds"] >= stop_after:
+                        break
+            else:
+                raise AssertionError(f"Recording stopped before {source} was restored")
+            events, _ = child.communicate("stop\n", timeout=5)
+            finished = json.loads(events.splitlines()[-1])
+            assert child.returncode == 0 and finished["reason"] == "Stopped", finished
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+    def read(path):
+        with wave.open(str(path), "rb") as audio:
+            frames = audio.getnframes()
+            return struct.unpack(f"<{frames}h", audio.readframes(frames))
+
+    combined, microphone, mac_audio = map(read, (mix, mic, system))
+    assert len(combined) == len(microphone) == len(mac_audio)
+    assert all(abs(value * 2 - local - remote) <= 1 for value, local, remote in zip(combined, microphone, mac_audio))
+    if source == "mic":
+        assert microphone[12_000] == 8192 and microphone[48_000] == 0 and microphone[302_400] == 8192
+        assert mac_audio[12_000:302_400] == (16384,) * 290_400
+    else:
+        assert statuses == [True, False, True], statuses
+        first, restored = mac_audio.index(16384), mac_audio.index(12288)
+        assert not any(mac_audio[48_000:65_000])
+        assert microphone[first + 100:restored + 8000] == (8192,) * (restored + 8000 - first - 100)
+        assert mac_audio[restored:restored + 8000] == (12288,) * 8000
+    print(f"A combined Session kept its mix and synchronized tracks while {source} audio reconnected.")
+
+
+def exercise_combined_session_permissions(executable, root):
+    cases = [
+        ("mac-unavailable", ["--skip-system-audio"], {}, (8192, 0, 4096), 0),
+        ("mic-denied", [], {"JARD_TEST_DENIED_SOURCE": "mic"}, (0, 16384, 8192), 0),
+        ("late-mac-audio", [], {"JARD_TEST_DENIED_SOURCE": "mic", "JARD_TEST_SYSTEM_START_PACKET": "190"},
+         (0, 16384, 8192), 3.8),
+        ("both-denied", [], {"JARD_TEST_DENIED_SOURCE": "mic", "JARD_TEST_SYSTEM_FALLBACK": "denied"}, None, 0),
+    ]
+    for name, flags, scenario, values, silence in cases:
+        mix = root / f"{name}.wav"
+        tracks = (Path(f"{mix}.mic.wav"), Path(f"{mix}.system.wav"), mix)
+        for path in tracks:
+            path.touch()
+        with subprocess.Popen(
+            [executable, "record", "--mode", "both", "--output", str(mix), "--source-tracks", *flags],
+            env={**os.environ, **scenario}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as child:
+            events = []
+            try:
+                for line in child.stdout:
+                    event = json.loads(line)
+                    events.append(event)
+                    if event["event"] == "finished" or (event.get("seconds", 0) >= (silence + .23 if silence else .75)
+                                                        and (silence == 0 or event.get("system", 0))):
+                        break
+                if events[-1]["event"] == "finished":
+                    child.wait(timeout=5)
+                else:
+                    tail, _ = child.communicate("stop\n", timeout=5)
+                    events.extend(map(json.loads, tail.splitlines()))
+                assert events[0]["mode"] == "both" and child.returncode == 0, events
+                assert events[-1]["event"] == "finished", events
+                if values is None:
+                    assert "Neither audio source has recording access" in events[-1]["reason"], events
+                else:
+                    assert events[-1]["reason"] == "Stopped", events
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        for index, path in enumerate(tracks):
+            with wave.open(str(path), "rb") as audio:
+                if values is None:
+                    assert audio.getnframes() == 0
+                else:
+                    if silence:
+                        assert not any(audio.readframes(round((silence - .05) * 48_000)))
+                    audio.setpos(round(silence * 48_000) + (4_800 if silence else 16_000))
+                    assert struct.unpack("<h", audio.readframes(1)) == (values[index],)
+        if "JARD_TEST_DENIED_SOURCE" in scenario:
+            assert events[0]["microphonePermissionDenied"] is True
+        if flags:
+            assert any(event.get("permissionDenied") and event.get("available") is False for event in events)
+    print("Combined Session startup preserved either permitted track and produced no audio when both permissions were refused.")
+
+
 def exercise_timed_tails(executable, root):
     def wait_for(child, kind, seconds=0):
         for line in child.stdout:
@@ -306,7 +416,10 @@ def exercise_timed_tails(executable, root):
                 return event
         raise AssertionError(f"Recorder exited before {kind}.")
 
-    for warm, speech_end, expected in ((False, 24, 0.2), (True, 36, 0.47), (False, 80, 0.6), (True, 80, 0.6)):
+    cases = ((False, 16, .04), (True, 16, .04), (False, 24, .2), (True, 36, .47),
+             (False, 80, .6), (True, 80, .6))
+    for warm, speech_end, expected in cases:
+        quiet_release = expected == .04
         path = root / f"tail-{warm}-{speech_end}.wav"
         path.touch()
         args = ["warm"] if warm else ["record", "--mode", "mic", "--output", str(path), "--meter"]
@@ -319,18 +432,23 @@ def exercise_timed_tails(executable, root):
                     wait_for(child, "warmReady")
                     child.stdin.write(json.dumps({"start": str(path), "preRoll": False}) + "\n")
                     child.stdin.flush()
-                wait_for(child, "levels", seconds=0.4)
+                wait_for(child, "levels", seconds=.65 if quiet_release else .4)
                 # The host shortcut clock is mach_absolute_time, also used by Python's perf_counter here.
                 release = time.perf_counter()
-                time.sleep(0.09)  # Relay delay must not move the release point in the WAV.
+                if not quiet_release:
+                    time.sleep(0.09)  # Relay delay must not move the release point in the WAV.
                 child.stdin.write(f"finish {release:.9f}\n")
                 child.stdin.flush()
                 finish = wait_for(child, "finished")
                 with wave.open(str(path), "rb") as stream:
                     before_release = finish["releaseFrame"] / stream.getframerate()
                     tail = stream.getnframes() / stream.getframerate() - before_release
-                    assert 0.39 <= before_release <= 0.53, finish
+                    low, high = (.64, .80) if quiet_release else (.39, .53)
+                    assert low <= before_release <= high, finish
                     assert abs(tail - expected) < (0.065 if expected == 0.47 else 0.0001), finish
+                    if quiet_release:
+                        assert any(stream.readframes(finish["releaseFrame"])), "The earlier speech must remain in the WAV."
+                        assert not any(stream.readframes(stream.getnframes())), "The shorter tail must contain only silence."
                 if warm:
                     wait_for(child, "takeEnded")
                     child.stdin.close()
@@ -338,7 +456,7 @@ def exercise_timed_tails(executable, root):
             finally:
                 if child.poll() is None:
                     child.kill()
-    print("Timed cold and warm WAVs keep the short ending, grow into a pause, and enforce the full tail cap.")
+    print("Timed cold and warm WAVs keep speech, shorten confirmed quiet, grow into a pause, and enforce the full tail cap.")
 
     path = root / "tail-before-start.wav"
     path.touch()
@@ -454,7 +572,7 @@ if __name__ == "__main__":
         failure = json.loads(result.stdout)
         assert result.returncode == 1 and failure["interruption"] == "microphone" and failure["failedAt"] > 0, failure
         assert path.stat().st_size == 0
-        results = [pool.submit(exercise, sys.argv[1], Path(tmp), mode) for mode in ["stop", "eof", "term", "kill", "loss"]]
+        results = [pool.submit(exercise, sys.argv[1], Path(tmp), mode) for mode in ["stop", "ordinary", "eof", "term", "kill", "loss"]]
         for task in results:
             print(task.result(timeout=20))
         exercise_microphone_only(sys.argv[1], Path(tmp))
@@ -467,6 +585,9 @@ if __name__ == "__main__":
         exercise_system_fallback(sys.argv[1], Path(tmp), scenario="open")
         exercise_system_fallback(sys.argv[1], Path(tmp), scenario="recover")
         exercise_system_fallback(sys.argv[1], Path(tmp), scenario="denied")
+        exercise_combined_session_recovery(sys.argv[1], Path(tmp), "mic")
+        exercise_combined_session_recovery(sys.argv[1], Path(tmp), "system")
+        exercise_combined_session_permissions(sys.argv[1], Path(tmp))
         exercise_timed_tails(sys.argv[1], Path(tmp))
         exercise_microphone_interruption(sys.argv[1], Path(tmp))
         exercise_abandoned_cold_open(sys.argv[1], Path(tmp))

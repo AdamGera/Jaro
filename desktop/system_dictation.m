@@ -62,6 +62,7 @@ static const CGEventFlags defaultAnnotationFlags = kCGEventFlagMaskAlternate | k
 static const CGEventFlags meetingPasteFlags = kCGEventFlagMaskAlternate | kCGEventFlagMaskControl;
 static const NSUInteger clipboardLimit = 16 * 1024 * 1024;
 static const int64_t caretPasteKeyGap = 15 * NSEC_PER_MSEC;
+static const int64_t remoteTypingLeadIn = 50 * NSEC_PER_MSEC;
 static const int64_t pasteSettle = 100 * NSEC_PER_MSEC;
 static const int64_t pasteRestoreDelay = 500 * NSEC_PER_MSEC;
 static const PasteboardFlavorFlags writableClipboardFlags = kPasteboardFlavorSenderOnly | kPasteboardFlavorSenderTranslated |
@@ -562,7 +563,7 @@ typedef struct {
 typedef struct {
     CFMachPortRef port;
     CFRunLoopSourceRef source;
-    NSTimeInterval retryAt;
+    NSTimeInterval retryAt, retryDelay;
     BOOL interruptionReported;
 } JardEventTap;
 
@@ -590,18 +591,27 @@ static void JardEnableEventTap(JardEventTap *tap) {
 // Returns whether a previously attached tap had a gap, even if it recovered.
 static BOOL JardMaintainEventTap(JardEventTap *tap, CGEventTapLocation location, CGEventTapOptions options,
                                 CGEventMask mask, CGEventTapCallBack callback, void *context, NSString *label) {
-    if (JardEventTapEnabled(tap)) return NO;
+    if (JardEventTapEnabled(tap)) {
+        tap->retryAt = tap->retryDelay = 0;
+        tap->interruptionReported = NO;
+        return NO;
+    }
     BOOL attached = tap->port != NULL;
     BOOL interrupted = attached && !tap->interruptionReported;
     JardEnableEventTap(tap);
     if (JardEventTapEnabled(tap)) {
+        tap->retryAt = tap->retryDelay = 0;
         tap->interruptionReported = NO;
         NSLog(@"Jaro re-enabled its %@ event tap.", label);
         return interrupted;
     }
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    if (now < tap->retryAt) return interrupted;
+    if (now < tap->retryAt) {
+        if (interrupted) tap->interruptionReported = YES;
+        return interrupted;
+    }
     BOOL recovering = attached || tap->retryAt > 0;
+    NSTimeInterval nextDelay = tap->retryDelay ? MIN(60, tap->retryDelay * 2) : 5;
     JardDetachEventTap(tap);
     tap->port = CGEventTapCreate(location, kCGHeadInsertEventTap, options, mask, callback, context);
     if (tap->port) tap->source = CFMachPortCreateRunLoopSource(NULL, tap->port, 0);
@@ -612,10 +622,12 @@ static BOOL JardMaintainEventTap(JardEventTap *tap, CGEventTapLocation location,
     if (!tap->source || !JardEventTapEnabled(tap)) {
         if (!recovering || attached) NSLog(@"Jaro could not attach its %@ event tap. It will retry.", label);
         JardDetachEventTap(tap);
-        tap->retryAt = now + 5;
     } else if (recovering) {
         NSLog(@"Jaro recreated its %@ event tap.", label);
     }
+    // Keep the backoff until a subsequent check confirms the replacement works.
+    tap->retryAt = now + nextDelay;
+    tap->retryDelay = nextDelay;
     return interrupted;
 }
 
@@ -3911,7 +3923,14 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
         if (style == JardInsertPaced) delivery.layout = JardTypingLayout();
         delivery.generation = ++self.typedOutputGeneration;
         self.transcribing = YES;
-        [self continueTyping:delivery];
+        if (style == JardInsertPaced && text.length) {
+            // The remote session can still be applying the shortcut release to its focused field.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, remoteTypingLeadIn), dispatch_get_main_queue(), ^{
+                [self continueTyping:delivery];
+            });
+        } else {
+            [self continueTyping:delivery];
+        }
         return;
     }
     NSPasteboard *board = [self pasteboard];

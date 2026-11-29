@@ -68,7 +68,8 @@ def stage_launchers(target, zig):
     target.mkdir()
     args = [zig, "cc", "-target", "x86_64-windows-gnu", "-O2", "-Wall", "-Wextra",
             "-Werror", "-municode", HERE / "launch.c", "-lshell32"]
-    subprocess.run([*args, HERE / "shortcut_repair.c", "-Wl,--subsystem,windows", "-lole32", "-luuid", "-luser32",
+    subprocess.run([*args, HERE / "shortcut_repair.c", HERE / "cli_path.c", "-Wl,--subsystem,windows",
+                    "-lole32", "-luuid", "-luser32", "-ladvapi32",
                     "-o", target / "Jaro.exe"], check=True)
     subprocess.run([*args, "-DJARO_CONSOLE", "-o", target / "jardctl.exe"], check=True)
     for debug in target.glob("*.pdb"):

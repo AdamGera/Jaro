@@ -16,6 +16,8 @@ from x11_paste import X11Paste
 
 DEFAULT_SHORTCUT = "Ctrl+Alt+Shift+D"
 RECOVERY_SHORTCUT = "Ctrl+Alt+V"
+x11_shortcut_parts = partial(shortcut_parts, mouse_buttons=32)
+PRIMARY_MOUSE_BUTTONS = (1, 3, 2)
 MODIFIER_KEYS = {
     "Ctrl": ("Control_L", "Control_R"),
     "Alt": ("Alt_L", "Alt_R"),
@@ -37,24 +39,33 @@ def lock_masks(connection, mapping):
     return locks
 
 
+def shortcut_modifier(connection, name, mapping):
+    keys = {keycode(connection, symbol) for symbol in MODIFIER_KEYS[name]} - {0}
+    masks = {1 << index for index, group in enumerate(mapping) if keys.intersection(group)}
+    return masks.pop() if len(masks) == 1 else 0
+
+
 def resolve_shortcut(connection, shortcut, mapping, locks):
-    _, selected, keysym = shortcut_parts(shortcut)
+    _, selected, keysym = x11_shortcut_parts(shortcut)
     if selected == ["Ctrl", "Alt"] and keysym in {f"F{index}" for index in range(1, 13)}:
         raise CaptureError("X11 reserves Ctrl+Alt+F1 through Ctrl+Alt+F12 for switching consoles.")
-    key = keycode(connection, keysym)
-    if not key:
+    if keysym.startswith("mouse"):
+        button = int(keysym[5:])
+        # X11 reserves buttons 4–7 for scrolling.
+        trigger = (X.ButtonPress, PRIMARY_MOUSE_BUTTONS[button - 1] if button <= 3 else button + 4)
+    else:
+        trigger = (X.KeyPress, keycode(connection, keysym))
+    if not trigger[1]:
         raise CaptureError(f"{shortcut} has no matching key in the current X11 keyboard layout.")
     modifier_mask = 0
     for name in selected:
-        keys = {keycode(connection, symbol) for symbol in MODIFIER_KEYS[name]} - {0}
-        masks = {1 << index for index, group in enumerate(mapping) if keys.intersection(group)}
-        if len(masks) != 1:
+        mask = shortcut_modifier(connection, name, mapping)
+        if not mask:
             raise CaptureError(f"X11 could not resolve the {name} modifier for this shortcut.")
-        mask = masks.pop()
         if mask & modifier_mask or any(mask & lock for lock in locks):
             raise CaptureError(f"X11 cannot distinguish the modifiers in {shortcut}.")
         modifier_mask |= mask
-    return key, modifier_mask
+    return trigger, modifier_mask
 
 
 def supported():
@@ -69,14 +80,14 @@ class X11Dictation(LinuxDictation):
     def __init__(self, state, transcribe, history):
         super().__init__(state, transcribe, history)
         try:
-            self.shortcut = shortcut_parts(history.desktop_shortcut() or DEFAULT_SHORTCUT)[0]
+            self.shortcut = x11_shortcut_parts(history.desktop_shortcut() or DEFAULT_SHORTCUT)[0]
         except (*HISTORY_ERRORS, CaptureError):
             self.shortcut = DEFAULT_SHORTCUT
 
         self.raw_shortcut = ""
         try:
             if saved := history.desktop_shortcut(raw=True):
-                self.raw_shortcut = shortcut_parts(saved)[0]
+                self.raw_shortcut = x11_shortcut_parts(saved)[0]
         except (*HISTORY_ERRORS, CaptureError):
             pass
         self.raw_shortcut_error = ""
@@ -95,6 +106,8 @@ class X11Dictation(LinuxDictation):
         self.field_task = None
         self.last_insertion = None
         self.listener = None
+        self.held_buttons = {}
+        self.recording_mouse = None
 
     @property
     def enabled(self):
@@ -107,22 +120,91 @@ class X11Dictation(LinuxDictation):
                 "cancelShortcut": "Esc" if self.enabled and self.shortcut_mode != "hold" and not conflict else "",
                 "cancelShortcutConflict": conflict}
 
-    @staticmethod
-    def grab(connection, key, modifiers, locks, *, preserve=None):
-        if not key:
+    async def record_mouse_shortcut(self, capture, pid, disconnected):
+        if self.recording_mouse:
+            raise CaptureError("A mouse shortcut is already being recorded.")
+        if self.busy or self.action_pending() or self.pressed_at is not None or self.tap_timer is not None or self.held_buttons:
+            raise CaptureError("Finish the current dictation before recording a shortcut.")
+        cancelled = asyncio.Event()
+        self.recording_mouse = (capture, cancelled)
+        try:
+            # This connection owns only the temporary grab. Closing it releases the pointer on every exit.
+            with closing(display.Display()) as connection:
+                focus = connection.get_input_focus().focus
+                target = await self.accessible_window(focus, include_title=False, connection=connection)
+                if target is None or target.pid != pid:
+                    raise CaptureError("Focus Jaro to record a mouse shortcut.")
+                window = connection.create_resource_object("window", target.id)
+                async with asyncio.timeout(20):
+                    return await self.capture_mouse_button(connection, window, focus, cancelled, disconnected)
+        except TimeoutError as failure:
+            raise CaptureError("Mouse shortcut recording timed out. Try again.") from failure
+        except (OSError, error.DisplayError, error.ConnectionClosedError, error.XError) as failure:
+            raise CaptureError("Could not record a mouse shortcut on X11.") from failure
+        finally:
+            self.recording_mouse = None
+
+    def cancel_mouse_shortcut(self, capture):
+        if self.recording_mouse and self.recording_mouse[0] == capture:
+            self.recording_mouse[1].set()
+
+    async def capture_mouse_button(self, connection, window, focus, cancelled, disconnected):
+        mapping = connection.get_modifier_mapping()
+        locks = lock_masks(connection, mapping)
+        modifiers = {name: shortcut_modifier(connection, name, mapping) for name in MODIFIER_KEYS}
+        grabbed = False
+        pressed = None
+        while not self.state.draining and not cancelled.is_set() and not await disconnected():
+            if self.busy or self.action_pending():
+                raise CaptureError("Finish the current dictation before recording a shortcut.")
+            if connection.get_input_focus().focus != focus:
+                raise CaptureError("Mouse shortcut recording lost focus.")
+            # Wait for the click that opened the recorder to be released.
+            if not grabbed and not (window.query_pointer().mask & 0x1f00):
+                status = window.grab_pointer(False, X.ButtonPressMask | X.ButtonReleaseMask,
+                                             X.GrabModeAsync, X.GrabModeAsync, X.NONE, X.NONE, X.CurrentTime)
+                if status not in (X.GrabSuccess, X.AlreadyGrabbed):
+                    raise CaptureError("Could not record a mouse shortcut on X11.")
+                grabbed = status == X.GrabSuccess
+            while grabbed and connection.pending_events():
+                event = connection.next_event()
+                if event.type == X.ButtonRelease and pressed is not None and event.detail == pressed.detail:
+                    geometry = window.get_geometry()
+                    if not (pressed.same_screen and 0 <= pressed.event_x < geometry.width
+                            and 0 <= pressed.event_y < geometry.height):
+                        raise CaptureError("Press a mouse button inside Jaro to record the shortcut.")
+                    state = pressed.state & 0xff & ~max(locks)
+                    names = [name for name, mask in modifiers.items() if state & mask]
+                    button = PRIMARY_MOUSE_BUTTONS[pressed.detail - 1] if pressed.detail <= 3 else pressed.detail - 4
+                    label = "+".join((*names, f"Mouse {button}"))
+                    _, mask = resolve_shortcut(connection, label, mapping, locks)
+                    if mask != state:
+                        raise CaptureError("Release unrecognized modifiers and try the mouse shortcut again.")
+                    return label
+                if event.type == X.ButtonPress and pressed is None and (1 <= event.detail <= 3 or 8 <= event.detail <= 36):
+                    pressed = event
+            await asyncio.sleep(.025)
+        return None
+
+    @classmethod
+    def grab(cls, connection, trigger, modifiers, locks, *, preserve=None):
+        kind, code = trigger
+        if not code:
             return None
         failed = error.CatchError()
         root = connection.screen().root
         masks = {modifiers | lock for lock in locks}
-        additional = masks - preserve[1] if preserve and preserve[0] == key else masks
+        additional = masks - preserve[1] if preserve and preserve[0] == trigger else masks
         for mask in additional:
-            root.grab_key(key, mask, False, X.GrabModeAsync, X.GrabModeAsync, onerror=failed)
+            if kind == X.ButtonPress:
+                root.grab_button(code, mask, False, X.ButtonPressMask | X.ButtonReleaseMask,
+                                 X.GrabModeAsync, X.GrabModeAsync, X.NONE, X.NONE, onerror=failed)
+            else:
+                root.grab_key(code, mask, False, X.GrabModeAsync, X.GrabModeAsync, onerror=failed)
         connection.sync()
         if failed.get_error() is None:
-            return key, masks
-        for mask in additional:
-            root.ungrab_key(key, mask)
-        connection.flush()
+            return trigger, masks
+        cls.ungrab(connection, (trigger, additional))
         return None
 
     def enable(self):
@@ -185,17 +267,20 @@ class X11Dictation(LinuxDictation):
 
     @staticmethod
     def ungrab(connection, binding, *, preserve=None):
-        key, masks = binding
-        if preserve and preserve[0] == key:
+        trigger, masks = binding
+        if preserve and preserve[0] == trigger:
             masks = masks - preserve[1]
+        kind, code = trigger
         root = connection.screen().root
+        release = root.ungrab_button if kind == X.ButtonPress else root.ungrab_key
         for mask in masks:
-            root.ungrab_key(key, mask)
+            release(code, mask)
         connection.flush()
 
     async def change_shortcut(self, value, *, raw=False):
-        shortcut = "" if raw and value == "" else shortcut_parts(value)[0]
-        if self.busy or self.action_pending() or self.pressed_at is not None or self.tap_timer is not None:
+        shortcut = "" if raw and value == "" else x11_shortcut_parts(value)[0]
+        if (self.busy or self.action_pending() or self.pressed_at is not None or self.tap_timer is not None
+                or self.held_buttons or self.recording_mouse):
             raise CaptureError("Finish the current dictation before changing the shortcut.")
         current = self.raw_shortcut if raw else self.shortcut
         if current == shortcut and (not raw or not self.raw_shortcut_error):
@@ -213,20 +298,22 @@ class X11Dictation(LinuxDictation):
                     connection = display.Display()
                 mapping = connection.get_modifier_mapping()
                 locks = lock_masks(connection, mapping)
-                key, modifiers = resolve_shortcut(connection, shortcut, mapping, locks)
-                if (key, modifiers) == self.resolve_recovery(connection, mapping, locks):
+                trigger, modifiers = resolve_shortcut(connection, shortcut, mapping, locks)
+                if (trigger, modifiers) == self.resolve_recovery(connection, mapping, locks):
                     raise CaptureError("This shortcut is reserved for Paste last dictation.")
                 other_key = None
                 if other:
                     with suppress(CaptureError):
                         other_key = resolve_shortcut(connection, other, mapping, locks)
-                if (key, modifiers) == other_key:
+                if (trigger, modifiers) == other_key:
                     raise CaptureError("Choose different shortcuts for regular dictation and dictation without processing.")
-                keys = connection.query_keymap()
-                if keys[key // 8] & (1 << (key % 8)):
-                    raise CaptureError("Release the new shortcut before saving it.")
-                if (key, {modifiers | lock for lock in locks}) != previous:
-                    candidate = self.grab(connection, key, modifiers, locks, preserve=previous)
+                kind, code = trigger
+                if kind == X.KeyPress:
+                    keys = connection.query_keymap()
+                    if keys[code // 8] & (1 << (code % 8)):
+                        raise CaptureError("Release the new shortcut before saving it.")
+                if (trigger, {modifiers | lock for lock in locks}) != previous:
+                    candidate = self.grab(connection, trigger, modifiers, locks, preserve=previous)
                     if candidate is None:
                         raise CaptureError(f"{shortcut} is already in use.")
             try:
@@ -261,22 +348,19 @@ class X11Dictation(LinuxDictation):
 
     def update_cancel_binding(self, connection, held):
         # A held Escape keeps its grab until the physical release, including auto-repeat.
-        if self.cancel_binding and self.cancel_binding[0] in held:
+        if self.cancel_binding and self.cancel_binding[0][1] in held:
             return
         active = self.enabled and not self.state.draining and self.can_cancel and (
             self.cancel_attempted or self.shortcut_mode == "tap" or self.shortcut_take == "locked")
         if active and not self.cancel_attempted:
             self.cancel_attempted = True
             key = connection.keysym_to_keycode(XK.string_to_keysym("Escape"))
-            self.cancel_binding = self.grab(connection, key, 0, self.cancel_locks)
+            self.cancel_binding = self.grab(connection, (X.KeyPress, key), 0, self.cancel_locks)
         elif not active and self.cancel_attempted:
             self.cancel_attempted = False
             binding, self.cancel_binding = self.cancel_binding, None
             if binding:
-                root = connection.screen().root
-                for mask in binding[1]:
-                    root.ungrab_key(binding[0], mask)
-                connection.flush()
+                self.ungrab(connection, binding)
 
     async def monitor(self, connection):
         held = {}
@@ -290,27 +374,35 @@ class X11Dictation(LinuxDictation):
                             and event.mode in (X.NotifyNormal, X.NotifyWhileGrabbed)):
                         self.last_insertion = None
                         self.clear_focus()
-                    if event.type != X.KeyPress:
+                    if event.type == X.ButtonRelease:
+                        if (raw := self.held_buttons.pop(event.detail, None)) is not None:
+                            self.shortcut_edge(False, raw=raw)
+                        continue
+                    if event.type not in (X.KeyPress, X.ButtonPress):
+                        continue
+                    if self.recording_mouse:
                         continue
                     key = event.detail
+                    trigger = (event.type, key)
+                    pressed = self.held_buttons if event.type == X.ButtonPress else held
                     modifiers = event.state & 0xff
-                    if self.phase == "pasting" and self.recovery_binding and key != self.recovery_binding[0]:
+                    if self.phase == "pasting" and self.recovery_binding and trigger != self.recovery_binding[0]:
                         self.clear_focus()
-                    if key in held:
+                    if key in pressed:
                         continue
-                    if self.cancel_binding and key == self.cancel_binding[0] and modifiers in self.cancel_binding[1]:
-                        held[key] = None
+                    if self.cancel_binding and trigger == self.cancel_binding[0] and modifiers in self.cancel_binding[1]:
+                        pressed[key] = None
                         async with self.control:
                             if self.enabled and not self.state.draining:
                                 await self.cancel_dictation()
-                    elif self.binding and key == self.binding[0] and modifiers in self.binding[1]:
-                        held[key] = False
+                    elif self.binding and trigger == self.binding[0] and modifiers in self.binding[1]:
+                        pressed[key] = False
                         self.shortcut_edge(True)
-                    elif self.raw_binding and key == self.raw_binding[0] and modifiers in self.raw_binding[1]:
-                        held[key] = True
+                    elif self.raw_binding and trigger == self.raw_binding[0] and modifiers in self.raw_binding[1]:
+                        pressed[key] = True
                         self.shortcut_edge(True, raw=True)
-                    elif self.recovery_binding and key == self.recovery_binding[0] and modifiers in self.recovery_binding[1]:
-                        held[key] = None
+                    elif self.recovery_binding and trigger == self.recovery_binding[0] and modifiers in self.recovery_binding[1]:
+                        pressed[key] = None
                         if not (self.busy or self.state.draining or self.changing_shortcut) and (self.action is None or self.action.done()):
                             self.watch_focus()
                             self.phase = "pasting"
@@ -336,6 +428,7 @@ class X11Dictation(LinuxDictation):
             self.recovery_binding = None
             self.cancel_binding = None
             self.cancel_attempted = False
+            self.held_buttons.clear()
             await self.cancel_capture(include_pending=True)
             await self.close_field()
             self.display = None
@@ -505,19 +598,19 @@ class X11Dictation(LinuxDictation):
 
     async def disable(self):
         if self.display is not None:
-            root = self.display.screen().root
             with suppress(OSError, error.DisplayError, error.ConnectionClosedError):
+                if any(binding and binding[0][0] == X.ButtonPress for binding in (self.binding, self.raw_binding)):
+                    # Removing a passive grab does not release a button already held.
+                    self.display.ungrab_pointer(X.CurrentTime)
                 for binding in (self.binding, self.raw_binding, self.recovery_binding, self.cancel_binding):
                     if binding is not None:
-                        key, masks = binding
-                        for mask in masks:
-                            root.ungrab_key(key, mask)
-                self.display.flush()
+                        self.ungrab(self.display, binding)
             self.binding = None
             self.raw_binding = None
             self.recovery_binding = None
             self.cancel_binding = None
             self.cancel_attempted = False
+        self.held_buttons.clear()
         await self.cancel_capture(include_pending=True)
         if self.paste is not None:
             await self.paste.wait_for_restore()

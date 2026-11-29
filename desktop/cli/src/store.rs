@@ -1302,6 +1302,8 @@ fn transcript_from_chunks(
     if meeting {
         m.insert("speakerNames".into(), source_labels());
         m.insert("echoSuppressedUtterances".into(), json!(suppressed));
+    } else if let Some(labels) = chunks.iter().find_map(|chunk| chunk.get("speakerNames")) {
+        m.insert("speakerNames".into(), labels.clone());
     }
     if let Some(err) = interruption {
         if !err.is_empty() {

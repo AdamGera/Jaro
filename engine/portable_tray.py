@@ -12,6 +12,7 @@ import subprocess
 from fastapi import HTTPException
 from engine_lifecycle import begin_draining
 from portable_call_pages import Call
+from portable_calls import meeting_capture_phase
 
 logger = logging.getLogger(__name__)
 COMMANDS = {"open", "record", "stop", "copy", "quit"}
@@ -50,18 +51,18 @@ class MeetingTray:
             return "hidden", False
         with suppress(OSError, sqlite3.Error):
             self.key = self.latest()
-        recording = self.state.portable_recording
+        recording_phase, _ = meeting_capture_phase(self.state)
         if self.transcribing:
             with suppress(OSError, sqlite3.Error):
                 with self.state.library.connection() as db:
                     row = db.execute("SELECT status FROM sessions WHERE id=?", (str(self.transcribing),)).fetchone()
                 if not row or row[0] not in ("processing", "queued"):
                     self.transcribing = None
-        if self.action in ("record", "stop"):
-            phase = "starting" if self.action == "record" else "saving"
-        elif self.transcribing:
+        if self.action == "stop" or self.transcribing or recording_phase == "stopping":
             phase = "saving"
-        elif recording and recording.meeting and not self.state.draining:
+        elif self.action == "record" or recording_phase == "starting":
+            phase = "starting"
+        elif recording_phase == "recording" and not self.state.draining:
             phase = "recording"
         else:
             phase = "unavailable" if self.state.status != "ready" or self.busy() else "idle"

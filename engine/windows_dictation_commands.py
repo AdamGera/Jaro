@@ -17,6 +17,9 @@ MEETING_TRASH_ROUTE = "/api/portable/meetings/trash"
 MEETING_COMMAND_ROUTE = "/api/portable/meetings/command"
 ANNOTATION_COMMAND_ROUTE = "/api/portable/annotations/command"
 ONBOARDING_ROUTE = "/api/portable/onboarding/command"
+UPDATE_CHECK_ROUTE = "/api/portable/updates/command/check"
+LOGIN_COMMAND_ROUTE = "/api/portable/login-item/command"
+QUIT_COMMAND_ROUTE = "/api/portable/workspace/command/quit"
 REGISTRY = r"Software\Jaro\Dictation"
 
 
@@ -90,6 +93,18 @@ def dispatch_annotation(root, action, **options):
 
 def dispatch_onboarding(root):
     return request_command(root, ONBOARDING_ROUTE, {}, timeout=5)
+
+
+def dispatch_update_check(root):
+    return request_command(root, UPDATE_CHECK_ROUTE, {}, timeout=5)
+
+
+def dispatch_login(root, enabled=None):
+    return request_command(root, LOGIN_COMMAND_ROUTE, {"enabled": enabled}, timeout=5)
+
+
+def dispatch_quit(root):
+    return request_command(root, QUIT_COMMAND_ROUTE, {}, timeout=12)
 
 
 def request_command(root, route, payload, *, timeout, limit=1024 * 1024):

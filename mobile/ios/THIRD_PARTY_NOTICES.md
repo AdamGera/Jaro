@@ -20,6 +20,14 @@ The app shows these under Settings › Acknowledgements (`JaroMobile/Acknowledge
   "as is" without express or implied warranty. SCOWL's inflections come from WordNet 1.6,
   Copyright 1997 by Princeton University, all rights reserved, provided "as is" without
   warranties (the full notice is in the app); its other sources are public domain.
+- **Leipzig Corpora Collection:** The English typing model adds word counts and spellings
+  derived from the 2023–2025 [English news downloads](https://wortschatz-leipzig.de/en/download)
+  of the Leipzig Corpora Collection, Leipzig University and the Saxon Academy of Sciences
+  and Humanities in Leipzig (D. Goldhahn, T. Eckart, and U. Quasthoff, LREC 2012), licensed
+  under [Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/).
+  The bundled model uses aggregate word counts, site counts, and spellings.
+  The prebuilt model and sidecar are from source revision `f5819f4c4cad7e54151e561ec5fae202864fd29e`;
+  the source copyright is included in [LICENSE](LICENSE).
 - **LDNOOBW:** The keyboard's suggestion filter uses the
   [List of Dirty, Naughty, Obscene, and Otherwise Bad Words](https://github.com/LDNOOBW/List-of-Dirty-Naughty-Obscene-and-Otherwise-Bad-Words/tree/5faf2ba42d7b1c0977169ec3611df25a3c08eb13)
   (LDNOOBW), © 2012–2020 Shutterstock, Inc., and contributors: its English, Spanish,

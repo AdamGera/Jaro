@@ -1691,6 +1691,26 @@
         }
       }
     },
+    "Key flicks": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "下滑按键"
+          }
+        }
+      }
+    },
+    "Flick down on a key to type its small number or symbol": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "向下滑动按键即可输入键上的小号数字或符号"
+          }
+        }
+      }
+    },
     "Keyboard": {
       "localizations": {
         "zh-Hans": {

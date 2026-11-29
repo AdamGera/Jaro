@@ -117,6 +117,7 @@ class SDKDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(proof.json(), {"proof": sdk_proof(record_in_discovery, challenge)})
             sdk_headers = {"Authorization": "Bearer " + record["token"]}
             self.assertEqual((await client.get(health, headers=sdk_headers)).json()["status"], "ready")
+            self.assertIs((await client.get(health, headers=sdk_headers)).json()["desktop"], True)
             self.assertEqual((await client.get(health, headers={**sdk_headers, "Origin": origin})).status_code, 403)
             self.assertEqual((await client.get("/", headers=sdk_headers)).status_code, 403)
             wrong = {"Origin": origin, "X-Jaro-Workspace-Key": record["token"]}

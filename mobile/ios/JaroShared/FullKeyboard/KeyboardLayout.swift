@@ -41,6 +41,7 @@ nonisolated struct KeyboardKey: Equatable, Sendable {
     /// keys (, and !, . and ?), which show both (`KeyboardLayout.padPairs`), and the Dvorak
     /// punctuation keys (<, > and :).
     var shifted: String?
+    var flick: String?
 
     var character: String? {
         if case .character(let text) = kind { return text }

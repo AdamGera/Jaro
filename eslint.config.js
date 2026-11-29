@@ -11,6 +11,7 @@ export default defineConfig([
     'desktop/.native/**',
     'desktop/.build/**',
     'desktop/out/**',
+    'desktop/speech-engine/target/**',
     'desktop/zig-out/**',
     'mobile/android/app/.cxx/**',
     'mobile/android/app/build/**',

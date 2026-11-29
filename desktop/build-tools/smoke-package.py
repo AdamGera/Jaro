@@ -662,6 +662,7 @@ console.log("Packaged Node SDK verified endpoint ownership and transcribed real 
                            check=True, timeout=20)
             second_wav = second_voice.with_suffix(".wav")
             helper("ffmpeg", "-v", "error", "-i", str(second_voice), "-ar", "48000", "-ac", "1", str(second_wav))
+            first_voice_frames = len(samples)
             samples.extend(array("h", [0]) * 24_000)
             with wave.open(str(second_wav)) as wav:
                 samples.extend(array("h", wav.readframes(wav.getnframes())))
@@ -848,6 +849,56 @@ console.log("Packaged Node SDK verified endpoint ownership and transcribed real 
             with api(mic_session["audioUrl"]) as r:
                 assert r.read() == microphone_wav
             print("A regular mic-only recording saved its original WAV and identified two speakers after meeting finalization.", flush=True)
+
+            with api("/api/native/staging?recording=true&separate_tracks=true", b"", token) as r:
+                combined = json.load(r)
+            combined_path = Path(combined["path"])
+            originals = {
+                "mic": samples[:first_voice_frames] + silence[first_voice_frames:],
+                "system": silence[:first_voice_frames] + samples[first_voice_frames:],
+            }
+            paths = {source: combined_path.with_suffix(f".{source}.wav") for source in originals}
+            assert all(path.is_file() for path in paths.values())
+            paths["mix"] = combined_path
+            expected_audio = {}
+            for source, track_samples in {"mix": mix, **originals}.items():
+                path = paths[source]
+                with wave.open(str(path), "wb") as wav:
+                    wav.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+                    wav.writeframes(track_samples.tobytes())
+                expected_audio[source] = path.read_bytes()
+            with api("/api/native/staging", headers=token) as r:
+                listed = next(row for row in json.load(r) if row["id"] == combined["id"])
+                assert listed["meeting"] is False, listed
+            with api(f"/api/native/staging/{combined['id']}/submit?recording=true&recover=true&diarization=true&language=en",
+                     b"", token) as r:
+                combined_id = json.load(r)["id"]
+            assert combined_id == combined["id"]
+            for _ in range(120):
+                with api(f"/api/sessions/{combined_id}") as r:
+                    combined_session = json.load(r)
+                if combined_session["status"] != "processing":
+                    break
+                time.sleep(0.5)
+            assert combined_session["status"] == "complete" and combined_session["recording"], combined_session
+            assert not combined_session.get("meeting") and combined_session["diarization"], combined_session
+            transcript = combined_session["transcript"]
+            assert all(word in transcript["text"].lower() for word in ("library", "rachel")), transcript
+            anchors = {word["text"].lower().strip(",.!?"): word for word in transcript["words"]}
+            mic_word, system_word = anchors["library"], anchors["rachel"]
+            assert mic_word["end"] < first_voice_frames / 48_000 <= system_word["start"], transcript
+            assert mic_word["speaker"] != system_word["speaker"], transcript
+            for word in (mic_word, system_word):
+                assert any(turn["speaker"] == word["speaker"] and turn["start"] <= word["start"] <= turn["end"]
+                           for turn in transcript["segments"]), transcript
+                assert any(span["speaker"] == word["speaker"] for span in transcript["speakerActivity"]), transcript
+            assert set(combined_session["recordingTracks"]) == set(originals)
+            with api(combined_session["audioUrl"]) as r:
+                assert r.read() == expected_audio["mix"]
+            for source, url in combined_session["recordingTracks"].items():
+                with api(url) as r:
+                    assert r.read() == expected_audio[source]
+            print("A recovered combined Session kept its identity, exact source tracks and mix, timed words, and distinct speakers.", flush=True)
 
             pending, exhausted, stranded = seed_pending_meetings(library, samples, silence, token, api)
         finally:

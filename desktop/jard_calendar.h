@@ -11,6 +11,7 @@
 JardCalendarMeeting *JardCalendarOccurrence(NSString *key, NSString *title, NSString *calendar,
     NSDate *start, NSDate *end, BOOL excluded, NSArray<NSString *> *attendees, NSArray<NSString *> *fields);
 BOOL JardCalendarMatchesCall(JardCalendarMeeting *meeting, JardCall *call);
+JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *meetings, JardCall *call, NSDate *now);
 
 @interface JardCalendar : NSObject
 - (instancetype)initWithChanged:(void (^)(void))changed;

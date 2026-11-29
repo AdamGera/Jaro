@@ -1,6 +1,7 @@
 import { AudioLines, Ellipsis, Phone, Square } from "lucide-react"
 import { useInterfaceLanguage } from "@/interface-language"
 import type { DetectedCall, PortableCallControls } from "@/portable-calls"
+import { captureAudioWarning } from "@/portable-capture"
 import { clock } from "@/speaker-activity"
 import { MeetingCalls } from "./meeting-calls"
 import { Button } from "./ui/button"
@@ -33,6 +34,7 @@ export function PortableCallBar({ calls, languages, viewing, canView, onView }: 
   const { status, pending, error } = calls
   const offer = status?.offer
   const active = status?.active
+  const audioWarning = viewing ? "" : captureAudioWarning(active?.missingAudio)
   if (!offer && !active && !error && !status?.message) return null
   return <aside className="portable-call-bar" aria-label={t("Detected call")} onKeyDown={event => {
     if (event.key === "Escape" && offer?.choosing && !pending) {
@@ -86,6 +88,7 @@ export function PortableCallBar({ calls, languages, viewing, canView, onView }: 
         </Button>
       </div>
     </>}
+    {audioWarning && <span role="alert">{t(audioWarning)}</span>}
     {(error || status?.message) && <span role="alert">{t(error || status?.message || "")}</span>}
   </aside>
 }

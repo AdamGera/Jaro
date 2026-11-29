@@ -772,14 +772,14 @@ final class AutocorrectEngine {
         if pool.count < end, token.count <= 3, let model, model.language == language.rawValue {
             let previous = Self.previousWord(beforeInput ?? "", token: token)
             predictions = model.completions(of: lower, after: previous, allowing: { mayOffer($0, after: previous) })
-                .map { Self.matchCase(of: token, onto: $0) }
+                .map { modelCandidateSpelling($0, typed: token) ?? Self.matchCase(of: token, onto: $0) }
             if autoFix == nil, let first = predictions.first(where: { !has($0) }) { pool.append(first) }
         }
 
         // Spatial autocorrect's other readings of your taps.
         if corrects, let decision = decoderDecision(for: token) {
             for reading in decision.readings where pool.count < end && mayOffer(reading.text, replacing: token) {
-                let text = cased(reading.text, typed: token)
+                let text = modelCandidateSpelling(reading.text, typed: token) ?? cased(reading.text, typed: token)
                 if !has(text) {
                     pool.append(text)
                 }
@@ -910,7 +910,7 @@ final class AutocorrectEngine {
                 return nil
             }
             lastFixLanguage = language
-            return withoutAddedCapitals(cased(replacement, typed: token), typed: token)
+            return caseDecoderReplacement(replacement, typed: token)
         }
         let own = ownReplacement(for: token)
         // A name the other dictionary guesses ("Zuri" for "Ziri") is no fix of yours.
@@ -1083,23 +1083,16 @@ final class AutocorrectEngine {
         if isAllCaps { return nil }
 
         // Spatial autocorrect, when on, decides alone: your taps, the word before, and a margin.
-        if let decision = decoderDecision(for: token) {
-            if let replacement = decision.replacement, mayOffer(replacement, replacing: token) {
-                var cased = self.cased(replacement, typed: token)
-                // A missed space after English "i" ("iwant") gives "I want", as "i" alone does.
-                if language.usesEnglishFixes, cased.contains(" ") {
-                    cased = cased.split(separator: " ").map { $0 == "i" ? "I" : String($0) }.joined(separator: " ")
-                }
-                // German spells every noun with a capital, and the German model is lowercase
-                // throughout like the English one: a corrected word the dictionary knows only
-                // capitalised, or `de.capitals` calls a noun, takes its capital ("hsus" -> "haus"
-                // -> "Haus"), as the no-replacement path does below. One word only: a split
-                // reading keeps its second word as read.
-                if addsCapitals, !cased.contains(" "), decoder?.model.language == KeyboardLanguage.german.rawValue {
-                    cased = nounCapitalised(for: cased, typed: token) ?? cased
-                }
-                return withoutAddedCapitals(cased, typed: token)
-            }
+        let decision = decoderDecision(for: token)
+        if let replacement = decision?.replacement, mayOffer(replacement, replacing: token) {
+            return caseDecoderReplacement(replacement, typed: token)
+        }
+        if let spelling = modelSpelling(of: token) {
+            // A recognized literal may keep its casing. Do not let the dictionary
+            // reintroduce capitals through a typo guess when capitalization is off.
+            return addsCapitals && spelling != token && mayOffer(spelling, replacing: token) ? spelling : nil
+        }
+        if decision != nil {
             // A word the model knows lowercase that the dictionary knows only capitalised
             // (a name, day or place), or that German's `de.capitals` calls a noun, typed in
             // lowercase, is capitalised as the dictionary path does ("mary" -> "Mary",
@@ -1142,7 +1135,22 @@ final class AutocorrectEngine {
             }
         }
         guard let bestGuess, bestScore <= 1.35 else { return nil }
+        if addsCapitals, let spelling = modelSpelling(of: bestGuess.lowercased()) { return spelling }
         return withoutAddedCapitals(cased(bestGuess, typed: token), typed: token)
+    }
+
+    private func caseDecoderReplacement(_ replacement: String, typed token: String) -> String? {
+        if addsCapitals, let spelling = modelSpelling(of: replacement) { return spelling }
+        var text = cased(replacement, typed: token)
+        if text.contains(" ") {
+            // A missed space after English "i" gives "I want".
+            if language.usesEnglishFixes {
+                text = text.split(separator: " ").map { $0 == "i" ? "I" : String($0) }.joined(separator: " ")
+            }
+        } else if addsCapitals, language == .german || language == .english {
+            text = nounCapitalised(for: text, typed: token) ?? text
+        }
+        return withoutAddedCapitals(text, typed: token)
     }
 
     /// The language's own accented spelling of `token`, where the plain spelling is no word
@@ -1214,7 +1222,7 @@ final class AutocorrectEngine {
         // here.
         let valid = Self.shorthandAllowlist.contains(lower) || learnedWords.contains(lower)
             || lexiconTerms.contains { $0.lowercased() == lower } || checker.isWordValid(token)
-            || properNoun(for: token) != nil || partnerWord
+            || properNoun(for: token) != nil || modelSpelling(of: token) != nil || partnerWord
         let previous = Self.previousWord(before, token: token)
         var decision = decisionOfferingOwnCapitals(decoder, taps: taps, typed: token, previous: previous, valid: valid, keys: keys)
         if let baseline = decoderBaselineKeys, let replacement = decision?.replacement {
@@ -1240,7 +1248,7 @@ final class AutocorrectEngine {
     /// `token` capitalised when it is all lowercase and the dictionary knows it only that way
     /// (a name, day or place: "mary" -> "Mary", "monday" -> "Monday"; a German noun:
     /// "haus" -> "Haus"), else nil.
-    private func properNoun(for token: String) -> String? {
+    func properNoun(for token: String) -> String? {
         guard token.count >= 2, token == token.lowercased(), let first = token.first else { return nil }
         let capitalised = first.uppercased() + token.dropFirst()
         guard checker.isWordValid(capitalised), !checker.isWordValid(token) else { return nil }

@@ -145,6 +145,7 @@ class ScreenRecording:
         self.error = None
         self.recorder = None
         self.stopped = False
+        self.portal_lost = False
         self.task = None
         self.saving = False
         self.preview_id = None
@@ -202,6 +203,8 @@ class ScreenRecording:
             self.drawing_view = str(uuid4())
 
     def portal_closed(self):
+        if not self.stopped:
+            self.portal_lost = True
         self.request_stop()
         if self.selection is not None and not self.selection.done():
             self.selection.set_exception(CaptureError("The desktop ended screen sharing."))
@@ -313,6 +316,8 @@ class ScreenRecording:
                 if self.recorder.stdout:
                     readers.append(asyncio.create_task(self.read_levels()))
                 try:
+                    if self.portal_lost:
+                        raise CaptureError("The desktop ended screen sharing.")
                     if self.notice and self.notice.lost:
                         raise CaptureError("The X11 recording control was closed.")
                     await self.wait_until_finished(self.draft.movie)
@@ -326,13 +331,29 @@ class ScreenRecording:
             if self.phase == "error":
                 self.error = str(failure)
         except asyncio.CancelledError:
-            self.phase = "cancelled"
             if asyncio.current_task().cancelling():
+                self.phase = "cancelled"
                 raise
+            if self.portal_lost:
+                self.phase, self.error = "error", "The desktop ended screen sharing."
+            else:
+                self.phase = "cancelled"
         except (CaptureError, DBusError, EOFError, OSError, TimeoutError, ValueError) as failure:
-            self.phase = "error"
-            self.error = str(failure) if isinstance(failure, CaptureError) else "Could not start screen recording on this desktop."
-            logger.warning("Screen recording stopped during setup: %s", type(failure).__name__)
+            if self.portal_lost:
+                reason = "The desktop ended screen sharing."
+            elif isinstance(failure, CaptureError):
+                reason = str(failure)
+            else:
+                reason = "Could not start or finish screen recording on this desktop."
+            duration = await self.draft.interrupted_duration() if self.recorder is not None else None
+            if duration is not None:
+                self.started, self.elapsed = None, duration
+                self.phase = "recorded"
+                self.error = f"{reason} You can save the captured portion."
+            else:
+                self.phase = "error"
+                self.error = reason
+            logger.warning("Screen recording interrupted (%s): %s", type(failure).__name__, reason)
         finally:
             if self.notice:
                 await self.notice.close()
@@ -393,6 +414,10 @@ class ScreenRecording:
                 await self.recorder.wait()
         except TimeoutError:
             await self.finish_process()
+        if self.portal_lost:
+            raise CaptureError("The desktop ended screen sharing.")
+        if self.recorder.returncode or not self.stopped:
+            raise CaptureError("The desktop stream stopped before the recording finished.")
         self.phase = "recorded"
 
     async def finish_process(self):

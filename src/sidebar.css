@@ -67,7 +67,7 @@
 .library-open small { font-size: .62rem; }
 .sidebar-delete { display: grid; place-items: center; width: 1.45rem; height: 1.65rem; flex: none; opacity: 0; }
 .sidebar-delete svg { width: .76rem; height: .76rem; }
-.sidebar-row:hover .sidebar-delete, .sidebar-row:focus-within .sidebar-delete { opacity: 1; }
+.sidebar-row:hover .sidebar-delete, .sidebar-row:focus-within .sidebar-delete, .sidebar-delete[data-state="open"] { opacity: 1; }
 @media (hover: none) { .sidebar-delete { opacity: 1; } }
 .workspace-frame[data-sidebar="false"] .soundfolio-header { padding-inline-start: max(5.75rem, env(safe-area-inset-left)); }
 .navigation-error { position: fixed; z-index: 6; inset: auto auto 1rem .8rem; padding: .6rem .8rem; background: var(--surface); border-radius: .75rem; border: 1px solid var(--line); font-size: .84rem; }
@@ -130,6 +130,7 @@ html[data-native-window] .workspace-actions { height: var(--window-header-height
 .workspace-settings h1:focus { outline: none; }
 .workspace-settings[data-pane="meetings"] h1 { margin-bottom: .85rem; }
 .meetings-workspace { display: grid; gap: .9rem; }
+.meeting-workspace-setup { max-inline-size: 44rem; }
 .meeting-workspace-controls { display: flex; flex-wrap: wrap; gap: .55rem; align-items: center; }
 .meeting-workspace-controls p, .meeting-workspace-list p { color: var(--quiet); font-size: .85rem; }
 .meeting-live-time { display: inline-flex; align-items: center; gap: .5rem; font-variant-numeric: tabular-nums; }

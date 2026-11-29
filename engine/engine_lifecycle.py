@@ -157,6 +157,8 @@ class ClientLeases:
         self.streams = set()
         self.desktop_streams = set()
         self.closing = asyncio.Event()
+        self.quit_request = None
+        self.quit_changed = asyncio.Event()
         self.last_activity = time.monotonic()
 
     def renew(self, client):
@@ -167,6 +169,11 @@ class ClientLeases:
     def detach(self, client):
         self.deadlines.pop(client, None)
 
+    def request_quit(self, request):
+        self.quit_request = request
+        self.quit_changed.set()
+        self.quit_changed = asyncio.Event()
+
     @contextmanager
     def browser_connection(self, client=None, *, desktop=False):
         connection = (client, object())
@@ -175,7 +182,7 @@ class ClientLeases:
             self.desktop_streams.add(connection)
         self.last_activity = time.monotonic()
         try:
-            yield
+            yield connection
         finally:
             self.streams.discard(connection)
             self.desktop_streams.discard(connection)

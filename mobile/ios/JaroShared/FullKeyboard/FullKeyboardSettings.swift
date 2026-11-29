@@ -95,6 +95,7 @@ struct FullKeyboardSettings {
         static let hideWordSuggestions = "experiments.hideWordSuggestions"
         static let jaroKeyOnLeft = "settings.keyboardHexKeyLeft"
         static let numberRow = "settings.keyboardNumberRow"
+        static let keyFlicks = "settings.keyboardKeyFlicks"
         static let dictationBarAutoStart = "settings.dictationBarAutoStart"
         static let joinKeyboardWhenUnfolded = "experiments.joinKeyboardWhenUnfolded"
         static let dvorakPunctuation = "experiments.dvorakPunctuation"
@@ -322,6 +323,12 @@ struct FullKeyboardSettings {
     var numberRow: Bool {
         get { defaults?.bool(forKey: Key.numberRow) ?? false }
         nonmutating set { defaults?.set(newValue, forKey: Key.numberRow) }
+    }
+
+    /// Settings › Keyboard › Key flicks on a docked iPad. On by default.
+    var keyFlicks: Bool {
+        get { defaults?.object(forKey: Key.keyFlicks) as? Bool ?? true }
+        nonmutating set { defaults?.set(newValue, forKey: Key.keyFlicks) }
     }
 
     /// Settings › Experiments › Join the keyboard when unfolded: on the Duo unfolded and held

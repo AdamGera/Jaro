@@ -12,7 +12,8 @@ enum {
     PASTE_TARGET_LOST = 3,
     PASTE_CLIPBOARD_UNAVAILABLE = 4,
     PASTE_INPUT_UNAVAILABLE = 5,
-    PASTE_TARGET_ELEVATED = 7
+    PASTE_TARGET_ELEVATED = 7,
+    PASTE_COPIED = 8
 };
 
 typedef struct {
@@ -109,6 +110,11 @@ static bool owns_clipboard(const PasteClipboard *clipboard) {
         && GetClipboardSequenceNumber() == clipboard->sequence;
 }
 
+static void forget_restore(PasteClipboard *clipboard) {
+    clipboard->restore_at = 0;
+    release_clipboard(&clipboard->original);
+}
+
 static void restore_clipboard(PasteClipboard *clipboard) {
     if (owns_clipboard(clipboard) && open_clipboard(clipboard->owner)) {
         // Check again while the clipboard is locked. A newer copy always wins.
@@ -120,8 +126,7 @@ static void restore_clipboard(PasteClipboard *clipboard) {
         }
         CloseClipboard();
     }
-    clipboard->restore_at = 0;
-    release_clipboard(&clipboard->original);
+    forget_restore(clipboard);
 }
 
 static HGLOBAL transcript_data(const char *utf8, size_t length) {
@@ -245,13 +250,10 @@ static int paste_dictation(PasteClipboard *clipboard, HGLOBAL *text, DictationTa
     if (activity && (DWORD)*activity != expected) return PASTE_CONTINUATION_CHANGED;
     bool elevated = target_is_elevated(target);
     if (!can_send(target)) return PASTE_TARGET_LOST;
-    if (elevated) return PASTE_TARGET_ELEVATED;
-    if (!open_clipboard(clipboard->owner)) return PASTE_CLIPBOARD_UNAVAILABLE;
+    int unavailable = elevated ? PASTE_TARGET_ELEVATED : PASTE_CLIPBOARD_UNAVAILABLE;
+    if (!open_clipboard(clipboard->owner)) return unavailable;
     bool retain = owns_clipboard(clipboard);
-    if (!retain) {
-        clipboard->restore_at = 0;
-        release_clipboard(&clipboard->original);
-    }
+    if (!retain) forget_restore(clipboard);
     bool emptied = (retain || duplicate_clipboard(&clipboard->original)) && can_send(target) && EmptyClipboard();
     if (emptied && SetClipboardData(CF_UNICODETEXT, *text)) {
         *text = NULL;
@@ -260,17 +262,22 @@ static int paste_dictation(PasteClipboard *clipboard, HGLOBAL *text, DictationTa
     }
     CloseClipboard();
     if (!emptied) {
-        if (!retain) release_clipboard(&clipboard->original);
-        return PASTE_CLIPBOARD_UNAVAILABLE;
+        if (!retain) forget_restore(clipboard);
+        return unavailable;
     }
     // Closing can add synthesized formats and advance the sequence number.
     clipboard->sequence = GetClipboardSequenceNumber();
     clipboard->restore_at = GetTickCount64() + RESTORE_MS;
-    int result = PASTE_CLIPBOARD_UNAVAILABLE;
+    int result = unavailable;
     if (!*text) {
         if (!owns_clipboard(clipboard) || !can_send(target)) result = PASTE_TARGET_LOST;
         else if (activity && (DWORD)*activity != expected) result = PASTE_CONTINUATION_CHANGED;
-        else result = send_paste(target, terminal) ? 0 : PASTE_INPUT_UNAVAILABLE;
+        else if (elevated || !send_paste(target, terminal)) {
+            // Keep the text for a manual paste, unless a newer copy already won.
+            result = owns_clipboard(clipboard) ? PASTE_COPIED : PASTE_INPUT_UNAVAILABLE;
+            forget_restore(clipboard);
+            return result;
+        } else result = 0;
     }
     if (result) {
         restore_clipboard(clipboard);

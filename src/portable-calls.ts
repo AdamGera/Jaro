@@ -6,6 +6,7 @@ type Preferences = { enabled: boolean; autoStop: boolean; stopRequestedCalls?: b
 export type DetectedCall = {
   id: string; name: string; automatic: boolean; elapsed: number; saving: boolean;
   sampleRate: number; stopSeconds: number | null; roomChanged?: boolean; languages: string[];
+  missingAudio?: string;
 }
 type CallStatus = Preferences & {
   providers: { id: string; name: string; browser: boolean; website?: boolean; lastSeen?: number | null; canAlwaysRecord?: boolean }[]

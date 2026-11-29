@@ -28,10 +28,192 @@ from portable_dictation import OutputContext
 from portable_capture import CaptureError, PortableRecording, SAMPLE_RATE, draft_frames, draft_tracks, private_wav, release_cutoff, split_audio
 from native_recordings import source_tracks
 from session_store import SessionStore
-from windows_capture import parse_microphones, WindowsMeetingRecording, WindowsRecording, WindowsScreenAudio
+from windows_capture import parse_audio_devices, WindowsMeetingRecording, WindowsRecording, WindowsScreenAudio
 
 
 class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_save_preview_from_the_owned_workspace_without_changing_the_capture(self):
+        from annotation_assets import staged_annotation_paths
+        from screen_contact_sheet import frame_png
+        from server import export_portable_session_image
+
+        origin = "http://127.0.0.1:43722"
+        headers = {"Origin": origin}
+        record = {"port": 43722}
+        app = FastAPI()
+        configure_workspace(app, record, origin)
+        app.post("/api/portable/sessions/{key}/image-export")(export_portable_session_image)
+        app.state.draining = False
+        app.state.jobs = set()
+
+        with TemporaryDirectory() as directory, patch("server.URL", origin):
+            root = Path(directory)
+            app.state.library = library = SessionStore(root / "library")
+            source = root / "capture.mp4"
+            source.write_bytes(b"original video")
+            assets = staged_annotation_paths(source)
+            still = frame_png(1, 1, b"\xff\x00\x00")
+            legacy = frame_png(1, 1, b"\x00\x00\xff")
+            assets["manifest"].write_text("{}")
+            assets["contact-sheet"].write_bytes(still)
+            assets["frame-01"].write_bytes(still)
+            key, video = library.create(source, "Annotated chart", "video/mp4", {
+                "recording": False, "diarization": False, "languageHints": ["en"],
+            }, 2, annotation={"version": 1, "source": "display", "frames": [0.8, 1.4],
+                              "keyframes": [1], "strokeCount": 0})
+            target = root / "export.png"
+            export = f"/api/portable/sessions/{key}/image-export"
+            frame = {"frame": "frame-01"}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+                async def authorize(name):
+                    (await client.post(BOOTSTRAP, headers={**headers, "X-Jaro-Workspace-Key": record[name]})).raise_for_status()
+
+                with patch("desktop_file_dialog.file_dialog", return_value=Path("fixture")), \
+                        patch("desktop_file_dialog.choose_file", new_callable=AsyncMock) as chooser:
+                    await authorize("workspaceKey")
+                    self.assertEqual((await client.post(export, headers=headers, json=frame)).status_code, 403)
+                    await authorize("workspaceDesktopKey")
+                    self.assertEqual((await client.post(export, json=frame)).status_code, 403)
+                    self.assertEqual((await client.post(export, headers=headers, json={"frame": "manifest"})).status_code, 422)
+                    self.assertEqual((await client.post(export, headers=headers, json={"crop": "invalid!"})).status_code, 422)
+                    chooser.assert_not_awaited()
+                    chooser.return_value = None
+                    self.assertEqual((await client.post(export, headers=headers, json=frame)).json(), {"saved": False})
+                    chooser.assert_awaited_once_with(Path("fixture"), "--save-image", "Jaro image.png")
+                    chooser.return_value = video.parent / "frame-01.png"
+                    self.assertEqual((await client.post(export, headers=headers, json=frame)).status_code, 422)
+                    chooser.return_value = target
+                    self.assertEqual((await client.post(export, headers=headers, json=frame)).json(), {"saved": True})
+                    self.assertEqual(target.read_bytes(), still)
+                    payload = {"crop": base64.b64encode(legacy).decode()}
+                    self.assertEqual((await client.post(export, headers=headers, json=payload)).json(), {"saved": True})
+                    self.assertEqual(target.read_bytes(), legacy)
+                    composition = {"composition": payload["crop"]}
+                    self.assertEqual((await client.post(export, headers=headers, json={**frame, **composition})).status_code, 422)
+                    self.assertEqual((await client.post(export, headers=headers, json=composition)).json(), {"saved": True})
+                    self.assertEqual(target.read_bytes(), legacy)
+                    chooser.assert_awaited_with(Path("fixture"), "--save-image", "Jaro composition.png")
+                    self.assertEqual((video.parent / "frame-01.png").read_bytes(), still)
+                    self.assertEqual(video.read_bytes(), b"original video")
+
+                request = {**frame, "action": "open"}
+                with patch("desktop_file_dialog.file_dialog", return_value=None), \
+                        patch("desktop_file_dialog.open_image_preview", new_callable=AsyncMock) as opener:
+                    self.assertEqual((await client.post(export, json=request)).status_code, 403)
+                    self.assertEqual((await client.post(export, headers=headers, json=request)).json(), {"opened": True})
+                    opener.assert_awaited_once_with(library.root, "Jaro image.png", still)
+                    opener.side_effect = OSError("No viewer")
+                    response = await client.post(export, headers=headers, json=request)
+                    self.assertEqual(response.status_code, 409)
+                    self.assertIn("system viewer", response.json()["detail"])
+
+    async def test_system_viewer_uses_private_copies_and_discards_failed_launches(self):
+        from desktop_file_dialog import open_image_preview
+        from screen_contact_sheet import frame_png
+        from session_images import expire_image_previews, PREVIEW_LIFETIME_SECONDS
+
+        async def spawn(*args, **_):
+            path = args[-1]
+            paths.append(path)
+            self.assertEqual(path.parent, root / ".image-previews")
+            self.assertEqual(path.suffix, ".png")
+            self.assertEqual(path.read_bytes(), still)
+            if os.name == "posix":
+                self.assertEqual(path.stat().st_mode & 0o077, 0)
+            return SimpleNamespace(wait=AsyncMock(return_value=0), returncode=0)
+
+        if os.name == "nt":
+            self.skipTest("The portable desktop launcher fixture uses the POSIX opener.")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            still = frame_png(1, 1, b"\xff\x00\x00")
+            paths = []
+            with patch("desktop_file_dialog.asyncio.create_subprocess_exec", side_effect=spawn):
+                await open_image_preview(root, "Jaro image.png", still)
+                await open_image_preview(root, "Jaro image.png", still)
+            self.assertNotEqual(paths[0], paths[1])
+            with patch("desktop_file_dialog.asyncio.create_subprocess_exec", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    await open_image_preview(root, "Jaro image.png", still)
+            self.assertCountEqual((root / ".image-previews").iterdir(), paths)
+            expired = paths[0].stat().st_mtime - PREVIEW_LIFETIME_SECONDS - 60
+            os.utime(paths[0], (expired, expired))
+            expire_image_previews(root)
+            self.assertFalse(paths[0].exists())
+            self.assertTrue(paths[1].exists())
+            windows = SimpleNamespace(name="nt", startfile=Mock())
+            with patch("desktop_file_dialog.os", windows):
+                await open_image_preview(root, "Jaro image.png", still)
+            windows.startfile.assert_called_once()
+            windows_path, = windows.startfile.call_args.args
+            self.assertEqual(windows_path.read_bytes(), still)
+            self.assertNotIn(windows_path, paths)
+
+    async def test_annotation_row_actions_use_the_saved_session_and_desktop_identity(self):
+        from annotation_assets import staged_annotation_paths
+        from server import annotation_clipboard, delete_annotation, reveal_portable_annotation
+
+        origin = "http://127.0.0.1:43722"
+        headers = {"Origin": origin}
+        record = {"port": 43722}
+        app = FastAPI()
+        configure_workspace(app, record, origin)
+        app.get("/api/sessions/{key}/annotation-context")(annotation_clipboard)
+        app.post("/api/portable/annotations/{key}/reveal")(reveal_portable_annotation)
+        app.delete("/api/sessions/{key}/annotation")(delete_annotation)
+        app.state.draining = False
+        app.state.jobs = set()
+
+        with TemporaryDirectory() as directory, patch("server.URL", origin):
+            root = Path(directory)
+            app.state.library = library = SessionStore(root / "library")
+            source = root / "capture.mp4"
+            source.write_bytes(b"original video")
+            assets = staged_annotation_paths(source)
+            assets["manifest"].write_text("{}")
+            assets["contact-sheet"].write_bytes(b"saved image")
+            key, video = library.create(source, "Annotated chart", "video/mp4",
+                                        {"recording": False, "diarization": False, "languageHints": ["en"]}, 2, annotation={
+                "version": 1, "source": "display", "frames": [0.8], "strokeCount": 0,
+            })
+            library.append(key, {"text": "Look at the chart.", "language": "English", "words": [], "segments": []}, 2)
+            library.finish(key)
+            with library.connection() as db:
+                db.execute("UPDATE overviews SET status='error' WHERE id=?", (key,))
+
+            reveal = f"/api/portable/annotations/{key}/reveal"
+            clipboard = f"/api/sessions/{key}/annotation-context"
+            delete = f"/api/sessions/{key}/annotation"
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+                async def bootstrap(name):
+                    response = await client.post(BOOTSTRAP, headers={**headers, "X-Jaro-Workspace-Key": record[name]})
+                    self.assertTrue(response.is_success)
+
+                self.assertEqual((await client.get(clipboard)).status_code, 403)
+                await bootstrap("workspaceKey")
+                context = (await client.get(clipboard)).raise_for_status()
+                self.assertEqual(context.headers["cache-control"], "no-store")
+                self.assertIn("Look at the chart.", context.text)
+                self.assertIn("0:00.8", context.text)
+                self.assertEqual((await client.post(reveal, headers=headers)).status_code, 403)
+
+                await bootstrap("workspaceDesktopKey")
+                with patch("desktop_file_dialog.reveal_file", new_callable=AsyncMock) as opener:
+                    self.assertEqual((await client.post(reveal)).status_code, 403)
+                    self.assertEqual((await client.post(reveal, headers=headers)).status_code, 204)
+                    opener.assert_awaited_once_with(video)
+                    opener.reset_mock()
+                    video.unlink()
+                    self.assertEqual((await client.post(reveal, headers=headers)).status_code, 204)
+                    opener.assert_awaited_once_with(video.parent / "annotation.json")
+
+                with patch("annotation_retention.trash_path", side_effect=lambda archive: shutil.move(archive, root / "archive")) as trash:
+                    self.assertEqual((await client.delete(delete)).status_code, 403)
+                    self.assertEqual((await client.delete(delete, headers=headers)).status_code, 204)
+                    trash.assert_called_once()
+                self.assertFalse(library.exists(key))
+                self.assertIn("Look at the chart.", (root / "archive/Narration.md").read_text())
+
     async def test_onboarding_replay_is_owned_persistent_and_keeps_current_setup(self):
         from engine_lifecycle import ClientLeases
         from portable_onboarding import PortableOnboarding
@@ -333,7 +515,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
     async def test_session_handoff_requires_the_owned_window_and_shares_saved_context(self):
         import personal_notes
         import session_images
-        from server import missing_session, portable_annotation_handoff, remove_session_image, session_image
+        from server import attach_session_image, missing_session, portable_annotation_handoff, remove_session_image, session_image
         from session_notes import publish
         from session_store import MissingSession, SessionStore
 
@@ -343,6 +525,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         app = FastAPI()
         configure_workspace(app, record, origin)
         app.add_api_route(endpoint, portable_annotation_handoff, methods=["POST"])
+        app.add_api_route("/api/sessions/{key}/images", attach_session_image, methods=["POST"], status_code=201)
         image_route = "/api/sessions/{key}/images/{image_id}"
         app.add_api_route(image_route, session_image, methods=["GET"])
         app.add_api_route(image_route, remove_session_image, methods=["DELETE"])
@@ -350,6 +533,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         app.state.draining = False
         app.state.jobs = set()
         jpeg = bytes.fromhex("ffd8 ffc0 000b 08 0002 0003 01 01 1100 ffd9")
+        composed_jpeg = bytes.fromhex("ffd8 ffc0 000b 08 0003 0004 01 01 1100 ffd9")
         with TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "fixture.wav"
@@ -383,6 +567,13 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                     wrong_origin = {"Origin": "https://example.test"}
                     self.assertEqual((await client.post(endpoint, headers=wrong_origin, json=payload)).status_code, 403)
                     send.assert_not_awaited()
+                    attached = await client.post(f"/api/sessions/{key}/images", content=composed_jpeg,
+                                                 headers={**headers, "Content-Type": "image/jpeg"})
+                    self.assertEqual(attached.status_code, 201)
+                    composition = attached.json()
+                    self.assertEqual((await client.get(image["url"])).content, jpeg)
+                    self.assertEqual((await client.get(composition["url"])).content, composed_jpeg)
+                    expected = [base64.b64encode(data).decode() for data in (jpeg, composed_jpeg)]
                     response = await client.post(endpoint, headers=headers, json=payload)
                     self.assertEqual(response.json(), {"images": "attached"})
                     self.assertEqual(response.headers["Cache-Control"], "no-store")
@@ -391,9 +582,10 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((target, identity, body["delivery"]), ("ses_fixture", service, "queue"))
                     for text in ("Overview point (00:02)", "User-authored note", "Fixture transcript"):
                         self.assertIn(text, body["text"])
-                    self.assertEqual(body["files"], [{
-                        "name": "jaro-image-1.jpg", "uri": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode(),
-                    }])
+                    self.assertEqual(body["files"], [
+                        {"name": f"jaro-image-{index}.jpg", "uri": "data:image/jpeg;base64," + data}
+                        for index, data in enumerate(expected, 1)
+                    ])
                     for agent in ("codex", "claude", "t3"):
                         destination = "fixture_thread" if agent == "t3" else str(uuid4())
                         request = {"action": "send-session", "id": key, "agent": agent, "target": destination}
@@ -407,13 +599,14 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                         if agent == "t3":
                             self.assertEqual(files, [])
                             self.assertNotIn(origin, text)
-                            local_file = Path(json.loads(text.splitlines()[-1].removeprefix("- ")))
-                            self.assertEqual(local_file.parent.parent, media.parent)
-                            self.assertEqual(local_file.read_bytes(), jpeg)
+                            local_files = [Path(json.loads(line.removeprefix("- "))) for line in text.splitlines()[-2:]]
+                            self.assertEqual([path.parent.parent for path in local_files], [media.parent, media.parent])
+                            self.assertEqual([path.read_bytes() for path in local_files], [jpeg, composed_jpeg])
                         else:
-                            self.assertEqual(files, [("image/jpeg", base64.b64encode(jpeg).decode())])
+                            self.assertEqual(files, [("image/jpeg", data) for data in expected])
                     (await client.delete(image["url"], headers=headers)).raise_for_status()
-                    self.assertFalse(local_file.exists())
+                    self.assertFalse(local_files[0].exists())
+                    self.assertEqual(local_files[1].read_bytes(), composed_jpeg)
                     self.assertEqual((await client.get(image["url"])).status_code, 404)
 
     async def test_windows_dictation_cli_has_its_own_library_bound_credential(self):
@@ -515,9 +708,12 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(command.await_args.args[1].model_dump(), payload)
 
     async def test_portable_meeting_commands_use_both_sources_and_keep_a_named_draft(self):
+        from portable_call_surface import current_control
         from portable_calls import CallWatcher
         from portable_capture import draft_metadata
-        from server import PortableMeetingCommand, begin_portable_recording, finish_portable_capture, run_portable_meeting_command
+        from portable_tray import MeetingTray
+        from server import (PortableMeetingCommand, begin_portable_recording, finish_portable_capture,
+                            portable_recording_busy, portable_work_in_progress, run_portable_meeting_command)
         from session_store import SessionStore
 
         with TemporaryDirectory() as directory:
@@ -528,6 +724,9 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             opening = asyncio.Event()
             ready = asyncio.Event()
             ready.set()
+            closing = asyncio.Event()
+            release = asyncio.Event()
+            release.set()
 
             def recorder(key, path, mode):
                 self.assertEqual(mode, "both")
@@ -539,7 +738,11 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                         with private_wav(output) as (wav, _):
                             wav.writeframes(b"\x01\x02" * 1600)
 
-                return SimpleNamespace(key=key, start=start, stop=AsyncMock(), frames=1600, worker=asyncio.Future())
+                async def stop():
+                    closing.set()
+                    await release.wait()
+
+                return SimpleNamespace(key=key, start=start, stop=stop, frames=1600, worker=asyncio.Future())
 
             state = SimpleNamespace(library=library, draining=False, status="ready", portable_recording=None,
                                     portable_recording_dir=spool, portable_recording_lock=asyncio.Lock(),
@@ -561,6 +764,18 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 return await run_portable_meeting_command(state, PortableMeetingCommand(action=action, **options))
 
             state.portable_calls = CallWatcher(state, AsyncMock(), AsyncMock(), start, finish, lambda: True)
+            tray = MeetingTray(state, root, lambda: portable_recording_busy(state), lambda: None, lambda: None)
+
+            async def check_stopping(key):
+                async with asyncio.timeout(.5):
+                    self.assertEqual((await command("status"))["phase"], "stopping")
+                    with self.assertRaisesRegex(HTTPException, "current meeting is stopping") as busy:
+                        await command("record")
+                    self.assertEqual(busy.exception.status_code, 409)
+                    self.assertEqual(await command("stop"), {"phase": "stopping", "id": key, "changed": False})
+                self.assertEqual(tray.meeting_view()[0], "saving")
+                self.assertTrue(portable_work_in_progress(state))
+
             ordinary = SimpleNamespace(key=uuid4(), meeting=False, stop=AsyncMock())
             state.portable_recording = ordinary
             self.assertEqual(await command("status"), {"phase": "unavailable"})
@@ -580,6 +795,10 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(draft_metadata(spool / f"{key}.wav")["meetingTitle"], "Réunion de conception")
                 self.assertEqual((await command("status"))["id"], key)
                 self.assertEqual(state.portable_calls.status()["active"]["name"], "Réunion de conception")
+                state.portable_recording.unavailable = {"system", "mic"}
+                self.assertEqual(state.portable_calls.status()["active"]["missingAudio"], "mic,system")
+                state.portable_recording.unavailable.clear()
+                self.assertNotIn("missingAudio", state.portable_calls.status()["active"])
                 self.assertFalse((await command("record", title="Ignore duplicate"))["changed"])
                 self.assertEqual((await command("stop"))["id"], key)
                 await asyncio.gather(*state.jobs)
@@ -595,14 +814,44 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
 
                 opening.clear()
                 ready.clear()
-                recording = asyncio.create_task(command("record"))
+                closing.clear()
+                release.clear()
+                recording = asyncio.create_task(command("record", title="Next meeting"))
                 await opening.wait()
+                async with asyncio.timeout(.5):
+                    starting = await command("status")
+                self.assertEqual(starting["phase"], "starting")
+                self.assertEqual(starting["title"], "Next meeting")
+                self.assertEqual(tray.meeting_view()[0], "starting")
                 stopping = asyncio.create_task(command("stop"))
-                await asyncio.sleep(0)
-                self.assertFalse(stopping.done())
-                ready.set()
+                try:
+                    await asyncio.sleep(0)
+                    self.assertFalse(stopping.done())
+                    await check_stopping(starting["id"])
+                    ready.set()
+                    await asyncio.wait_for(closing.wait(), 1)
+                    await check_stopping(starting["id"])
+                    self.assertTrue(state.portable_calls.status()["active"]["saving"])
+                    self.assertEqual(current_control(state.portable_calls).mode, "saving")
+                finally:
+                    ready.set()
+                    release.set()
                 started, stopped = await asyncio.gather(recording, stopping)
                 self.assertEqual(stopped["id"], started["id"])
+                await asyncio.gather(*state.jobs)
+                self.assertEqual(await command("status"), {"phase": "idle"})
+
+                # A Stop from the workspace takes the same transition as the CLI.
+                closing.clear()
+                release.clear()
+                manual = await begin_portable_recording(state, "both", True, ())
+                saving = asyncio.create_task(finish(manual["id"]))
+                try:
+                    await asyncio.wait_for(closing.wait(), 1)
+                    await check_stopping(str(manual["id"]))
+                finally:
+                    release.set()
+                await saving
                 await asyncio.gather(*state.jobs)
 
     async def test_portable_live_meeting_shares_and_recovers_the_rolling_transcript(self):
@@ -1021,6 +1270,32 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 cutoff = release_cutoff(0, self.tail_audio(audio, heard), release)
                 self.assertEqual(cutoff, end * SAMPLE_RATE // 1000 if end else None)
 
+    def test_dictation_tail_credits_quiet_on_both_sides_of_release(self):
+        release = SAMPLE_RATE + 3  # Do not count the frame containing key-up as preceding quiet.
+        begin, end = 3200, 11520
+        quiet = np.resize(np.array([1, -1, 2, -2], dtype="<i2"), 2 * SAMPLE_RATE)
+        quiet[begin:end] = self.tail_recorded_tone(end - begin, 250)
+        def at(milliseconds):
+            return milliseconds * SAMPLE_RATE // 1000
+
+        self.assertIsNone(release_cutoff(0, quiet[:at(1040)].tobytes(), release))
+        self.assertEqual(release_cutoff(0, quiet[:at(1060)].tobytes(), release), release + at(40))
+        self.assertEqual(release_cutoff(at(100), quiet[at(100):].tobytes(), release), release + at(40))
+        for replacement in (0, self.tail_recorded_tone(at(20), 25), self.tail_recorded_tone(at(20), 250)):
+            with self.subTest(gap_or_renewed_energy=type(replacement).__name__):
+                ambiguous = quiet.copy()
+                ambiguous[at(1020):at(1040)] = replacement
+                self.assertEqual(release_cutoff(0, ambiguous.tobytes(), release), release + at(200))
+        late = quiet.copy()
+        late[at(1100):at(1120)] = self.tail_recorded_tone(at(20), 250)
+        self.assertEqual(release_cutoff(0, late.tobytes(), release), release + at(200))
+        quiet[begin:end] = 1
+        self.assertEqual(release_cutoff(0, quiet.tobytes(), release), release + at(200))
+
+    @staticmethod
+    def tail_recorded_tone(length, amplitude):
+        return (amplitude * np.sin(np.arange(length) * (2 * np.pi * 250 / SAMPLE_RATE))).astype("<i2")
+
     async def test_dictation_release_trims_only_after_recorder_finishes(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / "voice.wav"
@@ -1050,18 +1325,163 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(meeting_monitors([virtual], "effects"), ("effects.monitor",))
         self.assertEqual(meeting_monitors([virtual], "missing"), ())
 
+    async def test_linux_meeting_output_reads_live_selection_and_waits_for_the_same_device(self):
+        import meeting_output
+        from linux_meeting_audio import LinuxMeetingRecording
+
+        laptop = {"name": "speakers", "monitor_source": "speakers.monitor", "properties": {"device.api": "alsa"}}
+        headset = {"name": "headset", "monitor_source": "headset.monitor", "properties": {"device.api": "bluez"}}
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            capture = LinuxMeetingRecording(uuid4(), root / "meeting.wav", "both")
+            capture.meeting_output_settings = config = meeting_output.settings_path(root)
+            with (patch("linux_meeting_audio.list_sinks", new_callable=AsyncMock) as sinks,
+                  patch("linux_meeting_audio.pulse_info", new_callable=AsyncMock, return_value="speakers\n")):
+                sinks.return_value = [laptop, headset]
+                self.assertEqual(await capture.playback_sources(), ("speakers.monitor", "headset.monitor"))
+                meeting_output.save(config, True, "headset", "Headset")
+                self.assertEqual(await capture.playback_sources(), ("headset.monitor",))
+                sinks.return_value = [laptop]
+                self.assertEqual(await capture.playback_sources(), ())
+                config.write_text("incomplete replacement", encoding="utf-8")
+                self.assertEqual(await capture.playback_sources(), ())
+                sinks.return_value = [laptop, headset]
+                self.assertEqual(await capture.playback_sources(), ("headset.monitor",))
+                meeting_output.save(config, False, "headset", "Headset")
+                self.assertEqual(await capture.playback_sources(), ("speakers.monitor", "headset.monitor"))
+
+    async def test_portable_meeting_output_preferences_validate_and_retain_an_unplugged_device(self):
+        import meeting_output
+        from server import change_portable_meeting_output, get_portable_meeting_output
+
+        origin = "http://127.0.0.1:43738"
+        endpoint = "/api/portable/meeting-output"
+        app = FastAPI()
+        app.get(endpoint)(get_portable_meeting_output)
+        app.put(endpoint)(change_portable_meeting_output)
+        inventory = AsyncMock(return_value=[{"id": "headset", "label": "Studio output", "default": False}])
+        app.state.portable_meeting_outputs = inventory
+        apps = AsyncMock(return_value=[{"id": "app:example", "label": "Example", "default": False}])
+        app.state.portable_meeting_apps = apps
+        app.state.portable_recording_lock = asyncio.Lock()
+        app.state.draining = False
+        with TemporaryDirectory() as directory, patch("server.URL", origin):
+            app.state.portable_recording_dir = root = Path(directory)
+            app.state.library = SimpleNamespace(root=root)
+            headers = {"Origin": origin}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as browser:
+                self.assertFalse((await browser.get(endpoint)).json()["enabled"])
+                self.assertEqual((await browser.put(endpoint, json={"enabled": True})).status_code, 403)
+                bad = await browser.put(endpoint, headers=headers, json={"enabled": True, "outputId": "unknown"})
+                self.assertEqual(bad.status_code, 409)
+                selected = await browser.put(endpoint, headers=headers, json={"enabled": True, "outputId": "headset"})
+                self.assertEqual(selected.json()["outputLabel"], "Studio output")
+                inventory.return_value = []
+                disabled = await browser.put(endpoint, headers=headers, json={"enabled": False})
+                self.assertEqual(disabled.json()["outputId"], "headset")
+                enabled = await browser.put(endpoint, headers=headers, json={"enabled": True})
+                self.assertEqual(enabled.json()["outputId"], "headset")
+                self.assertEqual(enabled.json()["outputs"], [])
+                self.assertEqual(meeting_output.read(meeting_output.settings_path(root)),
+                                 (True, "headset", "Studio output"))
+                selected = await browser.put(endpoint, headers=headers, json={"enabled": True, "outputId": "app:example"})
+                self.assertEqual(selected.json()["outputLabel"], "Example")
+                apps.side_effect = ValueError("PipeWire unavailable")
+                unavailable = (await browser.get(endpoint)).json()
+                self.assertNotIn("apps", unavailable)
+                self.assertTrue(unavailable["outputsAvailable"])
+                self.assertEqual(unavailable["outputId"], "app:example")
+
+    async def test_windows_meeting_lists_active_apps_once_across_outputs(self):
+        from windows_capture import playback_apps
+
+        inventory = b"0\tapp:zoom.exe\tZoom\n0\tapp:edge.exe\tEdge\n0\tapp:zoom.exe\tZoom\n"
+        with patch("windows_capture.capture_inventory", AsyncMock(return_value=inventory)) as read:
+            self.assertEqual(await playback_apps(), [
+                {"id": "app:edge.exe", "label": "Edge", "default": False},
+                {"id": "app:zoom.exe", "label": "Zoom", "default": False},
+            ])
+            read.assert_awaited_once_with("playing-apps")
+
+    async def test_linux_meeting_app_tracks_playback_nodes_without_falling_back_to_a_sink(self):
+        import meeting_output
+        from linux_meeting_audio import AppStream, LinuxMeetingRecording, Source, group_app_streams
+
+        def node(serial, client, *, state="running", kind="Stream/Output/Audio"):
+            return {"type": "PipeWire:Interface:Node", "info": {"state": state,
+                    "props": {"object.serial": serial, "client.id": client, "media.class": kind}}}
+
+        graph = [
+            {"type": "PipeWire:Interface:Client", "id": 16, "info": {"props": {
+                "application.process.binary": "browser", "application.name": "Browser"}}},
+            {"type": "PipeWire:Interface:Client", "id": 17, "info": {"props": {
+                "application.process.binary": "jaro", "application.name": "Jaro"}}},
+            node(201, 16), node("206", "16"), node(208, 16, state="idle"), node(244, 17),
+            node(251, 16, kind="Stream/Input/Audio"), node("not a serial", 16), node(280, 19),
+        ]
+        apps = group_app_streams(graph)
+        streams = (AppStream(201), AppStream(206))
+        self.assertEqual(apps, {"app:browser": ("Browser", streams)})
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            take = LinuxMeetingRecording(uuid4(), root / "take.wav", "both")
+            take.meeting_output_settings = config = meeting_output.settings_path(root)
+            meeting_output.save(config, True, "app:browser", "Browser")
+            with (patch("linux_meeting_audio.playing_apps", AsyncMock(return_value=apps)) as playing,
+                  patch("linux_meeting_audio.audio_tool_output", AsyncMock(return_value="--raw")) as help_text,
+                  patch("linux_meeting_audio.read_monitors", AsyncMock(return_value=("speaker.monitor",))) as monitors):
+                self.assertEqual(await take.playback_sources(), streams)
+                self.assertEqual(take.pipewire_raw, ("--raw",))
+                playing.return_value = {}
+                self.assertEqual(await take.playback_sources(), ())
+                playing.side_effect = ValueError("PipeWire unavailable")
+                self.assertEqual(await take.playback_sources(), ())
+                monitors.assert_not_awaited()
+                playing.side_effect = None
+                playing.return_value = {"app:browser": ("Browser", (AppStream(299),))}
+                self.assertEqual(await take.playback_sources(), (AppStream(299),))
+                help_text.assert_awaited_once()
+                meeting_output.save(config, False, "app:browser", "Browser")
+                self.assertEqual(await take.playback_sources(), ("speaker.monitor",))
+
+        # Capture targets the serial rather than the reusable PipeWire global ID.
+        with patch.object(Source, "read", AsyncMock()):
+            source = Source(streams[0], lambda: 0, raw_args=("--raw",))
+            await source.task
+            command = source.command({})
+        self.assertEqual(command[:2], ("pw-record", "--raw"))
+        self.assertIn('target.object = "201"', command[-2])
+        self.assertIn("node.dont-fallback = true", command[-2])
+
+    async def test_linux_legacy_pipewire_never_writes_final_diagnostics_as_audio(self):
+        from linux_meeting_audio import AppStream, PACKET_FRAMES, Source
+
+        failure = b"stream node 75 error: target not found\nstream node 4294967295 unconnected\n"
+        with patch.object(Source, "read", AsyncMock()):
+            for audio in (b"", struct.pack("<h", 600) * (2 * PACKET_FRAMES - 5)):
+                source = Source(AppStream(201), lambda: SAMPLE_RATE)
+                await source.task
+                reader = asyncio.StreamReader()
+                reader.feed_data(audio + failure)
+                reader.feed_eof()
+                await source.read_legacy_pipewire(reader)
+                self.assertEqual(b"".join(samples.tobytes() for _, samples in source.packets), audio)
+
     async def test_windows_launch_at_login_respects_startup_approval(self):
         from portable_login import APPROVAL_KEY, RUN_KEY, VALUE_NAME, PortableLogin, WindowsLogin
-        from server import change_portable_login, get_portable_login, open_portable_login_settings
+        from server import change_portable_login, get_portable_login, open_portable_login_settings, windows_login_command
+        from windows_dictation_commands import LOGIN_COMMAND_ROUTE
 
         origin = "http://127.0.0.1:43721"
-        record = {"port": 43721}
+        record = {"port": 43721, "token": "a" * 64}
         app = FastAPI()
         endpoint = "/api/portable/login-item"
         app.add_api_route(endpoint, get_portable_login, methods=["GET"])
         app.add_api_route(endpoint, change_portable_login, methods=["POST"])
         app.add_api_route(endpoint + "/open-settings", open_portable_login_settings, methods=["POST"])
         configure_workspace(app, record, origin)
+        app.post(LOGIN_COMMAND_ROUTE)(windows_login_command)
+        app.state.windows_dictation_control = {"token": "b" * 64}
         registration = WindowsLogin(Path("C:/Program Files/Jaro/bin/Jaro.exe"))
         app.state.portable_login = PortableLogin(registration)
         values = {RUN_KEY: {}, APPROVAL_KEY: {}}
@@ -1124,6 +1544,27 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(disabled.json(), {"state": "disabled"})
                 self.assertNotIn(VALUE_NAME, values[RUN_KEY])
                 self.assertEqual(values[APPROVAL_KEY][VALUE_NAME], blocked)
+                owner = {**headers, "Authorization": "Bearer " + "b" * 64}
+                for rejected in (headers, {**headers, "Authorization": "Bearer " + "a" * 64},
+                                 {**owner, "Origin": "https://example.org"}):
+                    self.assertEqual((await browser.post(LOGIN_COMMAND_ROUTE, headers=rejected, json={"enabled": True})).status_code, 403)
+                self.assertEqual((await browser.post(LOGIN_COMMAND_ROUTE, headers=owner, json={"enabled": "on"})).status_code, 422)
+                self.assertNotIn(VALUE_NAME, values[RUN_KEY])
+
+                app.state.draining = True
+                self.assertEqual((await browser.post(LOGIN_COMMAND_ROUTE, headers=owner, json={"enabled": True})).status_code, 409)
+                queried = await browser.post(LOGIN_COMMAND_ROUTE, headers=owner, json={})
+                self.assertEqual(queried.json(), {"enabled": False, "state": "disabled"})
+                app.state.draining = False
+                requested = await browser.post(LOGIN_COMMAND_ROUTE, headers=owner, json={"enabled": True})
+                self.assertEqual(requested.json(), {"enabled": False, "state": "approval",
+                                                    "message": "Turn on Jaro in Windows Settings → Apps → Startup."})
+                self.assertEqual(values[APPROVAL_KEY][VALUE_NAME], blocked)
+                self.assertEqual(values[RUN_KEY][VALUE_NAME], (registration.command, registry.REG_SZ))
+                self.assertEqual((await browser.get(endpoint)).json(), {"state": "approval"})
+                removed = await browser.post(LOGIN_COMMAND_ROUTE, headers=owner, json={"enabled": False})
+                self.assertEqual(removed.json(), {"enabled": False, "state": "disabled"})
+                self.assertNotIn(VALUE_NAME, values[RUN_KEY])
 
     @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "requires POSIX no-follow file access")
     def test_launch_at_login_respects_the_users_autostart_entries(self):
@@ -1274,6 +1715,22 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(app.state.portable_screencast.draft.annotation_location, location["storageId"])
                 await app.state.portable_screencast.task
                 record_screen.assert_awaited_once()
+                self.assertIsNone(app.state.portable_screencast.notice)
+                app.state.portable_screencast = None
+                app.state.portable_annotation_shortcut = SimpleNamespace()
+                with patch("portable_annotation_shortcut.notice_helper", return_value=Path("/fixture/surface.exe")):
+                    result = await browser.post(start, headers=headers)
+                    self.assertEqual(result.status_code, 202)
+                    notice = app.state.portable_screencast.notice
+                    self.assertEqual((notice.target, notice.allow_pen, notice.required), ("1a:12345", False, False))
+                    await app.state.portable_screencast.task
+                    app.state.portable_screencast = None
+                    opener.return_value = [{"id": "2b:0", "label": "Display"}]
+                    result = await browser.post(endpoint + "?source=display&target=2b%3A0", headers=headers)
+                self.assertEqual(result.status_code, 202)
+                notice = app.state.portable_screencast.notice
+                self.assertEqual((notice.target, notice.allow_pen), ("2b:0", True))
+                await app.state.portable_screencast.task
 
     async def test_windows_area_uses_native_pixels_and_expires_the_preview(self):
         from windows_screencast import Snapshot, WindowsScreenRecording
@@ -1331,6 +1788,9 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                         (Path("jaro-screen.exe"), "pen", "display", "dad", "0", "100", "70", "500", "400", "1920", "1080"),
                         take.pen.keep_stroke, creationflags=0x08000000,
                     )
+                    take.pen.control_process = 417
+                    await browser.post(endpoint, headers=headers)
+                    self.assertEqual(start.call_args.args[0][-2:], ("--control", "417"))
                 take.pen.keep_stroke({"released": 1_001_700_000,
                                       "points": [[.2, .25, 1_001_200_000], [.5, .25, 1_001_600_000]]})
                 initial, final = load_events(take.draft.ink)
@@ -1383,6 +1843,33 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await browser.post(f"{endpoint}/finish?key={key}")).status_code, 409)
                 self.assertEqual((await browser.delete(f"{endpoint}?key={key}")).status_code, 409)
                 self.assertIs(app.state.portable_screencast, take)
+
+    async def test_screen_save_reports_the_recorders_failure_and_keeps_the_draft(self):
+        from server import finish_screencast
+
+        key = uuid4()
+        reason = "The desktop ended screen sharing."
+        take = SimpleNamespace(draft=SimpleNamespace(key=str(key)), phase="recording", saving=False, error=None)
+
+        async def stop():
+            take.phase, take.error = "error", reason
+
+        take.stop = stop
+        app = FastAPI()
+        app.state.portable_screencast = take
+        app.state.portable_recording_lock = asyncio.Lock()
+        app.state.jobs = set()
+        app.post("/finish")(finish_screencast)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:43721") as browser:
+            with (patch("server.screencast_action", return_value=app.state),
+                  patch("server.save_screen_draft", new_callable=AsyncMock) as save):
+                for _ in range(2):
+                    response = await browser.post(f"/finish?key={key}")
+                    self.assertEqual(response.status_code, 422)
+                    self.assertEqual(response.json()["detail"], reason)
+                    self.assertFalse(take.saving)
+                    self.assertIs(app.state.portable_screencast, take)
+                save.assert_not_awaited()
 
     async def test_windows_screenshot_requires_a_current_target_and_workspace_origin(self):
         origin = "http://127.0.0.1:43721"
@@ -1503,6 +1990,149 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(marker.exists())
                 start.call_args.kwargs["show_area_picker"]()
                 self.assertTrue(marker.is_file())
+            state.portable_dictation.platform = "windows"
+            await run("start", source="window", target="1a:12345")
+            notice = start.call_args.kwargs["notice"]
+            self.assertEqual((notice.target, notice.allow_pen, notice.required), ("1a:12345", False, True))
+
+    async def test_windows_screen_notice_routes_pen_and_stop_independently(self):
+        from portable_annotation_shortcut import ScreenRecordingNotice
+
+        stream = asyncio.StreamReader()
+        stream.feed_data(b"ready\n")
+        process = SimpleNamespace(pid=417, stdout=stream, stdin=Mock(), wait=AsyncMock())
+        shortcut = SimpleNamespace(feedback="", save_now=Mock(return_value=True))
+        notice = ScreenRecordingNotice(shortcut, target="34:0", allow_pen=True)
+        opening, released = asyncio.Event(), asyncio.Event()
+
+        async def open_pen(*_args):
+            opening.set()
+            try:
+                await asyncio.Future()
+            finally:
+                released.set()
+
+        pen = SimpleNamespace(active=False, open=AsyncMock(side_effect=open_pen), close=AsyncMock())
+        take = SimpleNamespace(phase="recording", saving=False, stopped=False, started=1, region=(),
+                               pen=pen, request_stop=Mock())
+        with (patch("portable_annotation_shortcut.notice_helper", return_value=Path("/fixture/surface.exe")),
+              patch("portable_annotation_shortcut.asyncio.create_subprocess_exec", return_value=process) as launch):
+            await notice.show(take)
+        self.addAsyncCleanup(notice.close)
+        self.assertEqual(launch.call_args.args[1:], ("screen", "Screen recording", "0", "34:0", "pen"))
+        self.assertEqual(pen.control_process, process.pid)
+        stream.feed_data(b"pen\n")
+        await asyncio.wait_for(opening.wait(), 1)
+        stream.feed_data(b"pen\nstop\n")
+        await asyncio.wait_for(notice.reader, 1)
+        shortcut.save_now.assert_called_once_with(take)
+        pen.open.assert_awaited_once_with(1, ())
+        take.request_stop.assert_not_called()
+        self.assertFalse(notice.lost)
+        self.assertIsNone(pen.control_process)
+        await notice.close()
+        self.assertTrue(released.is_set())
+
+    async def test_optional_windows_screen_notice_disconnect_leaves_pen_available(self):
+        from portable_annotation_shortcut import ScreenRecordingNotice
+
+        stream = asyncio.StreamReader()
+        stream.feed_eof()
+        notice = ScreenRecordingNotice(SimpleNamespace(), allow_pen=True, required=False)
+        notice.process = SimpleNamespace(pid=417, stdout=stream)
+        notice.control_pen = SimpleNamespace(control_process=417)
+        take = SimpleNamespace(pen=notice.control_pen, request_stop=Mock())
+        await notice.watch(take)
+        self.assertTrue(notice.lost)
+        self.assertIsNone(take.pen.control_process)
+        take.request_stop.assert_not_called()
+
+    async def test_screen_notice_saves_while_the_drawing_shortcut_is_releasing(self):
+        from portable_annotation_shortcut import AnnotationShortcut, ScreenRecordingNotice
+        from server import finish_screen_take
+
+        closing, pen_flushed, stopping = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def close_pen():
+            closing.set()
+            await pen_flushed.wait()
+
+        async def stop_recording():
+            stopping.set()
+            await pen_flushed.wait()
+            take.phase = "recorded"
+
+        pen = SimpleNamespace(active=False, open=AsyncMock(), close=AsyncMock(side_effect=close_pen))
+        take = SimpleNamespace(phase="recording", stopped=False, saving=False, started=1, region=(), pen=pen,
+                               draft=SimpleNamespace(key=str(uuid4())), stop=AsyncMock(side_effect=stop_recording),
+                               request_stop=Mock())
+        state = SimpleNamespace(draining=False, portable_screencast=take, portable_recording_lock=asyncio.Lock(),
+                                jobs=set())
+
+        async def finish(current):
+            await finish_screen_take(state, current.draft.key, ())
+
+        shortcut = AnnotationShortcut(state, AsyncMock(), finish)
+        notice = ScreenRecordingNotice(shortcut)
+        stream = asyncio.StreamReader()
+        notice.process = SimpleNamespace(stdout=stream)
+        with (patch("portable_annotation_shortcut.HOLD_SECONDS", 0),
+              patch("server.save_screen_draft", new_callable=AsyncMock) as save):
+            try:
+                shortcut.edge(True)
+                await asyncio.wait_for(shortcut.hold, 1)
+                shortcut.edge(False)
+                await asyncio.wait_for(closing.wait(), 1)
+                stream.feed_data(b"stop\n")
+                await asyncio.wait_for(notice.watch(take), 1)
+                take.request_stop.assert_not_called()
+                self.assertTrue(shortcut.save_now(take))
+                await asyncio.wait_for(stopping.wait(), 1)
+                self.assertTrue(shortcut.save_now(take))
+                save.assert_not_awaited()
+            finally:
+                pen_flushed.set()
+                await shortcut.close()
+            save.assert_awaited_once_with(state, take.draft, (), origin=None)
+            take.stop.assert_awaited_once()
+            take.phase = "recording"
+            state.portable_screencast = take
+            self.assertTrue(shortcut.save_now(take))
+            take.phase = "cancelled"
+            state.portable_screencast = None
+            await shortcut.close()
+            shortcut.start.assert_not_awaited()
+            save.assert_awaited_once()
+        self.assertEqual(shortcut.saved, take.draft.key)
+        self.assertIsNone(state.portable_screencast)
+
+    async def test_windows_workspace_keeps_its_controls_if_floating_notice_fails(self):
+        from portable_annotation_shortcut import ScreenRecordingNotice
+        from windows_screencast import WindowsScreenRecording
+
+        with TemporaryDirectory() as folder, patch("windows_screencast.helper_path", return_value=Path("jaro-screen.exe")):
+            for required in (False, True):
+                notice = ScreenRecordingNotice(SimpleNamespace(), target="1a:12345", required=required)
+                notice.show = AsyncMock(side_effect=CaptureError("Could not show the screen recording control."))
+                notice.close = AsyncMock()
+                take = WindowsScreenRecording(Path(folder), "window", "1a:12345", notice=notice)
+                with patch.object(take, "run_encoder", new_callable=AsyncMock) as encode:
+                    await take.record()
+                notice.close.assert_awaited_once()
+                if required:
+                    encode.assert_not_awaited()
+                    self.assertEqual(take.status()["phase"], "error")
+                else:
+                    encode.assert_awaited_once()
+                    self.assertIsNone(take.notice)
+
+                stream = asyncio.StreamReader()
+                stream.feed_eof()
+                notice.process = SimpleNamespace(stdout=stream)
+                active = SimpleNamespace(request_stop=Mock())
+                await notice.watch(active)
+                self.assertTrue(notice.lost)
+                self.assertEqual(active.request_stop.called, required)
 
     async def test_saving_from_a_project_validates_the_folder_before_stopping(self):
         from server import PortableAnnotationCommand, run_portable_annotation_command
@@ -1745,6 +2375,55 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             spawn.assert_not_awaited()
             self.assertFalse(take.draft.folder.exists())
 
+    @unittest.skipUnless(sys.platform == "linux" and find_spec("dbus_fast") and os.environ.get("DISPLAY")
+                         and shutil.which("gst-launch-1.0") and shutil.which("ffprobe"),
+                         "requires X11, GStreamer and FFmpeg")
+    async def test_linux_screen_encoder_interruption_keeps_saved_fragments(self):
+        from linux_screencast import ScreenRecording
+
+        with TemporaryDirectory() as staging:
+            for interrupted in (False, True):
+                with self.subTest(interrupted=interrupted):
+                    take = ScreenRecording(Path(staging), "area", False, native_x11=True, x11_area=(0, 0, 64, 64))
+                    take.task = asyncio.create_task(take.record())
+                    try:
+                        async with asyncio.timeout(15):
+                            while take.phase != "recording" and not take.task.done():
+                                await asyncio.sleep(.05)
+                        self.assertEqual(take.phase, "recording", take.error)
+                        if interrupted:
+                            take.recorder.kill()
+                            await asyncio.wait_for(take.task, 8)
+                            self.assertIn("The desktop stream stopped", take.status()["error"])
+                            self.assertIn("save the captured portion", take.status()["error"])
+                        else:
+                            await take.stop()
+                            self.assertIsNone(take.status()["error"])
+                        self.assertEqual(take.phase, "recorded")
+                        movie, duration = await take.draft.prepare_movie()
+                        self.assertTrue(movie.is_file())
+                        self.assertGreater(duration, 0)
+                    finally:
+                        await take.discard()
+
+    @unittest.skipUnless(sys.platform == "linux" and find_spec("dbus_fast"), "requires the Linux ScreenCast portal client")
+    async def test_screen_portal_disappearing_during_setup_reports_interruption(self):
+        from linux_screencast import ScreenRecording
+
+        with TemporaryDirectory() as staging:
+            take = ScreenRecording(Path(staging), "display", False)
+
+            async def lose_portal():
+                take.portal_closed()
+                raise asyncio.CancelledError()
+
+            with (patch.object(take.portal, "connect", side_effect=lose_portal),
+                  patch.object(take.portal, "close", new_callable=AsyncMock)):
+                await take.record()
+            self.assertEqual(take.status()["phase"], "error")
+            self.assertEqual(take.status()["error"], "The desktop ended screen sharing.")
+            self.assertFalse(take.draft.folder.exists())
+
     @unittest.skipUnless(sys.platform == "linux" and find_spec("dbus_fast"), "requires the Linux ScreenCast portal client")
     async def test_screen_recording_dismissal_releases_the_workspace(self):
         from linux_desktop_portal import PortalResponseError, ScreenCastPortal
@@ -1767,7 +2446,9 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         with (TemporaryDirectory() as staging, patch("server.URL", origin),
               patch("linux_screencast.supported", return_value=True),
               patch("linux_screencast.ScreenCastPortal", return_value=portal)):
-            app.state.screen_draft_dir = Path(staging)
+            drafts = Path(staging) / "drafts"
+            drafts.mkdir()
+            app.state.screen_draft_dir = drafts
             app.state.library = SessionStore(Path(staging) / "library")
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as browser:
                 start = endpoint + "?source=display"
@@ -1784,7 +2465,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 portal.close.assert_awaited_once()
                 self.assertEqual((await browser.delete(endpoint, headers=headers)).status_code, 204)
                 self.assertEqual((await browser.get(endpoint)).json(), {"phase": "idle"})
-                self.assertFalse(list(Path(staging).iterdir()))
+                self.assertFalse(list(drafts.iterdir()))
 
     @unittest.skipUnless(sys.platform == "linux" and find_spec("dbus_fast"), "requires the Linux ScreenCast portal client")
     async def test_screen_preview_is_private_and_expires_when_refreshed(self):
@@ -1966,6 +2647,84 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 duration, audio_tracks = await annotation_movie_tracks(path)
                 self.assertAlmostEqual(duration, 1.0)
                 self.assertEqual(audio_tracks, 0)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    async def test_screen_draft_recovers_narration_with_its_video_offset(self):
+        from annotation_assets import annotation_movie_tracks
+        from screen_draft import ScreenDraft, writer_lock
+        from server import portable_recording_drafts, save_portable_recording
+
+        app = FastAPI()
+        app.get("/drafts")(portable_recording_drafts)
+        app.post("/drafts/{key}/finish")(save_portable_recording)
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            state = app.state
+            state.library = SessionStore(root / "library")
+            state.screen_draft_dir = root / "screen"
+            state.screen_draft_dir.mkdir()
+            state.portable_recording_dir = root / "recordings"
+            state.portable_recording_dir.mkdir()
+            state.status = "ready"
+            state.portable_recording = state.portable_screencast = state.diarizer = None
+            state.portable_recording_lock = asyncio.Lock()
+            state.jobs = set()
+            state.draining = False
+            draft = ScreenDraft(state.screen_draft_dir / str(uuid4()), "display", ("mic", "system"))
+            draft.create()
+            with writer_lock(draft.folder, create=True):
+                video = await asyncio.create_subprocess_exec(
+                    "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=64x64:r=10:d=2",
+                    "-c:v", "mpeg4", "-movflags", "+frag_keyframe+empty_moov", draft.movie,
+                )
+                self.assertEqual(await video.wait(), 0)
+            draft.set_audio_offset(.4)
+            phase = np.arange(SAMPLE_RATE // 2) * (2 * np.pi * 440 / SAMPLE_RATE)
+            tone = np.rint(np.sin(phase) * 12000).astype("<i2")
+            silence = np.zeros_like(tone)
+            microphone = np.concatenate((tone, silence))
+            computer = np.concatenate((silence, tone))
+            mix = np.rint((microphone.astype(float) + computer) / 2).astype("<i2")
+            tracks = source_tracks(draft.narration)
+            for path, signal in ((draft.narration, mix), (tracks["mic"], microphone), (tracks["system"], computer)):
+                with private_wav(path) as (writer, _):
+                    writer.writeframes(signal.tobytes())
+                with path.open("r+b") as stream:
+                    stream.seek(4)
+                    stream.write(struct.pack("<I", 36))
+                    stream.seek(40)
+                    stream.write(struct.pack("<I", 0))
+                    stream.seek(0, os.SEEK_END)
+                    stream.write(b"\xff")
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                with (patch("server.portable_capture_state", return_value=state),
+                      patch("server.process_saved_audio", new_callable=AsyncMock) as transcribe):
+                    row, = (await client.get("/drafts")).raise_for_status().json()
+                    self.assertFalse(row["videoOnly"])
+                    self.assertEqual(struct.unpack_from("<I", draft.narration.read_bytes(), 40)[0], 0)
+                    response = await client.post(f"/drafts/{draft.key}/finish")
+                    self.assertEqual(response.status_code, 202, response.text)
+                    self.assertEqual(response.json()["id"], draft.key)
+                    await asyncio.gather(*state.jobs)
+                    transcribe.assert_awaited_once()
+            self.assertFalse(draft.folder.exists())
+            movie, _ = state.library.media(draft.key)
+            self.assertEqual(await annotation_movie_tracks(movie), (2.0, 3))
+            for index, audible_windows in enumerate(((True, True), (True, False), (False, True))):
+                decoder = await asyncio.create_subprocess_exec(
+                    "ffmpeg", "-v", "error", "-i", movie, "-map", f"0:a:{index}",
+                    "-f", "s16le", "-c:a", "pcm_s16le", "-", stdout=asyncio.subprocess.PIPE,
+                )
+                data, _ = await decoder.communicate()
+                self.assertEqual(decoder.returncode, 0)
+                decoded = np.frombuffer(data, dtype="<i2").astype(float)
+                for second, audible in zip((.1, .6, 1.1), (False, *audible_windows)):
+                    start = round(second * SAMPLE_RATE)
+                    rms = np.sqrt(np.mean(decoded[start:start + 1600] ** 2))
+                    if audible:
+                        self.assertGreater(rms, 1500)
+                    else:
+                        self.assertLess(rms, 300)
 
     @unittest.skipUnless(sys.platform == "linux" and find_spec("dbus_fast"), "requires the Linux ScreenCast portal client")
     def test_screen_draft_can_be_opened_only_after_its_recorder_releases_it(self):
@@ -2322,7 +3081,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await capture_args("mic", "usb"))[:4], ("-f", "pulse", "-i", "usb"))
             with self.assertRaisesRegex(CaptureError, "unavailable"):
                 await capture_args("mic", "speaker.monitor")
-        self.assertEqual(parse_microphones("1\t{endpoint-a}\tIntégré\n0\t{endpoint-b}\tUSB\n".encode()), [
+        self.assertEqual(parse_audio_devices("1\t{endpoint-a}\tIntégré\n0\t{endpoint-b}\tUSB\n".encode()), [
             {"id": "{endpoint-a}", "label": "Intégré", "default": True},
             {"id": "{endpoint-b}", "label": "USB", "default": False},
         ])
@@ -3105,6 +3864,64 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(mic.getnframes(), 2)
                 self.assertEqual(mic.readframes(3), b"\x01\x00" * 2)
 
+    async def test_interrupted_portable_wavs_restore_samples_and_source_tracks(self):
+        from portable_capture import claim_meeting_draft
+        from server import audio_recording_drafts, finish_portable_capture, recover_pending_recording
+        from session_store import SessionStore
+
+        with TemporaryDirectory() as directory:
+            state = SimpleNamespace(library=SessionStore(Path(directory)), status="ready", portable_workspace=True,
+                                    draining=False, portable_recording=None, portable_screencast=None,
+                                    portable_dictation=None, portable_recording_lock=asyncio.Lock(), jobs=set(),
+                                    diarizer=None)
+            state.portable_recording_dir = Path(directory) / "microphone-drafts"
+            state.portable_recording_dir.mkdir()
+            for meeting in (False, True):
+                key = uuid4()
+                path = state.portable_recording_dir / f"{key}.wav"
+                mix_frames = SAMPLE_RATE
+                targets = [(path, mix_frames, 500)]
+                if meeting:
+                    with claim_meeting_draft(path, {"meetingProvider": "Meeting", "meetingTitle": "Interrupted review"}):
+                        pass
+                    tracks = source_tracks(path)
+                    targets.extend([(tracks["mic"], mix_frames + 2, 1200), (tracks["system"], mix_frames + 2, -200)])
+                for filename, frame_count, sample in targets:
+                    with private_wav(filename) as (writer, _):
+                        writer.writeframes(struct.pack("<h", sample) * frame_count)
+                    with filename.open("r+b") as stream:
+                        stream.seek(4)
+                        stream.write(struct.pack("<I", 36))
+                        stream.seek(40)
+                        stream.write(struct.pack("<I", 0))
+                        stream.seek(0, os.SEEK_END)
+                        stream.write(b"\xff")
+                self.assertEqual(audio_recording_drafts(state)[1], [{"id": str(key), "seconds": 1, "meeting": meeting}])
+                # Listing an interrupted draft must not write to it.
+                self.assertEqual(struct.unpack_from("<I", path.read_bytes(), 40)[0], 0)
+                with patch("server.process_saved_audio", new_callable=AsyncMock) as finalize:
+                    if meeting:
+                        stranded = {str(key)}
+                        self.assertTrue(await recover_pending_recording(state, stranded))
+                        self.assertFalse(stranded)
+                    else:
+                        response = await finish_portable_capture(state, key, ())
+                        self.assertEqual(response.status_code, 202)
+                    await asyncio.gather(*state.jobs)
+                    finalize.assert_awaited_once()
+                    finalize_args = finalize.await_args
+                    self.assertEqual(finalize_args.args[1], str(key))
+                    saved_audio = finalize_args.args[2]
+                    with wave.open(str(saved_audio), "rb") as audio:
+                        self.assertEqual(audio.getnframes(), mix_frames)
+                        self.assertEqual(audio.readframes(mix_frames + 2), struct.pack("<h", 500) * mix_frames)
+                    for name, sample in (("mic", 1200), ("system", -200)) if meeting else ():
+                        with wave.open(str(saved_audio.with_name(f"{name}.wav")), "rb") as source:
+                            self.assertEqual(source.getnframes(), mix_frames)
+                            self.assertEqual(source.readframes(mix_frames + 2), struct.pack("<h", sample) * mix_frames)
+                    self.assertTrue(state.library.exists(str(key)))
+                    self.assertFalse(path.exists())
+
     @unittest.skipUnless(os.name == "posix", "requires an executable script for the capture helper fixture")
     async def test_windows_adapter_drains_partial_audio_when_its_control_pipe_closes(self):
         with TemporaryDirectory() as folder:
@@ -3145,10 +3962,60 @@ sys.stdout.buffer.write(frame * 31)
             await WindowsMeetingRecording(uuid4(), path, "both", seconds=120).spawn()
             await WindowsMeetingRecording(uuid4(), path, "both", seconds=120,
                                           call_binaries=("chrome", "google-chrome")).spawn()
+            selected = WindowsMeetingRecording(uuid4(), path, "both", seconds=120, call_binaries=("chrome",))
+            selected.meeting_output_settings = Path("Fixture Library/meeting-output")
+            await selected.spawn()
         self.assertEqual([call.args for call in spawn.await_args_list], [
             (helper, "meeting", "120"),
             (helper, "meeting", "120", "call", "chrome.exe", "google-chrome.exe"),
+            (helper, "meeting", "120", "output-settings", str(selected.meeting_output_settings), "call", "chrome.exe"),
         ])
+        self.assertTrue(all(call.kwargs["stderr"] == asyncio.subprocess.PIPE for call in spawn.await_args_list))
+
+    async def test_windows_session_reports_missing_input_and_keeps_tracks_aligned(self):
+        from server import portable_recording_frames
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            capture = WindowsRecording(uuid4(), root / "recording.wav", "both")
+            pcm, updates = asyncio.StreamReader(), asyncio.StreamReader()
+            capture.process = SimpleNamespace(stdout=pcm, stderr=updates)
+            capture.worker = asyncio.create_task(capture.collect())
+            app = FastAPI()
+            app.state.portable_recording_dir = root
+            app.state.portable_recording = capture
+            endpoint = f"/api/portable/recording/{capture.key}/frames"
+            app.get("/api/portable/recording/{key}/frames")(portable_recording_frames)
+
+            async def push(mic, computer, status=b""):
+                if status:
+                    updates.feed_data(status + b"\n")
+                pcm.feed_data(struct.pack("<hh", mic, computer) * 1600)
+                await asyncio.sleep(0)
+
+            try:
+                pcm.feed_data(struct.pack("<hh", 1200, 800) * 1600)
+                await asyncio.wait_for(capture.ready.wait(), 2)
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                    await push(0, 800, b"jaro-audio-source mic unavailable")
+                    missing = (await client.get(endpoint, params={"offset": 1600})).raise_for_status()
+                    self.assertEqual(missing.headers["X-Audio-Missing"], "mic")
+                    self.assertEqual(missing.headers["X-Audio-Finished"], "0")
+                    self.assertEqual(missing.content, struct.pack("<h", 400) * 1600)
+                    await push(1200, 800, b"jaro-audio-source mic ready")
+                    recovered = (await client.get(endpoint, params={"offset": 3200})).raise_for_status()
+                    self.assertNotIn("X-Audio-Missing", recovered.headers)
+                    self.assertEqual(recovered.content, struct.pack("<h", 1000) * 1600)
+            finally:
+                pcm.feed_eof()
+                updates.feed_eof()
+                await asyncio.wait_for(capture.worker, 2)
+            tracks = draft_tracks(capture.path, draft_frames(capture.path))
+            for source, values in (("mic", (1200, 0, 1200)), ("system", (800, 800, 800))):
+                with wave.open(str(tracks[source]), "rb") as stream:
+                    self.assertEqual(stream.getnframes(), 4800)
+                    for sample in values:
+                        self.assertEqual(stream.readframes(1600), struct.pack("<h", sample) * 1600)
 
     async def test_windows_screen_audio_passes_clock_and_exact_microphone(self):
         helper = Path("jaro-capture.exe")
@@ -3397,6 +4264,7 @@ sys.stdout.buffer.write(frame * 31)
                     self.name = name
                     self.optional = optional
                     self.received = received
+                    self.failed = False
                     self.task = asyncio.create_task(asyncio.sleep(10))
 
                 def add(self, target, _start):
@@ -3416,6 +4284,36 @@ sys.stdout.buffer.write(frame * 31)
             finally:
                 recording.end_frame = 0
                 await blocks.aclose()
+
+    async def test_linux_dual_recording_can_start_after_switching_from_silent_microphone(self):
+        from linux_meeting_audio import LinuxDualRecording, Source
+
+        with TemporaryDirectory() as directory:
+            capture = LinuxDualRecording(uuid4(), Path(directory) / "duet.wav", "both", seconds=10)
+
+            async def read(source):
+                while True:
+                    if source.name == "working":
+                        source.push(struct.pack("<h", 6000) * (SAMPLE_RATE // 50))
+                    await asyncio.sleep(.02)
+
+            async def watch_routes():
+                await capture.select_microphone("silent")
+                await capture.select_playback(("silent-monitor",))
+                await asyncio.sleep(.1)
+                await capture.select_microphone("working")
+                await asyncio.sleep(10)
+
+            with patch.object(Source, "read", read), patch.object(capture, "watch_routes", watch_routes):
+                try:
+                    await asyncio.wait_for(capture.start(), 2)
+                    self.assertEqual(capture.mic.name, "working")
+                    async with asyncio.timeout(2):
+                        while not capture.levels[0]:
+                            await asyncio.sleep(.02)
+                    self.assertEqual(capture.levels[1], 0)
+                finally:
+                    await capture.stop()
 
     async def test_linux_ordinary_dual_recording_keeps_microphone_while_playback_is_silent(self):
         from linux_capture import LinuxRecording
@@ -3465,6 +4363,181 @@ sys.stdout.buffer.write(frame * 31)
             self.assertTrue(np.any((mic > 0) & (system == 0)))
             self.assertTrue(np.any(system > 0))
             np.testing.assert_array_equal(mix, (mic.astype(np.int32) + system) // 2)
+
+    async def test_linux_two_source_recording_starts_while_other_route_lookup_waits(self):
+        from linux_meeting_audio import LinuxDualRecording, LinuxMeetingRecording, Source
+
+        for recorder in (LinuxDualRecording, LinuxMeetingRecording):
+            for missing_index, missing in enumerate(("mic", "system")):
+                with self.subTest(recorder=recorder.__name__, missing=missing), TemporaryDirectory() as directory:
+                    path = Path(directory) / "both.wav"
+                    capture = recorder(uuid4(), path, "both", seconds=10)
+                    connected = asyncio.Event()
+
+                    async def find_microphone():
+                        if missing == "mic":
+                            await connected.wait()
+                        return "microphone"
+
+                    async def find_playback():
+                        if missing == "system":
+                            await connected.wait()
+                        return "playback"
+
+                    async def read_monitors():
+                        return (await find_playback(),)
+
+                    async def read(source):
+                        value = 6000 if source.name == "microphone" else 12000
+                        packet = struct.pack("<h", value) * (SAMPLE_RATE // 50)
+                        while True:
+                            source.push(packet)
+                            await asyncio.sleep(.02)
+
+                    with (patch.object(Source, "read", read),
+                          patch("linux_meeting_audio.default_microphone", side_effect=find_microphone),
+                          patch("linux_meeting_audio.default_computer_audio", side_effect=find_playback),
+                          patch("linux_meeting_audio.read_monitors", side_effect=read_monitors)):
+                        try:
+                            await asyncio.wait_for(capture.start(), 2)
+                            self.assertEqual(capture.unavailable, {missing})
+                            self.assertEqual(capture.levels[missing_index], 0)
+                            self.assertGreater(capture.levels[1 - missing_index], 0)
+                            connected.set()
+                            async with asyncio.timeout(2):
+                                while capture.levels[missing_index] == 0:
+                                    await asyncio.sleep(.02)
+                            self.assertEqual(capture.unavailable, set())
+                        finally:
+                            await capture.stop()
+                    self.assertEqual(set(draft_tracks(path, capture.frames)), {"mic", "system"})
+
+    async def test_linux_meeting_keeps_working_microphone_until_replacement_has_audio(self):
+        from linux_meeting_audio import LinuxMeetingRecording, Source
+
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "meeting.wav"
+            capture = LinuxMeetingRecording(uuid4(), path, "both")
+            selected = "internal"
+            replacement_ready = asyncio.Event()
+
+            async def default_microphone():
+                return selected
+
+            async def read(source):
+                if source.name == "headset":
+                    await replacement_ready.wait()
+                value = {"internal": 1000, "headset": 2000, "playback": 3000}[source.name]
+                sample = struct.pack("<h", value)
+                previous = source.clock()
+                while True:
+                    await asyncio.sleep(.02)
+                    end = source.clock()
+                    # A native input keeps collecting frames while the event loop is delayed.
+                    if end > previous:
+                        source.push(sample * (end - previous), end_frame=end)
+                        previous = end
+
+            async def wait_for(predicate):
+                async with asyncio.timeout(2):
+                    while not predicate():
+                        await asyncio.sleep(.01)
+
+            with (patch.object(Source, "read", read), patch("linux_meeting_audio.ROUTE_INTERVAL", .03),
+                  patch("linux_meeting_audio.default_microphone", side_effect=default_microphone),
+                  patch("linux_meeting_audio.read_monitors", AsyncMock(return_value=("playback",)))):
+                try:
+                    await asyncio.wait_for(capture.start(), 2)
+                    original, output = capture.mic, capture.outputs["playback"]
+                    selected = "headset"
+                    await wait_for(lambda: capture.next_mic is not None)
+                    abandoned = capture.next_mic
+                    await asyncio.sleep(.12)
+                    self.assertIs(capture.mic, original)
+                    self.assertFalse(capture.unavailable)
+
+                    selected = "internal"
+                    await wait_for(lambda: abandoned.task.done())
+                    self.assertIs(capture.mic, original)
+                    self.assertIsNone(capture.next_mic)
+
+                    selected = "headset"
+                    await wait_for(lambda: capture.next_mic is not None)
+                    replacement_ready.set()
+                    await wait_for(lambda: capture.mic.name == "headset")
+                    await wait_for(lambda: original.task.done())
+                    self.assertFalse(capture.unavailable)
+                    self.assertIs(capture.outputs["playback"], output)
+                    self.assertFalse(output.task.done())
+                    await asyncio.sleep(.15)
+                finally:
+                    await capture.stop()
+
+            tracks = draft_tracks(path, capture.frames)
+            arrays = []
+            for wav_path in (path, tracks["mic"], tracks["system"]):
+                with wave.open(str(wav_path), "rb") as wav:
+                    self.assertEqual(wav.getnframes(), capture.frames)
+                    arrays.append(np.frombuffer(wav.readframes(capture.frames), dtype="<i2"))
+            mix, mic, system = arrays
+            first_headset = int(np.flatnonzero(mic == 2000)[0])
+            np.testing.assert_array_equal(mic[first_headset - 160:first_headset], 1000)
+            np.testing.assert_array_equal(mic[first_headset:first_headset + 160], 2000)
+            np.testing.assert_array_equal(system[first_headset - 160:first_headset + 160], 3000)
+            np.testing.assert_array_equal(mix, (mic.astype(np.int32) + system) // 2)
+
+    async def test_linux_output_handoff_drains_buffered_audio_and_reports_only_total_loss(self):
+        from linux_meeting_audio import LinuxMeetingRecording, Source
+
+        frame = 0
+        with TemporaryDirectory() as folder:
+            take = LinuxMeetingRecording(uuid4(), Path(folder) / "meeting.wav", "both")
+            take.clock = lambda: frame
+            silence = asyncio.Event()
+
+            async def read(_source):
+                await silence.wait()
+
+            with patch.object(Source, "read", read):
+                take.mic = Source("mic", take.clock)
+                try:
+                    await take.select_playback(("old", "stable"))
+                    old = take.outputs["old"]
+                    stable = take.outputs["stable"]
+                    frame = 320
+                    take.mic.push(struct.pack("<h", 800) * 320)
+                    for source, value in ((old, 1000), (stable, 2000)):
+                        source.push(struct.pack("<h", value) * 320)
+                    frame = 480
+                    for source, value in ((old, 1000), (stable, 2000)):
+                        source.push(struct.pack("<h", value) * 320)
+                    await take.select_playback(("replacement", "stable"))
+                    replacement = take.outputs["replacement"]
+                    self.assertTrue(old.task.done())
+                    self.assertIs(take.outputs["stable"], stable)
+                    self.assertFalse(take.unavailable)  # Configured idle outputs may not deliver PCM yet.
+
+                    frame = 640
+                    replacement.push(struct.pack("<h", 4000) * 320)
+                    before = np.zeros(80, dtype=np.int32)
+                    take.mix_playback(before, 360)
+                    np.testing.assert_array_equal(before, 3000)
+                    crossing = np.zeros(120, dtype=np.int32)
+                    take.mix_playback(crossing, 440)
+                    np.testing.assert_array_equal(crossing[:40], 3000)
+                    np.testing.assert_array_equal(crossing[40:], 6000)
+                    self.assertFalse(take.retired_outputs)
+
+                    replacement.failed = True
+                    self.assertFalse(take.unavailable)
+                    stable.failed = True
+                    self.assertEqual(take.unavailable, {"system"})
+                    replacement.push(struct.pack("<h", 4000) * 320)
+                    self.assertFalse(take.unavailable)
+                    await take.select_playback(())
+                    self.assertEqual(take.unavailable, {"system"})
+                finally:
+                    await take.close_sources((take.mic, *take.outputs.values()))
 
     def test_tray_quit_focuses_workspace_while_busy_and_windows_encoder_falls_back(self):
         from engine_lifecycle import ClientLeases

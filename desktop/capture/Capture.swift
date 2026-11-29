@@ -44,6 +44,22 @@ func defaultAudioDevice(_ selector: AudioObjectPropertySelector) -> AudioDeviceI
     return id
 }
 
+func audioSystemObjectIDs(_ selector: AudioObjectPropertySelector) -> [AudioObjectID]? {
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    var address = AudioObjectPropertyAddress(mSelector: selector,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr else { return nil }
+    let width = MemoryLayout<AudioObjectID>.stride
+    guard size <= 65_536, Int(size) % width == 0 else { return nil }
+    guard size > 0 else { return [] }
+    var objects = Array(repeating: AudioObjectID(0), count: Int(size) / width)
+    guard objects.withUnsafeMutableBytes({ buffer in
+        AudioObjectGetPropertyData(system, &address, 0, nil, &size, buffer.baseAddress!)
+    }) == noErr else { return nil }
+    return objects.prefix(Int(size) / width).filter { $0 != 0 }
+}
+
 struct InputDevice: Equatable {
     let id: AudioDeviceID
     let name: String
@@ -97,17 +113,7 @@ struct InputDevice: Equatable {
     }
 
     static func available() -> [Self] {
-        let system = AudioObjectID(kAudioObjectSystemObject)
-        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr,
-              size >= MemoryLayout<AudioDeviceID>.stride else { return [] }
-        var devices = Array(repeating: AudioDeviceID(0), count: Int(size) / MemoryLayout<AudioDeviceID>.stride)
-        guard devices.withUnsafeMutableBytes({ buffer in
-            AudioObjectGetPropertyData(system, &address, 0, nil, &size, buffer.baseAddress!)
-        }) == noErr else { return [] }
-        return devices.compactMap { id in
+        (audioSystemObjectIDs(kAudioHardwarePropertyDevices) ?? []).compactMap { id in
             var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
                 mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
             var bytes: UInt32 = 0
@@ -248,6 +254,7 @@ func hostSeconds() -> Double { CMClockGetTime(CMClockGetHostTimeClock()).seconds
 /// state across callbacks when a Bluetooth device delivers 16/24/44.1 kHz input.
 final class MonoConverter {
     private var converter: AVAudioConverter?
+    private var discretePCM: AVAudioConverter?
     private let mono = AVAudioFormat(standardFormatWithSampleRate: Double(Timeline.rate), channels: 1)!
 
     // AVAudioConverter can hold part of a packet and emit it on a later call.
@@ -257,15 +264,16 @@ final class MonoConverter {
     private var bufferedFrames = 0.0
     private var inputEnd: Double?
 
-    func append(_ input: AVAudioPCMBuffer, at timestamp: Double,
+    func append(_ packet: AVAudioPCMBuffer, at timestamp: Double,
                 emit: ([Float], Double) -> Void) throws {
         lock.lock()
         defer { lock.unlock() }
         guard !closed else { return }
         guard timestamp.isFinite else { throw CaptureError("Audio input lost its timing reference.") }
-        guard input.frameLength > 0 else { return }
-        let rate = input.format.sampleRate
+        guard packet.frameLength > 0 else { return }
+        let rate = packet.format.sampleRate
         guard rate > 0 else { throw CaptureError("Unsupported audio input format.") }
+        let input = try downmixDiscrete(packet)
         if converter?.inputFormat != input.format ||
             inputEnd.map({ abs(timestamp - $0) > 0.002 }) == true {
             try drain(emit: emit)
@@ -280,6 +288,42 @@ final class MonoConverter {
         bufferedFrames += frames - Double(output.count)
         inputEnd = timestamp + duration
         if !output.isEmpty { emit(output, start) }
+    }
+
+    private func downmixDiscrete(_ packet: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
+        let format = packet.format
+        let channels = format.channelCount
+        guard channels > 2, let layout = format.channelLayout,
+              layout.layoutTag == (kAudioChannelLayoutTag_DiscreteInOrder | channels) else { return packet }
+        // AVAudioConverter uses the first channel for a discrete-to-mono layout.
+        // Average every channel, including devices whose playback is on later channels.
+        let floats: AVAudioPCMBuffer
+        if packet.floatChannelData != nil && !format.isInterleaved {
+            floats = packet
+        } else {
+            if discretePCM?.inputFormat != format {
+                let planar = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate,
+                                           interleaved: false, channelLayout: layout)
+                discretePCM = AVAudioConverter(from: format, to: planar)
+            }
+            guard let discretePCM, let planar = AVAudioPCMBuffer(pcmFormat: discretePCM.outputFormat,
+                                                                 frameCapacity: packet.frameLength) else {
+                throw CaptureError("Could not read the computer audio channels.")
+            }
+            try discretePCM.convert(to: planar, from: packet)
+            floats = planar
+        }
+        guard let data = floats.floatChannelData,
+              let monoFormat = AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channels: 1),
+              let mixed = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: floats.frameLength),
+              let output = mixed.floatChannelData?[0] else { throw CaptureError("Could not mix the computer audio channels.") }
+        mixed.frameLength = floats.frameLength
+        for frame in 0..<Int(floats.frameLength) {
+            var sample: Float = 0
+            for channel in 0..<Int(channels) { sample += data[channel][frame] }
+            output[frame] = sample / Float(channels)
+        }
+        return mixed
     }
 
     func finish(emit: ([Float], Double) -> Void) throws {
@@ -696,6 +740,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private let externalMicrophone: Bool
     private let sharedMeetingID: UUID?
     private let retainSources: Bool
+    private let saveSourceTracks: Bool
+    let skipSystemAudio: Bool
     private let callApplication: String?
     private let detailedMeter: Bool
     private let recoverColdOpen: Bool
@@ -705,6 +751,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var meetingSystemTask: Task<Void, Never>?
     private var meetingSystemStopped: DispatchSemaphore?
     private let meetingSystemMode: MeetingSystemAudioMode
+    private let meetingOutputSettings: String?
     private let meetingInputsChanged: (([String]) -> Void)?
     private let hostPID: pid_t?
     private var observer: NSObjectProtocol?
@@ -725,6 +772,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var epoch = 0.0
     private var startFrame = 0
     private var microphoneInterruption: MicrophoneInterruption?
+    private var microphonePermissionDeniedAtStart = false
     private var accepting = false
     private var levels = [Source: Float]()
     private var meetingLevel = MeetingAudioLevel()
@@ -752,8 +800,9 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     init(mode: CaptureMode, path: String, stopReason: AsyncStream<String>.Continuation,
          inputUID: String? = nil, avoidBluetooth: Bool = false, externalMicrophone: Bool = false, retainSources: Bool = false,
-         detailedMeter: Bool = false, recoverColdOpen: Bool = false, callApplication: String? = nil,
-         meetingSystemMode: MeetingSystemAudioMode = .screen, hostPID: pid_t? = nil,
+         saveSourceTracks: Bool = false, skipSystemAudio: Bool = false, detailedMeter: Bool = false,
+         recoverColdOpen: Bool = false, callApplication: String? = nil,
+         meetingSystemMode: MeetingSystemAudioMode = .screen, hostPID: pid_t? = nil, meetingOutputSettings: String? = nil,
          sharedMeetingID: UUID? = nil, meetingInputsChanged: (([String]) -> Void)? = nil) {
         self.mode = mode
         self.path = path
@@ -765,14 +814,21 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         self.sharedMeetingID = sharedMeetingID
         self.meetingInputsChanged = meetingInputsChanged
         self.meetingSystemMode = meetingSystemMode
+        self.meetingOutputSettings = meetingOutputSettings
         self.hostPID = hostPID
         self.retainSources = retainSources
+        self.saveSourceTracks = mode == .both && (retainSources || saveSourceTracks)
+        self.skipSystemAudio = mode == .both && saveSourceTracks && !retainSources && skipSystemAudio
         self.callApplication = retainSources ? callApplication?.lowercased() : nil
         self.detailedMeter = detailedMeter
         self.recoverColdOpen = recoverColdOpen
         self.input = mode == .system ? .unavailable : InputDevice.current()
         self.timeline = Timeline(mode: mode)
     }
+
+    private var reconnectsSources: Bool { retainSources || saveSourceTracks }
+    var canStartWithoutMicrophone: Bool { saveSourceTracks && !retainSources && !skipSystemAudio }
+    private var hasSourceSamples: Bool { timeline.micEnd > 0 || timeline.systemEnd > 0 }
 
     private func emitCapture(_ fields: [String: Any]) {
         if let sharedMeetingID {
@@ -785,18 +841,17 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func start(sharedInput: InputDevice? = nil) async throws {
-        if mode != .system {
-            guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-                throw RecordingPermissionError(source: .mic)
-            }
+        let microphoneAllowed = mode == .system || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        guard microphoneAllowed || canStartWithoutMicrophone else {
+            throw RecordingPermissionError(source: .mic)
         }
-        if mode != .mic && !retainSources {
+        if mode != .mic && !reconnectsSources {
             do { try await startSystem() }
             catch where isSystemCaptureDenial(error) {
                 throw RecordingPermissionError(source: .system)
             }
         }
-        if mode != .system && !externalMicrophone {
+        if mode != .system && microphoneAllowed && !externalMicrophone {
             do {
                 if recoverColdOpen {
                     let result = try await openColdMicrophone(
@@ -815,7 +870,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
                     )
                     if result == .abandoned { abandonColdOpen(); return }
                     queue.sync { usingDefaultFallback = inputUID != nil && result == .systemDefault }
-                } else if retainSources {
+                } else if reconnectsSources {
                     micControl.sync {
                         if let callApplication, let usage = microphoneUsers(callApplication, device: 0) {
                             meetingInputRoute.observeCall(usage.callInputs)
@@ -837,16 +892,23 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
                 throw MicrophoneOpenError(error.localizedDescription)
             }
         }
-        try beginWriting(input: sharedInput)
-        if retainSources { startMeetingSystemAudio() }
+        try beginWriting(input: microphoneAllowed ? sharedInput : .unavailable,
+                         microphonePermissionDenied: !microphoneAllowed)
+        startSupervisedSystemAudio()
     }
 
-    func startMeetingSystemAudio(open: @escaping MeetingSystemAudioOpener = openMeetingSystemAudio,
+    func startSupervisedSystemAudio(open: @escaping MeetingSystemAudioOpener = openMeetingSystemAudio,
                                  openTimeout: Duration = .seconds(3)) {
+        guard reconnectsSources else { return }
+        if skipSystemAudio {
+            emitCapture(["event": "meetingSystemAudio", "available": false, "permissionDenied": true])
+            return
+        }
         let stopped = DispatchSemaphore(value: 0)
         meetingSystemStopped = stopped
-        meetingSystemTask = Task { [weak self, meetingSystemMode, hostPID] in
+        meetingSystemTask = Task { [weak self, meetingSystemMode, hostPID, meetingOutputSettings] in
             defer { stopped.signal() }
+            var preference = MeetingOutputPreference(path: meetingOutputSettings)
             await superviseMeetingSystemAudio(mode: meetingSystemMode, hostPID: hostPID, receive: { id, samples, time in
                 self?.enqueue(samples, at: time, from: .system, systemID: id)
             }, change: { available, backend in
@@ -855,22 +917,34 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
                 if let backend { event["backend"] = backend.rawValue }
                 self.emitCapture(event)
             }, permissionDenied: {
-                guard let self, self.isWriting else { return }
-                self.emitCapture(["event": "meetingSystemAudio", "available": false, "permissionDenied": true])
-            }, open: open, openTimeout: openTimeout)
+                self?.reportSystemPermissionDenied()
+            }, selectedSourceID: { preference.read() }, open: open, openTimeout: openTimeout)
+        }
+    }
+
+    private func reportSystemPermissionDenied() {
+        queue.async {
+            guard self.accepting else { return }
+            self.emitCapture(["event": "meetingSystemAudio", "available": false, "permissionDenied": true])
+            if self.canStartWithoutMicrophone && self.microphonePermissionDeniedAtStart &&
+                self.input.id == 0 && !self.hasSourceSamples {
+                self.stopReason.yield("Neither audio source has recording access. Check macOS Privacy & Security.")
+            }
         }
     }
 
     func beginWriting(input external: InputDevice? = nil, usingDefault: Bool? = nil,
-                      from start: Double? = nil, preRollLimit: Double = 0.45) throws {
+                      from start: Double? = nil, preRollLimit: Double = 0.45,
+                      microphonePermissionDenied: Bool = false) throws {
         let event = try queue.sync { () throws -> [String: Any]? in
             if recoverColdOpen && openingStopped { return nil }
             sink = try WaveSink(path: path)
-            if retainSources {
+            if saveSourceTracks {
                 microphoneSink = try WaveSink(path: path + ".mic.wav", create: false)
                 systemSink = try WaveSink(path: path + ".system.wav", create: false)
             }
             if let external { input = external }
+            microphonePermissionDeniedAtStart = microphonePermissionDenied
             if let usingDefault { usingDefaultFallback = usingDefault }
             let now = hostSeconds()
             epoch = start.map { max(now - preRollLimit, min(now, $0)) } ?? now
@@ -884,7 +958,8 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             var started: [String: Any] = ["event": "started", "mode": mode.rawValue, "microphone": input.name,
                                          "openedAt": now, "usingDefaultMicrophone": usingDefaultFallback]
-            if retainSources { started["microphoneAvailable"] = input.id != 0 }
+            if reconnectsSources { started["microphoneAvailable"] = input.id != 0 }
+            if microphonePermissionDenied { started["microphonePermissionDenied"] = true }
             return started
         }
         guard let event else { abandonColdOpen(); return }
@@ -907,17 +982,17 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         guard selected.id != 0 else { throw CaptureError("Choose an input in System Settings → Sound.") }
         let converter = MonoConverter()
         let installed = generation + 1
-        let instance = try openMicrophone(selected, pinDevice: retainSources || isDictationMicrophone || selected.uid == inputUID) { [weak self] buffer, time in
+        let instance = try openMicrophone(selected, pinDevice: reconnectsSources || isDictationMicrophone || selected.uid == inputUID) { [weak self] buffer, time in
             guard let self else { return }
             do {
                 let timestamp = time.isHostTimeValid ? AVAudioTime.seconds(forHostTime: time.hostTime)
                     : hostSeconds() - Double(buffer.frameLength) / buffer.format.sampleRate
                 if self.callApplication != nil { self.observeMeetingMicrophone(buffer, at: timestamp, generation: installed) }
                 try converter.append(buffer, at: timestamp) {
-                    self.enqueue($0, at: $1, from: .mic, microphoneGeneration: self.retainSources ? installed : nil)
+                    self.enqueue($0, at: $1, from: .mic, microphoneGeneration: self.reconnectsSources ? installed : nil)
                 }
             } catch {
-                if self.retainSources { self.requestMicRestart(generation: installed, stalled: true) }
+                if self.reconnectsSources { self.requestMicRestart(generation: installed, stalled: true) }
                 else { self.microphoneFailed(error.localizedDescription) }
             }
         }
@@ -932,7 +1007,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             input = selected
             micObservationGeneration = installed
-            if retainSources && accepting { meetingHandoffFrame = max(timeline.micEnd, timeline.cursor) }
+            if reconnectsSources && accepting { meetingHandoffFrame = max(timeline.micEnd, timeline.cursor) }
             lastMicCallback = hostSeconds()
         }
         generation = installed
@@ -952,7 +1027,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         guard let engine else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        finishConverter(micConverter, from: .mic, recoverable: retainSources)
+        finishConverter(micConverter, from: .mic, recoverable: reconnectsSources)
         micConverter = nil
         self.engine = nil
     }
@@ -1031,6 +1106,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     // The control queue owns the route, and each candidate can fail independently.
     private func openMeetingMicrophone(reopenCurrent: Bool = false) throws {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            detachMic()
+            throw RecordingPermissionError(source: .mic)
+        }
         let now = hostSeconds()
         let lidClosed = MicrophoneLid.closed
         let candidates = meetingInputRoute.candidates(savedUID: meetingSavedUID, available: InputDevice.available(),
@@ -1070,7 +1149,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func pollMeetingInput(at now: Double) {
-        guard retainSources, now >= nextCallInputPoll, !callInputPollInFlight else { return }
+        guard retainSources || (saveSourceTracks && !externalMicrophone), now >= nextCallInputPoll, !callInputPollInFlight else { return }
         nextCallInputPoll = now + 1
         callInputPollInFlight = true
         let previous = input
@@ -1164,7 +1243,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private func requestMicRestart(generation expected: Int? = nil, stalled: Bool = false) {
         micControl.async {
             guard self.micEnabled, expected == nil || expected == self.generation else { return }
-            if self.retainSources {
+            if self.reconnectsSources {
                 let now = hostSeconds()
                 guard now >= self.retryAfter else { return }
                 self.retryAfter = now + 0.75
@@ -1390,18 +1469,18 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         if mode == .mic && detailedMeter && now - lastMicCallback > Self.microphoneStallSeconds {
             interruptMicrophone("The microphone stopped delivering audio. Check the input before recording again.")
             return
-        } else if mode != .system && !retainSources && now - lastMicCallback > 5 {
+        } else if mode != .system && !reconnectsSources && now - lastMicCallback > 5 {
             stopReason.yield("The microphone stopped delivering audio. Check the input before recording again.")
         }
         if elapsed >= 3 * 3600 { stopReason.yield("Three-hour recording limit reached.") }
         #if !JARD_CAPTURE_FIXTURE
-        if mode != .system && !retainSources && !externalMicrophone && now >= nextInputCheck {
+        if mode != .system && !reconnectsSources && !externalMicrophone && now >= nextInputCheck {
             nextInputCheck = now + 1
             requestMicRestart(stalled: now - lastMicCallback > 1)
         }
         #endif
         let commit = Int((elapsed - 1) * Double(Timeline.rate))
-        do { try flush(to: detailedMeter ? min(commit, timeline.micEnd) : commit) }
+        do { try flush(to: detailedMeter ? min(commit, timeline.micEnd) : commit, tick: true) }
         catch { stopReason.yield("Could not write the recording. " + error.localizedDescription) }
         var meter: [String: Any] = ["event": "levels", "mic": min(1, levels[.mic] ?? 0), "system": min(1, levels[.system] ?? 0),
                                    "seconds": max(0, elapsed), "microphone": input.name]
@@ -1415,11 +1494,22 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         levels.removeAll(keepingCapacity: true)
     }
 
-    private func flush(to frame: Int) throws {
-        let end = min(frame, Timeline.limit)
+    private func flush(to frame: Int, tick: Bool = false) throws {
+        if saveSourceTracks && !retainSources && !hasSourceSamples { return }
+        var end = min(frame, Timeline.limit)
+        if saveSourceTracks && !retainSources {
+            if timeline.cursor == 0 {
+                // Preserve the capture clock after a silent start without rendering the backlog.
+                let silence = timeline.skipLeadingSilence(through: end)
+                try sink?.appendSilence(silence)
+                try microphoneSink?.appendSilence(silence)
+                try systemSink?.appendSilence(silence)
+            }
+            if tick { end = min(end, timeline.cursor + 2 * Timeline.rate) }
+        }
         while timeline.cursor < end {
             let chunk = timeline.renderWindow(through: min(end, timeline.cursor + Timeline.rate / 4),
-                                              includeSources: retainSources)
+                                              includeSources: saveSourceTracks)
             try sink?.append(chunk.mixed)
             try microphoneSink?.append(chunk.microphone)
             try systemSink?.append(chunk.system)
@@ -1469,7 +1559,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             let stoppedFrame = Int(((stopped - epoch) * Double(Timeline.rate)).rounded())
             let capturedEnd = detailedMeter ? min(stoppedFrame, timeline.micEnd) : stoppedFrame
             let interruption = microphoneInterruption
-            let end = min(releaseCutoff ?? interruption?.frame ?? capturedEnd, timeline.cursor + 3 * Timeline.rate)
+            let stopLimit = timeline.cursor + 3 * Timeline.rate
+            let lateStart = saveSourceTracks && !retainSources && timeline.cursor == 0 && stopped - lastTick <= 5
+            let recordedLimit = lateStart ? max(stopLimit, timeline.micEnd, timeline.systemEnd) : stopLimit
+            let end = min(releaseCutoff ?? interruption?.frame ?? capturedEnd, recordedLimit)
             var finalReason = drainError ?? interruption?.message ?? reason
             var wrote = drainError == nil
             do { try flush(to: end) }

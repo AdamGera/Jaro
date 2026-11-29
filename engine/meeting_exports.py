@@ -38,6 +38,11 @@ CREATE TABLE IF NOT EXISTS meeting_export_edits (
     replacing INTEGER NOT NULL CHECK(replacing IN (0,1)),
     PRIMARY KEY(id,kind)
 );
+CREATE TABLE IF NOT EXISTS meeting_export_edit_files (
+    id TEXT NOT NULL, kind TEXT NOT NULL, inode INTEGER NOT NULL,
+    PRIMARY KEY(id,kind),
+    FOREIGN KEY(id,kind) REFERENCES meeting_export_edits(id,kind) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS meeting_export_trash (
     id TEXT NOT NULL REFERENCES meeting_trash(id) ON DELETE CASCADE,
     folder TEXT NOT NULL, device INTEGER NOT NULL, inode INTEGER NOT NULL,
@@ -215,6 +220,7 @@ def write_stage(directory, stage, data, mode=0o600):
         os.fchmod(output.fileno(), mode)
         output.flush()
         os.fsync(output.fileno())
+        return os.fstat(output.fileno()).st_ino
 
 
 def exists(directory, name):
@@ -292,7 +298,10 @@ def recover_edit(store, edit, directory):
     filename, stage = edit["filename"], edit["stage"]
     if edit["replacing"]:
         digest, info = disk_file(directory, filename)
-        published = not exists(directory, stage) and digest == edit["sha256"]
+        # Editors can replace a file with identical bytes after our rename.
+        # Recovery may claim only the file we staged, including after a restart.
+        published = (edit["stage_inode"] is not None and not exists(directory, stage)
+                     and is_owned(digest, info, edit["sha256"], edit["stage_inode"]))
     else:
         published = same_export(directory, edit)
         info = os.stat(stage, dir_fd=directory, follow_symlinks=False) if published else None
@@ -320,9 +329,14 @@ def write_edit(store, directory, key, kind, filename, data, previous=None):
         return True
     stage = f".jard-export-{uuid4().hex}.tmp"
     with store.connection() as db:
-        db.execute("INSERT INTO meeting_export_edits VALUES(?,?,?,?,?,?)",
+        db.execute("""INSERT INTO meeting_export_edits(id,kind,filename,sha256,stage,replacing)
+                      VALUES(?,?,?,?,?,?)""",
                    (key, kind, filename, digest, stage, previous is not None))
-    write_stage(directory, stage, data, stat.S_IMODE(info.st_mode) & 0o777 if info is not None else 0o600)
+    stage_inode = write_stage(directory, stage, data, stat.S_IMODE(info.st_mode) & 0o777 if info is not None else 0o600)
+    if previous is not None:
+        # Keep the original journal row format usable by an older installed app after rollback.
+        with store.connection() as db:
+            db.execute("INSERT INTO meeting_export_edit_files VALUES(?,?,?)", (key, kind, stage_inode))
     try:
         if previous is None:
             os.link(stage, filename, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
@@ -331,7 +345,7 @@ def write_edit(store, directory, key, kind, filename, data, previous=None):
     except FileExistsError:
         pass
     return recover_edit(store, {"id": key, "kind": kind, "filename": filename, "sha256": digest,
-                                "stage": stage, "replacing": previous is not None}, directory)
+                                "stage": stage, "replacing": previous is not None, "stage_inode": stage_inode}, directory)
 
 
 def notes_markdown(detail, transcript, use_24_hour):
@@ -370,14 +384,19 @@ def refresh_notes(store, row, detail, directory, create, use_24_hour):
     raise OSError("Too many exports use the same meeting notes name.")
 
 
+def owned_links(directory, old, new, digest, inode):
+    return (same_export(directory, {"stage": old, "filename": new})
+            and is_owned(*disk_file(directory, new), digest, inode))
+
+
 def recover_rename(store, plan, directory):
-    pairs = [(plan["previous"], plan["target"])]
+    with store.connection() as db:
+        row = db.execute("SELECT * FROM meeting_exports WHERE id=?", (plan["id"],)).fetchone()
+    pairs = [(plan["previous"], plan["target"], row["sha256"], row["file_inode"])]
     if plan["notes_previous"]:
-        pairs.append((plan["notes_previous"], plan["notes_target"]))
-    changes = [(old, new) for old, new in pairs if old != new]
+        pairs.append((plan["notes_previous"], plan["notes_target"], row["notes_sha256"], row["notes_inode"]))
+    changes = [(old, new, digest, inode) for old, new, digest, inode in pairs if old != new]
     if not plan["applied"]:
-        with store.connection() as db:
-            row = db.execute("SELECT * FROM meeting_exports WHERE id=?", (plan["id"],)).fetchone()
         case_changes = []
         renamed = []
         try:
@@ -387,17 +406,17 @@ def recover_rename(store, plan, directory):
                 *disk_file(directory, plan["notes_previous"]), row["notes_sha256"], row["notes_inode"]
             ):
                 raise FileNotFoundError("The notes changed during their rename.")
-            for old, new in changes:
+            for old, new, digest, inode in changes:
                 if same_export(directory, {"stage": old, "filename": new}):
                     names = os.listdir(directory)
                     if old in names and new not in names:
                         # On a case-insensitive volume these are already the same directory entry.
-                        case_changes.append((old, new))
+                        case_changes.append((old, new, digest, inode))
                 else:
                     os.link(old, new, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
-            for old, new in case_changes:
+            for old, new, digest, inode in case_changes:
                 os.rename(old, new, src_dir_fd=directory, dst_dir_fd=directory)
-                renamed.append((old, new))
+                renamed.append((old, new, digest, inode))
             if not is_owned(*disk_file(directory, plan["target"]), row["sha256"], row["file_inode"]):
                 raise FileNotFoundError("The transcript changed during its rename.")
             if plan["notes_target"] and not is_owned(
@@ -405,12 +424,12 @@ def recover_rename(store, plan, directory):
             ):
                 raise FileNotFoundError("The notes changed during their rename.")
         except (FileExistsError, FileNotFoundError):
-            for old, new in renamed:
-                if same_export(directory, {"stage": old, "filename": new}):
+            for old, new, digest, inode in renamed:
+                if owned_links(directory, old, new, digest, inode):
                     os.rename(new, old, src_dir_fd=directory, dst_dir_fd=directory)
             names = os.listdir(directory)
-            for old, new in changes:
-                if old in names and new in names and same_export(directory, {"stage": old, "filename": new}):
+            for old, new, digest, inode in changes:
+                if old in names and new in names and owned_links(directory, old, new, digest, inode):
                     os.unlink(new, dir_fd=directory)
             with store.connection() as db:
                 db.execute("DELETE FROM meeting_export_renames WHERE id=?", (plan["id"],))
@@ -421,8 +440,8 @@ def recover_rename(store, plan, directory):
                        (plan["target"], plan["notes_target"], plan["id"]))
             db.execute("UPDATE meeting_export_renames SET applied=1 WHERE id=?", (plan["id"],))
     names = os.listdir(directory)
-    for old, new in changes:
-        if old in names and new in names and same_export(directory, {"stage": old, "filename": new}):
+    for old, new, digest, inode in changes:
+        if old in names and new in names and owned_links(directory, old, new, digest, inode):
             os.unlink(old, dir_fd=directory)
     os.fsync(directory)
     with store.connection() as db:
@@ -503,7 +522,8 @@ def sync_export(store, row, directory):
     else:
         remove_stage(store, row, directory)
     with store.connection() as db:
-        edits = db.execute("SELECT * FROM meeting_export_edits WHERE id=?", (row["id"],)).fetchall()
+        edits = db.execute("""SELECT e.*, f.inode AS stage_inode FROM meeting_export_edits e
+            LEFT JOIN meeting_export_edit_files f USING(id,kind) WHERE e.id=?""", (row["id"],)).fetchall()
         plan = db.execute("SELECT * FROM meeting_export_renames WHERE id=?", (row["id"],)).fetchone()
     for edit in edits:
         recover_edit(store, edit, directory)

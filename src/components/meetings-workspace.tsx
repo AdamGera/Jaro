@@ -4,8 +4,13 @@ import { isSettledMeeting } from "@/audio"
 import type { DesktopBridge } from "@/desktop"
 import { copySavedMeetingTranscript, meetingAudioWarning, meetingTimeFormat, useDesktopMeeting } from "@/desktop-meeting"
 import { useInterfaceLanguage } from "@/interface-language"
+import type { PortableCallControls } from "@/portable-calls"
 import { useSessionList, type SessionSummary } from "@/session-list"
 import { clock } from "@/speaker-activity"
+import { MeetingCalendarAccess, MeetingPermissionActions } from "./desktop-meetings"
+import { MeetingAudioAccess } from "./meeting-audio-access"
+import { MeetingCallStart } from "./meeting-calls"
+import { SettingGroup } from "./settings-rows"
 import { Button } from "./ui/button"
 
 export type MeetingWorkspaceOptions = { languages: string[]; elapsed: number; busy: boolean }
@@ -15,6 +20,7 @@ export type PortableMeetingControls = {
   elapsed: number
   canStart: boolean
   feedback: string
+  audioWarning: string
   start: () => void
   stop: () => void
   showLive: () => void
@@ -28,20 +34,23 @@ function meetingStart(row: SessionSummary) {
   return row.meetingStartedAt ?? row.created
 }
 
-export function MeetingsWorkspace({ native, options, portable, busy, currentId, query, onQuery, onOpen, onTrash, onSettings, onShowLive }: {
-  native?: DesktopBridge; options?: MeetingWorkspaceOptions; portable?: PortableMeetingControls; busy: boolean; currentId?: string
+export function MeetingsWorkspace({ native, options, portable, calls, busy, currentId, query, onQuery, onOpen, onTrash, onSettings, onShowLive }: {
+  native?: DesktopBridge; options?: MeetingWorkspaceOptions; portable?: PortableMeetingControls; calls?: PortableCallControls
+  busy: boolean; currentId?: string
   query: string; onQuery: (query: string) => void; onOpen: (id: string) => void
   onTrash: (row: SessionSummary, trigger: HTMLButtonElement) => void; onSettings: () => void; onShowLive: () => void
 }) {
   const { t, locale } = useInterfaceLanguage()
   const { meeting, act, pending, feedback } = useDesktopMeeting(native)
   const recording = portable ? portable.phase === "recording" : meeting?.phase === "recording" || meeting?.phase === "callEnded"
-  const audioWarning = meetingAudioWarning(meeting)
+  const audioWarning = portable ? portable.audioWarning : meetingAudioWarning(meeting)
   const phase = portable ? (portable.phase === "transcribing" ? "saving" : portable.phase) : meeting?.phase
-  const saving = phase === "starting" || phase === "saving"
+  const saving = phase === "starting" || phase === "stopping" || phase === "saving"
   const disabled = portable ? saving || (!recording && !portable.canStart)
     : !meeting || pending || saving || (!recording && (busy || options?.busy || meeting.busy || !!meeting.permission || !!meeting.recoveryAvailable))
   const list = useSessionList(true, query, [currentId, meeting?.session, phase].join(":"), true)
+  const showSetup = !list.loading && !list.error && !list.rows.length && !query.trim() && !recording && !saving &&
+    (native ? !!meeting && !meeting.managed && !meeting.busy && !meeting.recoveryAvailable : !!calls?.status)
   const [copying, setCopying] = useState("")
   const [copied, setCopied] = useState("")
   const [copyError, setCopyError] = useState("")
@@ -84,17 +93,27 @@ export function MeetingsWorkspace({ native, options, portable, busy, currentId, 
           onClick={() => portable ? (recording ? portable.stop() : portable.start())
             : void act(recording ? { action: "stop" } : { action: "start", languages: options?.languages ?? [] })}>
           {recording ? <Square aria-hidden="true" /> : <AudioLines aria-hidden="true" />}
-          {phase === "saving" ? t("Saving…") : phase === "starting" ? t("Starting…") :
+          {phase === "stopping" ? t("Stopping…") : phase === "saving" ? t("Saving…") : phase === "starting" ? t("Starting…") :
             recording ? t("Stop & Save") : t("Record Meeting")}
         </Button>
+        <Button size="sm" variant="ghost" onClick={onSettings}>{t("Open Meeting Settings")}</Button>
       </>}
     </div>
     {(portable?.feedback || feedback || meeting?.message) && <p className="meeting-status" role="status">
       {portable?.feedback || feedback || meeting?.message}</p>}
     {audioWarning && <p className="meeting-status" role="alert">{t(audioWarning)}</p>}
-    {meeting && (!!meeting.permission || !!meeting.recoveryAvailable) && !meeting.busy && <Button size="sm" variant="outline" onClick={onSettings}>
-      {t("Open Meeting Settings")}
-    </Button>}
+    {meeting?.permission && !meeting.managed && !meeting.busy ?
+      <MeetingPermissionActions permission={meeting.permission} act={act} pending={pending} busy={busy || !!options?.busy} /> : null}
+    {showSetup ? <div className="meeting-workspace-setup dictation-preferences">
+      <SettingGroup id="meeting-first-run" title={t("Before your first meeting")}>
+        {native ? <MeetingAudioAccess native={native} busy={pending || busy} /> : null}
+        {native && meeting ? <MeetingCallStart detection={meeting.detection} policy={meeting.defaultPolicy} pending={pending}
+          onChange={request => void act(request)} /> :
+          calls?.status ? <MeetingCallStart detection={calls.status.enabled} policy={calls.status.defaultPolicy} pending={calls.pending}
+            onChange={request => void calls.update(request)} /> : null}
+        {meeting?.calendar ? <MeetingCalendarAccess calendar={meeting.calendar} act={act} pending={pending} /> : null}
+      </SettingGroup>
+    </div> : null}
     <label className="meeting-workspace-search">
       <Search aria-hidden="true" />
       <input type="search" aria-label={t("Search meetings")} placeholder={t("Search meetings…")} value={query}
@@ -106,7 +125,7 @@ export function MeetingsWorkspace({ native, options, portable, busy, currentId, 
       {list.error ? <p role="alert">{t(list.error)}{" "}
         <Button size="sm" variant="ghost" onClick={list.refresh}>{t("Retry")}</Button></p> :
         list.loading ? <p role="status">{t("Loading meetings…")}</p> :
-        !list.rows.length ? <p role="status">{query.trim() ? t("No meetings match.") : t("No meetings yet.")}</p> : null}
+        !list.rows.length && !showSetup ? <p role="status">{query.trim() ? t("No meetings match.") : t("No meetings yet.")}</p> : null}
       {Array.from(groups, ([day, rows]) => <section key={day}>
         <h2>{day === today ? t("Today") : day === yesterday ? t("Yesterday") : dateFormat.format(day)}</h2>
         <ul>{rows.map(row => {

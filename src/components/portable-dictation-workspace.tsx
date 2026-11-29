@@ -76,10 +76,10 @@ const desktopCommands = [
   ["cancel", "Cancel dictation"], ["paste-last", "Paste last dictation"],
 ] as const
 const windowsShortcutModes = {
-  hold: { title: "Hold", help: "Hold Left Alt to dictate. Release to paste into the same field." },
-  tap: { title: "Tap to start and stop", help: "Tap Left Alt to start dictation. Tap it again to finish." },
-  holdDouble: { title: "Hold or double-tap", help: "Hold Left Alt to dictate, or double-tap it to speak hands-free." },
-  doubleTap: { title: "Double-tap only", help: "Double-tap Left Alt to start dictation. Tap it once to finish." },
+  hold: { title: "Hold", help: "Hold the shortcut to dictate. Release to paste into the same field." },
+  tap: { title: "Tap to start and stop", help: "Tap the shortcut to start dictation. Tap it again to finish." },
+  holdDouble: { title: "Hold or double-tap", help: "Hold the shortcut to dictate, or double-tap it to speak hands-free." },
+  doubleTap: { title: "Double-tap only", help: "Double-tap the shortcut to start dictation. Tap it once to finish." },
 } as const
 const linuxShortcutModes = {
   tap: { title: "Tap to start and stop", help: "Press the shortcut to start dictation. Press it again to finish." },
@@ -282,23 +282,74 @@ function VoiceInput({ visible, disabled, status, languages, configure, saveVocab
   </SettingGroup>
 }
 
+type MouseShortcutRequest = {
+  path: string
+  controller: AbortController
+  cancelled?: Promise<unknown>
+}
+
 export function PortableShortcut({ shortcut, defaultShortcut, disabled, title = "Dictation shortcut",
-  editLabel = "Edit dictation shortcut", detail, bindingError, save }: {
+  editLabel = "Edit dictation shortcut", detail, bindingError, mouseButtons = false, mouseRecorder = false, save }: {
   shortcut: string; defaultShortcut: string; disabled: boolean; title?: string; editLabel?: string
-  detail?: string; bindingError?: string
+  detail?: string; bindingError?: string; mouseButtons?: boolean; mouseRecorder?: boolean
   save: (shortcut: string, reportError: (message: string) => void) => Promise<boolean>
 }) {
   const { t } = useInterfaceLanguage()
   const [draft, setDraft] = useState<string>()
   const [error, setError] = useState("")
+  const [recordingMouse, setRecordingMouse] = useState(false)
+  const mouseRequest = useRef<MouseShortcutRequest>(null)
   const input = useRef<HTMLInputElement>(null)
-  const examples = defaultShortcut === "Left Alt"
-    ? "Enter Left Alt or a chord such as Ctrl+Alt+F9."
+  const examples = mouseButtons
+    ? defaultShortcut === "Left Alt"
+      ? "Enter Left Alt, Caps Lock, or a shortcut such as Ctrl+Alt+F9 or Mouse 4."
+      : "Enter a shortcut such as Ctrl+Shift+F9 or Shift+Mouse 4."
     : "Enter a chord such as Ctrl+Shift+F9 or Ctrl+PageUp."
   const edit = useRef<HTMLButtonElement>(null)
   const optional = defaultShortcut === ""
-  const canSave = !disabled && draft !== undefined && (optional || !!draft.trim()) && draft.trim() !== shortcut
+  const canSave = !disabled && !recordingMouse && draft !== undefined && (optional || !!draft.trim()) && draft.trim() !== shortcut
+  const cancelMouse = useCallback(() => {
+    const capture = mouseRequest.current
+    if (!capture || capture.cancelled) return
+    capture.cancelled = request(capture.path, { method: "DELETE", keepalive: true }).catch(() => {})
+    capture.controller.abort()
+    setRecordingMouse(false)
+  }, [])
+  useEffect(() => cancelMouse, [cancelMouse])
+  useEffect(() => {
+    if (!recordingMouse) return
+    function cancel(event: KeyboardEvent) {
+      if (event.key !== "Escape") return
+      event.preventDefault()
+      event.stopPropagation()
+      cancelMouse()
+    }
+    window.addEventListener("keydown", cancel, true)
+    return () => window.removeEventListener("keydown", cancel, true)
+  }, [cancelMouse, recordingMouse])
+
+  async function recordMouse() {
+    if (mouseRequest.current) return
+    const controller = new AbortController()
+    const capture: MouseShortcutRequest = { path: `/record-mouse-shortcut/${crypto.randomUUID()}`, controller }
+    mouseRequest.current = capture
+    setError("")
+    setRecordingMouse(true)
+    try {
+      const { shortcut } = await request<{ shortcut: string | null }>(capture.path,
+        { method: "POST", signal: controller.signal })
+      if (shortcut && !controller.signal.aborted) setDraft(shortcut)
+    } catch (failure) {
+      if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "Could not record a mouse shortcut.")
+    } finally {
+      await capture.cancelled
+      mouseRequest.current = null
+      setRecordingMouse(false)
+    }
+  }
+
   function close() {
+    cancelMouse()
     setDraft(undefined)
     setError("")
     requestAnimationFrame(() => edit.current?.focus())
@@ -309,21 +360,26 @@ export function PortableShortcut({ shortcut, defaultShortcut, disabled, title = 
       setDraft(shortcut)
       requestAnimationFrame(() => { input.current?.focus(); input.current?.select() })
     }} aria-label={t(editLabel)}>{shortcut ? <kbd>{shortcut}</kbd> : t("Off")}</Button> :
-      <form className="dictation-row-actions portable-shortcut-form" onSubmit={async event => {
+      <form className="dictation-row-actions portable-shortcut-form" onKeyDown={event => {
+        if (event.key !== "Escape") return
+        event.preventDefault()
+        if (mouseRequest.current) cancelMouse()
+        else close()
+      }} onSubmit={async event => {
         event.preventDefault()
         setError("")
         if (canSave && await save(draft.trim(), setError)) close()
       }}>
         <input ref={input} type="text" dir="ltr" aria-label={t("New shortcut")} value={draft} maxLength={64}
-          spellCheck={false} autoComplete="off" disabled={disabled}
-          onChange={event => { setDraft(event.target.value); setError("") }}
-          onKeyDown={event => {
-            if (event.key === "Escape") { event.preventDefault(); close() }
-          }} />
-        <Button type="button" variant="ghost" size="sm" disabled={disabled || draft === defaultShortcut}
+          spellCheck={false} autoComplete="off" disabled={disabled || recordingMouse}
+          onChange={event => { setDraft(event.target.value); setError("") }} />
+        {mouseRecorder && <Button type="button" variant="outline" size="sm" disabled={disabled}
+          aria-disabled={recordingMouse} onClick={() => void recordMouse()}>{t("Record mouse button")}</Button>}
+        <Button type="button" variant="ghost" size="sm" disabled={disabled || recordingMouse || draft === defaultShortcut}
           onClick={() => { setDraft(defaultShortcut); setError("") }}>{t(optional ? "Clear" : "Reset")}</Button>
         <Button type="button" variant="ghost" size="sm" disabled={disabled} onClick={close}>{t("Cancel")}</Button>
         <Button type="submit" size="sm" variant="outline" disabled={!canSave}>{t("Save")}</Button>
+        {recordingMouse && <p className="portable-shortcut-status" role="status">{t("Press a mouse button. Press Escape to cancel.")}</p>}
         {error && <p className="dictation-error" role="alert">{t(error)}</p>}
       </form>}
   </SettingRow>
@@ -433,6 +489,8 @@ function PortableTextOutput({ status, disabled, configure, saveProfiles }: {
       value={status?.replacements ?? ""} disabled={disabled} maxLength={4000} save={text => configure("/replacements", { text })} />
     {status?.rawShortcut !== undefined && <PortableShortcut shortcut={status.rawShortcut} defaultShortcut=""
       title="Dictate without processing" editLabel="Edit raw dictation shortcut"
+      mouseButtons={status.platform === "windows" || status.platform === "x11"}
+      mouseRecorder={(status.platform === "windows" || status.platform === "x11") && hasPortableOnboarding}
       detail={t(status.enabled ? "Use this shortcut to paste speech as heard, without Output rules."
         : "Enable the global shortcut to use this binding.")}
       bindingError={status.rawShortcutError} disabled={disabled || status.phase !== "idle"}
@@ -512,6 +570,8 @@ export function PortableDictationSettings({ visible, disabled, languages }: {
           onClick={() => void replaySetup()}>{t("Replay setup")}</Button>
       </SettingRow>}
       {status?.defaultShortcut && <PortableShortcut shortcut={status.shortcut} defaultShortcut={status.defaultShortcut}
+        mouseButtons={windows || status.platform === "x11"}
+        mouseRecorder={(windows || status.platform === "x11") && hasPortableOnboarding}
         disabled={pending || status.phase !== "idle"} save={(shortcut, reportError) => configure("/shortcut", { shortcut }, reportError)} />}
       {!status?.commandMode && <SettingRow icon={Keyboard} title={status?.defaultShortcut
         ? t("Global shortcut") : status?.shortcut || t("Global shortcut")} label={false}

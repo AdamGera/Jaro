@@ -5,12 +5,14 @@ from tempfile import TemporaryDirectory
 from time import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+from uuid import uuid4
 
 from portable_dictation_history import DEFAULT, PortableDictationHistory
 from portable_capture import CaptureError
 from portable_dictation import OutputContext
 from windows_dictation import (
-    COPY_LAST, ELEVATED_COPY_LAST, FOCUS_REQUEST, PASTE_CONTINUATION_CHANGED, PASTE_REQUEST, PASTE_TARGET_ELEVATED, PICKER_HEADER,
+    COPY_LAST, ELEVATED_COPY_LAST, FOCUS_REQUEST, MOUSE_RECORD_REQUEST, PASTE_CONTINUATION_CHANGED, PASTE_COPIED, PASTE_COPIED_MESSAGE, PASTE_REQUEST,
+    PASTE_TARGET_ELEVATED, PICKER_HEADER,
     WindowsDictation, join_dictation, windows_shortcut_parts,
 )
 
@@ -311,6 +313,29 @@ class WindowsDictationTests(unittest.IsolatedAsyncioTestCase):
         controller.spawn.assert_awaited_once_with("paste-server")
         controller.history.record.assert_not_called()
 
+    async def test_blocked_paste_reports_copied_and_ends_continuation(self):
+        controller = self.dictation
+        controller.text = "Next thought."
+        controller.activity_channel = "b" * 32
+        controller.last_insertion = (("12", "34", "56"), 0, "We talked,")
+        worker = Mock(returncode=None)
+        worker.stdin.drain = AsyncMock()
+        worker.stdout.readexactly = AsyncMock(side_effect=[bytes([PASTE_COPIED]), b"\x00"])
+        controller.spawn = AsyncMock(return_value=worker)
+        controller.show_paste_notice = AsyncMock()
+
+        await controller.handle_event("paste-last 12 34 56")
+        await controller.action
+        self.assertEqual(controller.feedback, PASTE_COPIED_MESSAGE)
+        self.assertEqual(controller.text, "Next thought.")
+        self.assertIsNone(controller.last_insertion)
+        controller.show_paste_notice.assert_awaited_once_with()
+
+        await controller.handle_event("paste-last 12 34 56")
+        await controller.action
+        self.assertEqual(controller.feedback, "Paste shortcut sent.")
+        self.assertEqual(worker.stdin.write.call_args.args[0][PASTE_REQUEST.size:], b"Next thought.")
+
     async def test_recovery_focus_loss_does_not_use_the_previous_capture_target(self):
         self.dictation.text = "Do not paste"
         self.dictation.terminal = True
@@ -404,7 +429,17 @@ class WindowsDictationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(windows_shortcut_parts(" left alt "), ("Left Alt", ()))
         self.assertEqual(windows_shortcut_parts("Shift+Ctrl+PageUp"), ("Ctrl+Shift+PageUp", ("33", "6")))
         self.assertEqual(windows_shortcut_parts("F12"), ("F12", ("123", "0")))
-        for value in ("Right Alt", "A", "Ctrl+Alt+V", "Ctrl+Left Alt+V", "Ctrl+Alt+Delete", "Super+L"):
+        for binding in ("Caps Lock", "caps_lock", "capslock"):
+            self.assertEqual(windows_shortcut_parts(binding), ("Caps Lock", ("20", "0")))
+        for button, key in enumerate((1, 2, 4, 5, 6), 1):
+            with self.subTest(button=button):
+                expected = (f"Ctrl+Mouse {button}", (str(key), "2"))
+                self.assertEqual(windows_shortcut_parts(f"ctrl+Mouse{button}"), expected)
+                self.assertEqual(windows_shortcut_parts(expected[0]), expected)
+                if button > 1:
+                    self.assertEqual(windows_shortcut_parts(f"Mouse {button}"), (f"Mouse {button}", (str(key), "0")))
+        for value in ("Right Alt", "A", "Ctrl+Alt+V", "Ctrl+Left Alt+V", "Ctrl+Alt+Delete", "Super+L",
+                      "Mouse 1", "Ctrl+Mouse 6", "Mouse wheel"):
             with self.subTest(value=value), self.assertRaises(CaptureError):
                 windows_shortcut_parts(value)
 
@@ -423,6 +458,66 @@ class WindowsDictationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(controller.snapshot()["defaultShortcut"], "Left Alt")
         self.assertEqual(controller.snapshot()["shortcut"], "Ctrl+PageUp")
         self.assertEqual(controller.snapshot()["rawShortcut"], "Ctrl+F8")
+
+    async def test_mouse_bindings_survive_restarting_the_controller(self):
+        with TemporaryDirectory() as folder:
+            history = PortableDictationHistory(Path(folder))
+            history.initialize()
+            state = SimpleNamespace(draining=False)
+            controller = WindowsDictation(state, None, history)
+            await controller.change_shortcut("mouse4")
+            with self.assertRaisesRegex(CaptureError, "different shortcuts"):
+                await controller.change_shortcut("Mouse 4", raw=True)
+            await controller.change_shortcut("Shift+Mouse 2", raw=True)
+
+            restored = WindowsDictation(state, None, history)
+            helper = Mock()
+            helper.stdout.readline = AsyncMock(return_value=b"ready\n")
+            restored.spawn = AsyncMock(return_value=helper)
+            restored.read_events = AsyncMock()
+            await restored.enable()
+            await restored.events
+            self.assertEqual((restored.shortcut, restored.raw_shortcut), ("Mouse 4", "Shift+Mouse 2"))
+            self.assertEqual(restored.spawn.await_args.args[3:], ("5", "0", "--raw", "2", "4"))
+
+    async def test_mouse_recorder_keeps_the_live_listener_and_cancels_only_its_own_request(self):
+        controller = self.dictation
+        worker = controller.listener = Mock()
+        worker.stdin.drain = AsyncMock()
+        disconnected = AsyncMock(return_value=False)
+        key = uuid4()
+        attempt = asyncio.create_task(controller.record_mouse_shortcut(key, 123, disconnected))
+        await asyncio.sleep(0)
+        self.assertEqual(MOUSE_RECORD_REQUEST.unpack(worker.stdin.write.call_args.args[0]), (b"m", 1, 123))
+        controller.cancel_mouse_shortcut(uuid4())
+        await controller.handle_event("mouse-shortcut 9 6 0")
+        self.assertFalse(attempt.done())
+        await controller.handle_event("mouse-shortcut 1 5 4")
+        self.assertEqual(await attempt, "Shift+Mouse 4")
+        self.assertEqual(FOCUS_REQUEST.unpack(worker.stdin.write.call_args.args[0]), (b"b", 1))
+        self.assertIs(controller.listener, worker)
+        self.assertEqual(controller.shortcut, "Left Alt")
+
+        attempt = asyncio.create_task(controller.record_mouse_shortcut(key, 123, disconnected))
+        await asyncio.sleep(0)
+        controller.cancel_mouse_shortcut(key)
+        self.assertIsNone(await attempt)
+        self.assertEqual(FOCUS_REQUEST.unpack(worker.stdin.write.call_args.args[0]), (b"b", 2))
+        self.assertFalse(controller.recording_mouse)
+
+    async def test_mouse_recorder_works_before_shortcuts_are_enabled_and_checks_left_click(self):
+        controller = self.dictation
+        worker = Mock()
+        worker.stdin.drain = AsyncMock()
+        worker.stdout.readline = AsyncMock(side_effect=(b"ready\n", b"mouse-shortcut 1 1 0\n"))
+        controller.spawn = AsyncMock(return_value=worker)
+        with patch("windows_dictation.stop_process", new_callable=AsyncMock) as stop:
+            with self.assertRaisesRegex(CaptureError, "Add a modifier"):
+                await controller.record_mouse_shortcut(uuid4(), 123, AsyncMock(return_value=False))
+            stop.assert_awaited_once_with(worker)
+        controller.spawn.assert_awaited_once_with("record-mouse")
+        self.assertFalse(controller.enabled)
+        self.assertIsNone(controller.recording_mouse)
 
     async def test_raw_shortcut_does_not_share_normal_or_paste_last(self):
         from portable_capture import CaptureError

@@ -1,6 +1,7 @@
 """System dictation through a lifecycle-owned Windows keyboard and paste helper."""
 import asyncio
 from contextlib import suppress
+from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ from secrets import token_hex
 from struct import Struct
 import subprocess
 from time import monotonic
+from uuid import UUID
 
 from starlette.concurrency import run_in_threadpool
 
@@ -20,17 +22,23 @@ from portable_dictation import HISTORY_ERRORS, OutputContext, QUEUE_FULL, Portab
 
 COPY_LAST = "Dictation is ready. Use Copy last to paste it into your app."
 ELEVATED_COPY_LAST = "This app runs with higher Windows privileges. Use Copy last to paste the dictation manually."
+PASTE_COPIED_MESSAGE = "Windows couldn’t complete the paste. Dictation was copied for you to paste manually."
 PASTE_CONTINUATION_CHANGED = 6
 PASTE_TARGET_ELEVATED = 7
+PASTE_COPIED = 8
 PASTE_REQUEST = Struct("<QQIIII32s")
 FOCUS_REQUEST = Struct("<cI")
+MOUSE_RECORD_REQUEST = Struct("<cII")
 PICKER_HEADER = Struct("<cII")
 MAX_PASTE_BYTES = 128 * 1024
 PICKER_LIMIT = 300
 MODES = ("hold", "tap", "holdDouble", "doubleTap")
 DEFAULT_SHORTCUT = "Left Alt"
+CAPS_LOCK = ("20", "0")
 MODIFIER_MASKS = {"Alt": 1, "Ctrl": 2, "Shift": 4, "Super": 8}
+MOUSE_KEYS = {"mouse1": 0x01, "mouse2": 0x02, "mouse3": 0x04, "mouse4": 0x05, "mouse5": 0x06}
 VIRTUAL_KEYS = {
+    **MOUSE_KEYS,
     "BackSpace": 0x08, "Tab": 0x09, "Return": 0x0D, "Escape": 0x1B, "space": 0x20,
     "Page_Up": 0x21, "Page_Down": 0x22, "End": 0x23, "Home": 0x24, "Left": 0x25,
     "Up": 0x26, "Right": 0x27, "Down": 0x28, "Print": 0x2C, "Insert": 0x2D, "Delete": 0x2E,
@@ -38,11 +46,41 @@ VIRTUAL_KEYS = {
 logger = logging.getLogger(__name__)
 
 
-def windows_shortcut_parts(value):
+@dataclass
+class MouseShortcutCapture:
+    key: UUID
+    sequence: int
+    reply: asyncio.Future[str | None]
+
+
+def recorded_mouse_shortcut(result):
+    if result is None or result == "0 0":
+        return None
+    failures = {
+        "0 1": "Focus Jaro to record a mouse shortcut.",
+        "0 2": "Press a mouse button inside Jaro to record the shortcut.",
+        "0 3": "Use Left Alt to record a mouse shortcut with Alt.",
+        "0 4": "Finish the current dictation before recording a shortcut.",
+    }
+    if result in failures:
+        raise CaptureError(failures[result])
+    key, _, mask = result.partition(" ")
+    if key.isascii() and key.isdecimal() and mask.isascii() and mask.isdecimal() and len(key) <= 2 and len(mask) <= 2:
+        button = next((name for name, value in MOUSE_KEYS.items() if value == int(key)), None)
+        bits = int(mask)
+        if button and bits <= 15:
+            modifiers = [name for name, value in MODIFIER_MASKS.items() if bits & value]
+            return windows_shortcut_parts("+".join((*modifiers, button)))[0]
+    raise CaptureError("Could not record a mouse shortcut on Windows.")
+
+
+def windows_shortcut_parts(value, *, mouse_buttons=True):
     value = value.strip().casefold()
     if value == DEFAULT_SHORTCUT.casefold():
         return DEFAULT_SHORTCUT, ()
-    label, modifiers, keysym = shortcut_parts(value.replace("left alt+", "alt+"))
+    if value in ("caps lock", "capslock", "caps_lock"):
+        return "Caps Lock", CAPS_LOCK
+    label, modifiers, keysym = shortcut_parts(value.replace("left alt+", "alt+"), mouse_buttons=5 if mouse_buttons else 0)
     mask = sum(MODIFIER_MASKS[modifier] for modifier in modifiers)
     if len(keysym) == 1:
         key = ord(keysym.upper())
@@ -157,6 +195,8 @@ class WindowsDictation(PortableDictation):
         self.cancel_shortcut_armed = False
         super().__init__(state, transcribe, history)
         self.paste_worker = None
+        self.paste_notice = None
+        self.paste_notice_lock = asyncio.Lock()
         self.events = None
         self.focus = None
         self.focus_revision = 0
@@ -171,6 +211,7 @@ class WindowsDictation(PortableDictation):
         self.gesture_accepted = False
         self.command_focus = None
         self.command_sequence = 0
+        self.recording_mouse = None
         self.changing_listener = False
         self.raw_shortcut = ""
         self.raw_shortcut_error = ""
@@ -211,6 +252,8 @@ class WindowsDictation(PortableDictation):
     async def enable(self):
         if self.listener is not None:
             return
+        if self.recording_mouse:
+            raise CaptureError("Finish recording the mouse shortcut first.")
         self.authorizing = True
         helper = None
         channel = token_hex(16)
@@ -245,6 +288,8 @@ class WindowsDictation(PortableDictation):
                     self.command_focus[2].set_result(False)
                 async with self.control:
                     if self.listener is helper:
+                        if (capture := self.recording_mouse) and not capture.reply.done():
+                            capture.reply.set_result("")
                         self.listener = None
                         self.cancel_shortcut_armed = False
                         self.activity_channel = None
@@ -263,6 +308,77 @@ class WindowsDictation(PortableDictation):
                 "defaultShortcut": DEFAULT_SHORTCUT, "rawShortcut": self.raw_shortcut,
                 "rawShortcutError": self.raw_shortcut_error,
                 "cancelShortcut": "Esc" if self.enabled else ""}
+
+    def cancel_mouse_shortcut(self, key):
+        capture = self.recording_mouse
+        if capture and capture.key == key and not capture.reply.done():
+            capture.reply.set_result(None)
+
+    def accept_mouse_shortcut(self, event):
+        capture = self.recording_mouse
+        if capture and not capture.reply.done():
+            prefix = f"mouse-shortcut {capture.sequence} "
+            if event.startswith(prefix):
+                capture.reply.set_result(event.removeprefix(prefix))
+
+    async def record_mouse_shortcut(self, key, pid, disconnected):
+        if self.recording_mouse:
+            raise CaptureError("A mouse shortcut is already being recorded.")
+        if (self.busy or self.gesture_accepted or self.changing_listener or self.authorizing
+                or (self.action is not None and not self.action.done())):
+            raise CaptureError("Finish the current dictation before recording a shortcut.")
+        if not 0 < pid <= 0xffffffff:
+            raise CaptureError("Focus Jaro to record a mouse shortcut.")
+        self.command_sequence = (self.command_sequence + 1) & 0xffffffff or 1
+        capture = MouseShortcutCapture(key, self.command_sequence, asyncio.get_running_loop().create_future())
+        self.recording_mouse = capture
+        worker = self.listener
+        temporary = worker is None
+        reader = None
+        try:
+            async with asyncio.timeout(20):
+                if temporary:
+                    worker = await self.spawn("record-mouse")
+                    if (await asyncio.wait_for(worker.stdout.readline(), 4)).strip() != b"ready":
+                        raise CaptureError("Windows did not start Jaro’s mouse shortcut recorder.")
+                if not capture.reply.done():
+                    worker.stdin.write(MOUSE_RECORD_REQUEST.pack(b"m", capture.sequence, pid))
+                    await worker.stdin.drain()
+                    if temporary:
+                        reader = asyncio.create_task(self.read_mouse_shortcut(worker, capture))
+                while not capture.reply.done():
+                    if self.state.draining or await disconnected():
+                        return None
+                    await asyncio.wait((capture.reply,), timeout=.05)
+                return recorded_mouse_shortcut(capture.reply.result())
+        except TimeoutError as failure:
+            raise CaptureError("Mouse shortcut recording timed out. Try again.") from failure
+        except CaptureError:
+            raise
+        except (OSError, RuntimeError, ValueError) as failure:
+            raise CaptureError("Could not record a mouse shortcut on Windows.") from failure
+        finally:
+            try:
+                if reader:
+                    reader.cancel()
+                    await asyncio.gather(reader, return_exceptions=True)
+                if worker and temporary:
+                    await stop_process(worker)
+                elif worker:
+                    with suppress(OSError, RuntimeError, TimeoutError):
+                        worker.stdin.write(FOCUS_REQUEST.pack(b"b", capture.sequence))
+                        await asyncio.wait_for(worker.stdin.drain(), 1)
+            finally:
+                capture.reply.cancel()
+                self.recording_mouse = None
+
+    async def read_mouse_shortcut(self, worker, capture):
+        try:
+            event = await worker.stdout.readline()
+            self.accept_mouse_shortcut(event.decode("utf-8", errors="replace").rstrip("\r\n"))
+        finally:
+            if not capture.reply.done():
+                capture.reply.set_result("")
 
     async def change_mode(self, mode):
         if mode != self.mode:
@@ -307,7 +423,7 @@ class WindowsDictation(PortableDictation):
             )
 
     async def change_listener(self, mode, shortcut, raw_shortcut, save, busy_message, failure_message):
-        if self.busy or self.gesture_accepted or (self.action is not None and not self.action.done()):
+        if self.busy or self.gesture_accepted or self.recording_mouse or (self.action is not None and not self.action.done()):
             raise CaptureError(busy_message)
         previous = self.mode, self.shortcut, self.raw_shortcut
         listening = self.enabled
@@ -453,7 +569,9 @@ class WindowsDictation(PortableDictation):
 
     async def handle_event(self, event):
         action = event.partition(" ")[0]
-        if action == "activity":
+        if action == "mouse-shortcut":
+            self.accept_mouse_shortcut(event)
+        elif action == "activity":
             revision = event.removeprefix("activity ")
             if revision.isascii() and revision.isdecimal() and len(revision) <= 10:
                 self.input_revision = int(revision)
@@ -489,7 +607,7 @@ class WindowsDictation(PortableDictation):
                     self.action = asyncio.create_task(self.apply_picker_entry(entry, copy=action == "picker-copy"))
         elif action in ("start", "start-raw", "paste-last"):
             starting = action != "paste-last"
-            if self.changing_listener or self.command_focus:
+            if self.changing_listener or self.command_focus or self.recording_mouse:
                 if starting:
                     self.reset_gesture()
                 return
@@ -647,11 +765,33 @@ class WindowsDictation(PortableDictation):
             can_continue = False
         if status == PASTE_TARGET_ELEVATED:
             return ELEVATED_COPY_LAST
+        if status == PASTE_COPIED:
+            await self.show_paste_notice()
+            return PASTE_COPIED_MESSAGE
         if status != 0:
             return COPY_LAST
         if can_continue and self.activity_channel == channel and self.input_revision == revision and allowed():
             self.last_insertion = (focus, revision, inserted)
         return "Paste shortcut sent."
+
+    async def show_paste_notice(self):
+        async with self.paste_notice_lock:
+            if self.indicator_helper is None or self.state.draining:
+                return
+            await self.close_paste_notice()
+            position = "bottom" if self.indicator_position == "bottom" else "top"
+            with suppress(OSError):
+                self.paste_notice = await asyncio.create_subprocess_exec(
+                    self.indicator_helper, position, "paste-copied",
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+
+    async def close_paste_notice(self):
+        notice, self.paste_notice = self.paste_notice, None
+        if notice is not None:
+            await stop_process(notice)
 
     async def paste_attempt(self, text, focus, allowed, terminal, guard):
         payload = text.replace("\r\n", "\n").replace("\n", "\r\n").encode()
@@ -684,7 +824,7 @@ class WindowsDictation(PortableDictation):
                 worker.stdin.write(request)
                 await worker.stdin.drain()
                 status = (await worker.stdout.readexactly(1))[0]
-                if status <= PASTE_TARGET_ELEVATED:
+                if status <= PASTE_COPIED:
                     return status
         except (OSError, TimeoutError, asyncio.IncompleteReadError):
             pass
@@ -697,6 +837,8 @@ class WindowsDictation(PortableDictation):
             await stop_process(worker)
 
     async def disable(self):
+        if capture := self.recording_mouse:
+            self.cancel_mouse_shortcut(capture.key)
         helper, self.listener = self.listener, None
         self.cancel_shortcut_armed = False
         self.activity_channel = None
@@ -715,7 +857,11 @@ class WindowsDictation(PortableDictation):
             await self.close_paste_worker()
 
     async def close(self):
-        await self.disable()
+        try:
+            await self.disable()
+        finally:
+            async with self.paste_notice_lock:
+                await self.close_paste_notice()
 
 
 def picker_text(text):

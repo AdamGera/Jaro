@@ -6,6 +6,10 @@ Speech uses Apple's on-device recognizer or the downloadable FluidAudio Parakeet
 
 Under **Settings → Keyboard → Languages**, choose Nederlands, Svenska, or Slovenčina for local layouts and accent menus. Autocorrect and suggestions use the system dictionary when available.
 
+On a docked iPad, flick down on a key to enter the small number or symbol shown on it. Key flicks are on by default and can be turned off in **Settings → Keyboard**.
+
+The bundled English typing model recognizes more names, places, and newer terms in swipe typing and autocorrect. It includes spellings such as **iPhone** and **ChatGPT**. Your own saved spellings take precedence.
+
 Turn on **Custom vocabulary** in **Settings → Dictation**, then open **Word replacements** to teach Jaro what to write when it hears a word or phrase. Use **Words file** to open or share vocabulary and replacements as a `.jarowords` file. You can review incoming entries, choose how to handle conflicts, and undo the last import before editing either list.
 
 ## Build
@@ -22,7 +26,7 @@ With a simulator booted, run the test scheme by passing the simulator ID reporte
 
 An unsigned Release archive built on Xcode 26.5 with the app, keyboard, Live Activity and Control Center extension, compiled shaders, icon catalog, and license and privacy files. The archive excludes the trained cleanup model and the Debug-only keyboard app opener. Device signing and physical-device checks remain.
 
-On the iOS 26.5 iPhone Simulator, 980 tests passed and four tests requiring optional speech or typing fixtures were skipped. The words-file review opened on both iPhone and iPad Simulator.
+On the iOS 26.5 iPhone Simulator, 984 tests passed and four tests requiring optional speech or typing fixtures were skipped. The suite used the pinned cleanup model in an isolated Debug build. The words-file review opened on both iPhone and iPad Simulator.
 
 ## Device and release
 

@@ -2,6 +2,7 @@ package ai.jard.jaro.typing
 
 import android.content.Context
 import java.security.MessageDigest
+import ai.jard.jaro.keyboard.HeldDeleteWords
 import ai.jard.jaro.speech.Spoken
 
 internal class TypingPreferences(context: Context) {
@@ -40,6 +41,23 @@ internal class TypingPreferences(context: Context) {
     var numberRow: Boolean
         get() = prefs.getBoolean(NUMBER_ROW, false)
         set(value) { prefs.edit().putBoolean(NUMBER_ROW, value).apply() }
+    var compactGerman: Boolean
+        get() = prefs.getBoolean(COMPACT_GERMAN, false)
+        set(value) { prefs.edit().putBoolean(COMPACT_GERMAN, value).apply() }
+    var learnWords: Boolean
+        get() = prefs.getBoolean("learnWords", false)
+        set(value) { prefs.edit().putBoolean("learnWords", value).apply() }
+    var deleteWords: Boolean
+        get() = prefs.getBoolean("deleteWords", false)
+        set(value) { prefs.edit().putBoolean("deleteWords", value).apply() }
+    var deleteWordDelay: Int
+        get() = prefs.getInt("deleteWordDelay", HeldDeleteWords.DEFAULT_DELAY)
+            .coerceIn(HeldDeleteWords.MIN_DELAY, HeldDeleteWords.MAX_DELAY)
+        set(value) { prefs.edit().putInt("deleteWordDelay", value.coerceIn(HeldDeleteWords.MIN_DELAY, HeldDeleteWords.MAX_DELAY)).apply() }
+    var deleteWordAcceleration: Int
+        get() = prefs.getInt("deleteWordAcceleration", HeldDeleteWords.DEFAULT_ACCELERATION)
+            .coerceIn(0, HeldDeleteWords.MAX_ACCELERATION)
+        set(value) { prefs.edit().putInt("deleteWordAcceleration", value.coerceIn(0, HeldDeleteWords.MAX_ACCELERATION)).apply() }
     /** Labs › Keyboard › Local currency: the phone's own currency on the 123 page instead of $. Off by default. */
     var localCurrency: Boolean
         get() = prefs.getBoolean(LOCAL_CURRENCY, false)
@@ -57,6 +75,15 @@ internal class TypingPreferences(context: Context) {
     var smartQuotes: Boolean
         get() = prefs.getBoolean(SMART_QUOTES, false)
         set(value) { prefs.edit().putBoolean(SMART_QUOTES, value).apply() }
+    var marksKeepSpace: Boolean
+        get() = prefs.getBoolean(MARKS_KEEP_SPACE, false)
+        set(value) { prefs.edit().putBoolean(MARKS_KEEP_SPACE, value).apply() }
+    var closingQuoteTakesSpace: Boolean
+        get() = prefs.getBoolean(CLOSING_QUOTE_TAKES_SPACE, false)
+        set(value) { prefs.edit().putBoolean(CLOSING_QUOTE_TAKES_SPACE, value).apply() }
+    var passwordManagerSuggestions: Boolean
+        get() = prefs.getBoolean(PASSWORD_MANAGER_SUGGESTIONS, false)
+        set(value) { prefs.edit().putBoolean(PASSWORD_MANAGER_SUGGESTIONS, value).apply() }
     /** Labs › Keyboard › Volume in the Jaro menu: a Volume row that opens Android's own volume panel.
      * Off by default. */
     var volumeInMenu: Boolean
@@ -80,10 +107,14 @@ internal class TypingPreferences(context: Context) {
     companion object {
         const val SUGGEST_SWEAR_WORDS = "suggestSwearWords"
         const val NUMBER_ROW = "numberRow"
+        const val COMPACT_GERMAN = "compactGerman"
         const val LOCAL_CURRENCY = "localCurrency"
         const val EMOJI_SUGGESTIONS = "emojiSuggestions"
         const val KEYBOARD_TOOLS = "keyboardTools"
         const val SMART_QUOTES = "smartQuotes"
+        const val MARKS_KEEP_SPACE = "marksKeepSpace"
+        const val CLOSING_QUOTE_TAKES_SPACE = "closingQuoteTakesSpace"
+        const val PASSWORD_MANAGER_SUGGESTIONS = "passwordManagerSuggestions"
         const val VOLUME_IN_MENU = "volumeInMenu"
     }
 }

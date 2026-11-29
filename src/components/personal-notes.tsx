@@ -18,6 +18,7 @@ type Props = {
   sessionId: string
   mode?: "session" | "draft"
   initial?: PersonalNotes
+  reserveBeforeEditing?: boolean
   onSaved?: () => void
   onDraftSaved?: (id: string) => void
   onUpdateOverview?: () => void
@@ -34,12 +35,16 @@ function noteEndpoint(id: string, useSession: boolean) {
   return useSession ? `/api/sessions/${id}/personal-notes` : `/api/personal-note-drafts/${id}`
 }
 
-export function PersonalNotesEditor({ sessionId, mode = "session", initial, onSaved, onDraftSaved, onUpdateOverview,
+export function PersonalNotesEditor({ sessionId, mode = "session", initial, reserveBeforeEditing = false, onSaved, onDraftSaved, onUpdateOverview,
   notesChanged, overviewBusy, languages, dictationEnabled, dictationDisabledReason, onDictationBusy, flushRef }: Props) {
   const { t } = useInterfaceLanguage()
   const [recovered] = useState(() => readNoteDraft(`jard.personalNotes.${sessionId}`))
   const [saveState, setSaveState] = useState<"saved" | "pending" | "error" | "conflict">(recovered ? "pending" : "saved")
   const [draftProtected, setDraftProtected] = useState(true)
+  const [reserved, setReserved] = useState<string>()
+  const [reservationError, setReservationError] = useState(false)
+  const [reservationAttempt, setReservationAttempt] = useState(0)
+  const reserving = reserveBeforeEditing && reserved !== sessionId
   const target = useRef({ sessionId, mode })
   const promoted = useRef(mode === "session")
   const userEdited = useRef(!!recovered)
@@ -76,6 +81,7 @@ export function PersonalNotesEditor({ sessionId, mode = "session", initial, onSa
             method: "PUT", headers: { "Content-Type": "application/json" },
             body, keepalive: new TextEncoder().encode(body).length < 60_000,
           })
+          if (target.current.sessionId !== id) continue
           if (response.status === 409) {
             conflict.current = true
             if (mounted.current) setSaveState("conflict")
@@ -83,12 +89,14 @@ export function PersonalNotesEditor({ sessionId, mode = "session", initial, onSa
           }
           if (!response.ok) throw new Error("Could not save My notes.")
           const saved = await response.json() as { revision: number; promoted?: boolean }
+          if (target.current.sessionId !== id) continue
           revision.current = saved.revision
           if (saved.promoted) promoted.current = true
           else if (!useSession) onDraftSavedRef.current?.(id)
           if (pending.current === document) pending.current = null
           rememberNoteDraft(storageKey, pending.current && { document: pending.current, revision: revision.current })
         } catch {
+          if (target.current.sessionId !== id) continue
           if (mounted.current) setSaveState("error")
           return false
         }
@@ -115,6 +123,7 @@ export function PersonalNotesEditor({ sessionId, mode = "session", initial, onSa
 
   const editor = useEditor({
     extensions, textDirection: "auto", content: recovered?.document ?? initial?.document ?? EMPTY_NOTES,
+    editable: !reserveBeforeEditing,
     shouldRerenderOnTransaction: false,
     editorProps: { attributes: { class: "personal-note-document", role: "textbox", "aria-label": "My notes", "aria-multiline": "true" } },
     onTransaction: ({ transaction }) => { position.current = transaction.mapping.map(position.current, 1) },
@@ -137,7 +146,16 @@ export function PersonalNotesEditor({ sessionId, mode = "session", initial, onSa
     target.current = { sessionId, mode }
     if (mode === "session") promoted.current = true
     if (previous.sessionId !== sessionId) {
+      setReservationError(false)
+      // An empty browser draft may never attach to the uploaded session.
+      revision.current = initial?.revision ?? 0
+      promoted.current = mode === "session"
       rememberNoteDraft(`jard.personalNotes.${previous.sessionId}`, null)
+      if (previous.mode === "draft" && mode === "session" && userEdited.current && !pending.current && !editor.isDestroyed) {
+        const document = editor.getJSON()
+        // An edit accepted by the browser draft during upload can miss the attached snapshot.
+        if (JSON.stringify(document) !== JSON.stringify(initial?.document ?? EMPTY_NOTES)) pending.current = document
+      }
       if (pending.current) {
         const storageKey = `jard.personalNotes.${sessionId}`
         setDraftProtected(rememberNoteDraft(storageKey, { document: pending.current, revision: revision.current }))
@@ -148,25 +166,33 @@ export function PersonalNotesEditor({ sessionId, mode = "session", initial, onSa
       window.clearTimeout(timer.current)
       void save()
     }
-  }, [sessionId, mode, save])
+  }, [sessionId, mode, initial, editor, save])
 
-  // Hydrate an active server-side draft when reconnecting (e.g. after reload mid-recording).
+  // Reserve the draft before editing so a silent meeting cannot be archived
+  // while the first keystrokes are waiting for the debounced save.
   useEffect(() => {
-    if (mode !== "draft" || recovered || initial) return
+    if (editor.isDestroyed) return
+    editor.setEditable(!reserving, false)
+    if (!reserving) return
     const controller = new AbortController()
-    void fetch(`/api/personal-note-drafts/${sessionId}`, { cache: "no-store", signal: controller.signal })
-      .then(response => response.ok ? response.json() as Promise<PersonalNotes & { promoted?: boolean }> : null)
+    void fetch(`/api/personal-note-drafts/${sessionId}/reserve`, { method: "POST", signal: controller.signal })
+      .then(response => {
+        if (!response.ok) throw new Error()
+        return response.json() as Promise<PersonalNotes & { promoted?: boolean }>
+      })
       .then(draft => {
-        if (!draft || controller.signal.aborted || !mounted.current || userEdited.current || editor.isDestroyed) return
+        if (controller.signal.aborted || !mounted.current || editor.isDestroyed || target.current.sessionId !== sessionId) return
         if (draft.promoted) promoted.current = true
-        if (draft.revision > revision.current) {
+        if (!userEdited.current && draft.revision > revision.current) {
           revision.current = draft.revision
           editor.commands.setContent(draft.document, { emitUpdate: false })
         }
+        setReserved(sessionId)
+        setReservationError(false)
       })
-      .catch(() => {})
+      .catch(() => { if (!controller.signal.aborted) setReservationError(true) })
     return () => controller.abort()
-  }, [sessionId, mode, recovered, initial, editor])
+  }, [sessionId, reserving, reservationAttempt, editor])
 
   const flush = useCallback(async () => {
     window.clearTimeout(timer.current)
@@ -220,7 +246,7 @@ export function PersonalNotesEditor({ sessionId, mode = "session", initial, onSa
   }, onDictationBusy)
 
   function startDictation() {
-    if (!dictationEnabled || dictation.phase !== "idle" || editor.isDestroyed) return
+    if (!dictationEnabled || reserving || dictation.phase !== "idle" || editor.isDestroyed) return
     position.current = editor.state.selection.to
     void dictation.start()
   }
@@ -264,7 +290,7 @@ export function PersonalNotesEditor({ sessionId, mode = "session", initial, onSa
   }
 
   return <section ref={fieldRef} className="personal-notes" aria-label="Personal notes editor"
-    data-can-dictate={dictationEnabled && dictation.phase === "idle"}>
+    data-can-dictate={dictationEnabled && !reserving && dictation.phase === "idle"}>
     <div className="personal-note-field">
       {empty && <span className="personal-note-placeholder" aria-hidden="true">
         Write here or type <kbd>/</kbd> for commands
@@ -305,7 +331,7 @@ export function PersonalNotesEditor({ sessionId, mode = "session", initial, onSa
     </aside>}
     <footer className="personal-note-footer">
       <div className="personal-note-dictation" role="group" aria-label="Note dictation">
-        {dictation.phase === "idle" ? <Button variant="ghost" size="sm" disabled={!dictationEnabled}
+        {dictation.phase === "idle" ? <Button variant="ghost" size="sm" disabled={!dictationEnabled || reserving}
           title={!dictationEnabled ? dictationDisabledReason : undefined}
           onClick={startDictation}><Mic />Dictate</Button> : <>
           {dictation.phase === "recording" && <Button size="sm" onClick={() => void dictation.stop()}><Square />Stop dictation</Button>}
@@ -313,6 +339,13 @@ export function PersonalNotesEditor({ sessionId, mode = "session", initial, onSa
           <Button variant="ghost" size="sm" onClick={dictation.cancel}>Cancel dictation</Button>
         </>}
       </div>
+      {reserving && (reservationError ? <>
+        <span role="alert">{t("Could not open My Notes for editing.")}</span>
+        <Button size="sm" variant="outline" onClick={() => {
+          setReservationError(false)
+          setReservationAttempt(attempt => attempt + 1)
+        }}>{t("Retry")}</Button>
+      </> : <span role="status">{t("Opening My Notes…")}</span>)}
       {!draftProtected && <span role="alert">{t("Save My Notes before closing or restarting Jaro. This draft could not be stored.")}</span>}
       <span role="status" className={saveState === "saved" ? "sr-only" : undefined}>{{
         saved: "Saved locally", pending: "Saving…", error: "Could not save My notes.",

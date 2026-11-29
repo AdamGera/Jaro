@@ -1094,7 +1094,7 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     }
     NSArray *commands = self.showingApp
         ? @[@"jard.devices", @"jard.inputDevices", @"jard.microphoneLevel", @"jard.record", @"jard.stop", @"jard.dictation",
-            @"jard.dictationCleanup", @"jard.live", @"jard.openAudio", @"jard.revealSessionMedia", @"jard.export", @"jard.meetingExports", @"jard.annotationStorage", @"jard.annotationAgentSkill", @"jard.annotationRoutingPolicy", @"jard.annotationRules", @"jard.annotationDestinations", @"jard.annotationRoute", @"jard.rememberAnnotationDestination", @"jard.forgetAnnotationDestination", @"jard.sendAnnotation", @"jard.annotationAgentDestinations", @"jard.sendAnnotationToAgent", @"jard.sendSessionToAgent", @"jard.annotationDeliveries", @"jard.undoAnnotationDelivery", @"jard.correctAnnotationDelivery", @"jard.recover", @"jard.discard", @"jard.open"]
+            @"jard.dictationCleanup", @"jard.live", @"jard.openAudio", @"jard.revealSessionMedia", @"jard.export", @"jard.meetingExports", @"jard.meetingOutput", @"jard.annotationStorage", @"jard.annotationAgentSkill", @"jard.annotationRoutingPolicy", @"jard.annotationRules", @"jard.annotationDestinations", @"jard.annotationRoute", @"jard.rememberAnnotationDestination", @"jard.forgetAnnotationDestination", @"jard.sendAnnotation", @"jard.annotationAgentDestinations", @"jard.sendAnnotationToAgent", @"jard.sendSessionToAgent", @"jard.annotationDeliveries", @"jard.undoAnnotationDelivery", @"jard.correctAnnotationDelivery", @"jard.recover", @"jard.discard", @"jard.open"]
         : @[@"jard.prepare", @"jard.setup"];
     if (![origin isEqual:(self.showingApp ? self.origin : @"zero://inline")] || ![commands containsObject:command]) {
         [self reject:request reason:@"This command is unavailable in this view."];
@@ -1354,6 +1354,7 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     if (incomingStatus) self.meetingMenuStatus = incomingStatus;
     NSDictionary *status = self.meetingMenuStatus;
     BOOL busy = [status[@"busy"] boolValue], recording = self.meetings.recording;
+    BOOL starting = [status[@"phase"] isEqual:@"starting"], stopping = [status[@"phase"] isEqual:@"stopping"];
     BOOL permission = [status[@"phase"] isEqual:@"permission"], recovery = [status[@"recoveryAvailable"] boolValue];
     BOOL meetingControls = busy || permission || recovery || [status[@"detection"] boolValue];
     BOOL dictationEnabled = self.showingApp && self.systemDictation.keepsRunning;
@@ -1374,7 +1375,10 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     [self.systemDictation configurePasteLastMenuItem:items[@"pasteLast"]];
     items[@"quit"].hidden = dockRequested;
     items[@"start"].enabled = ![self annotationBlocksMeeting] && !self.otherRecording && !self.updating && !self.sdkCaptureID;
-    items[@"stop"].hidden = items[@"indicator"].hidden = !recording;
+    items[@"stop"].hidden = !(recording || starting || stopping);
+    items[@"stop"].enabled = !stopping;
+    items[@"stop"].title = JardLocalized(stopping ? @"Stopping…" : @"Stop & Save");
+    items[@"indicator"].hidden = !recording;
     items[@"keepRecording"].hidden = ![status[@"phase"] isEqual:@"callEnded"];
     items[@"copyNew"].hidden = items[@"copyAll"].hidden = !recording;
     items[@"copyNew"].enabled = ![status[@"copying"] boolValue];

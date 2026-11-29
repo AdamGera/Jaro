@@ -3,12 +3,8 @@ import XCTest
 @testable import Jaro
 
 extension FullKeyboardEngineTests {
-    /// X (Eric Jung): "the swipe keyboard has random auto capitalization of words." Shift and
-    /// auto-capitalization around swipes were right (after a period, a return, a comma, a
-    /// delete, a pick); the capitals came from readings: the word list's names and
-    /// abbreviations, which the dictionary knows only capitalised ("kent", "gs"), and "I'm"
-    /// read after a word "I" never follows. A name now needs more evidence than a common word,
-    /// your own words don't, and a contraction follows the word before.
+    /// English names use the model's frequency and the preceding word still influences
+    /// contractions. Common names keep their spelling mid-sentence.
     func testASwipeMidSentenceGetsNoStrayCapital() throws {
         let (field, plane) = try swipeKeyboard("Great.")
         field.autocapitalizationType = .sentences
@@ -19,7 +15,7 @@ extension FullKeyboardEngineTests {
         XCTAssertFalse(plane.engine.swipeReadsAsName("many"))
         XCTAssertFalse(plane.engine.swipeReadsAsName("Kent"), "your own spelling")
         let close = [SwipeDecoder.Candidate(text: "kent", cost: 10), SwipeDecoder.Candidate(text: "many", cost: 12)]
-        XCTAssertEqual(swipe.ranked(close), ["many", "kent"])
+        XCTAssertEqual(swipe.ranked(close), ["kent", "many"], "English already includes a name's frequency")
         let clear = [SwipeDecoder.Candidate(text: "kent", cost: 10), SwipeDecoder.Candidate(text: "many", cost: 20)]
         XCTAssertEqual(swipe.ranked(clear), ["kent", "many"])
 
@@ -37,6 +33,33 @@ extension FullKeyboardEngineTests {
         }
         let afterThink = try XCTUnwrap(cost("think")), afterUs = try XCTUnwrap(cost("us"))
         XCTAssertGreaterThan(afterUs - afterThink, 3, "\"I'm\" after \"think\", hardly after \"us\"")
+    }
+
+    func testEnglishSwipeUsesBundledAndCustomSpellings() throws {
+        let (field, plane) = try swipeKeyboard()
+        field.autocapitalizationType = .sentences
+        plane.engine.refreshAutoCapitalization()
+        swipe("iphone", on: plane)
+        swipe("chatgpt", on: plane)
+        XCTAssertEqual(field.text, "iPhone ChatGPT")
+        plane.engine.autocorrect.setVocabulary(["Chatgpt"])
+        XCTAssertEqual(plane.engine.swipeCased("chatgpt", capital: false), "Chatgpt")
+        plane.engine.autoCapitalizes = false
+        XCTAssertEqual(plane.engine.swipeCased("chatgpt", capital: false), "Chatgpt")
+        XCTAssertEqual(plane.engine.swipeCased("iphone", capital: false), "iphone")
+    }
+
+    func testManuallyShiftedSwipesKeepUserCapitalization() throws {
+        let (field, plane) = try swipeKeyboard()
+        tap(.shift, on: plane)
+        XCTAssertTrue(plane.engine.shift.isUserShift)
+        swipe("iphone", on: plane)
+        XCTAssertEqual(field.text, "Iphone")
+        tap(.shift, on: plane)
+        tap(.shift, on: plane)
+        XCTAssertEqual(plane.engine.shift.state, .locked)
+        swipe("chatgpt", on: plane)
+        XCTAssertEqual(field.text, "Iphone CHATGPT")
     }
 
     /// TestFlight (Jason, build 56): "Swipe typing keeps auto capitalising in most cases, even

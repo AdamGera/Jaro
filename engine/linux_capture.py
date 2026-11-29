@@ -9,10 +9,14 @@ from portable_capture import CaptureError, FRAME_BYTES, SAMPLE_RATE, VOICE_FRAME
 
 
 async def pulse_info(*arguments):
+    return await audio_tool_output("pactl", *arguments)
+
+
+async def audio_tool_output(*command, env=None):
     try:
         process = await asyncio.create_subprocess_exec(
-            "pactl", *arguments, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            *command, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, env=env,
         )
         try:
             output, _ = await asyncio.wait_for(process.communicate(), 2)

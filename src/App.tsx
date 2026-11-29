@@ -18,12 +18,12 @@ import { hasPortableOnboarding } from "@/portable-onboarding"
 import { hasPortableScreenRecording, hasDesktopAnnotationSettings, PortableScreenRecording, DesktopAnnotationSettings } from "@/components/portable-screen-recording"
 import { portableUpdates, useDesktopUpdate } from "@/desktop-update"
 import { useSystemDictation } from "./system-dictation"
-import { discardPortableRecording, finishPortableRecording, followPortableRecording, hasPortableAudio, portableRecordingPreview, portableRecordingDrafts, openPortableRecording, setPortableRecordingPreview, type PortableRecording, type SourceLevels } from "./portable-capture"
+import { discardPortableRecording, finishPortableRecording, followPortableRecording, hasPortableAudio, captureAudioWarning, portableRecordingPreview, portableRecordingDrafts, openPortableRecording, setPortableRecordingPreview, type PortableRecording, type SourceLevels } from "./portable-capture"
 import { usePortableCalls, type DetectedCall } from "./portable-calls"
 import { DictationVocabulary, type VocabularyRequest } from "@/components/dictation-vocabulary"
 import { SystemDictationSettings, SystemDictationTour, SystemDictationWorkspace } from "@/components/system-dictation"
 import { RecordingAccessDialog, RecordingAccessSettings } from "@/components/recording-permissions"
-import { discardSessionDrafts, readWorkspacePreference, writeWorkspacePreference } from "./workspace-drafts"
+import { discardSessionDrafts, flushWorkspaceDrafts, readWorkspacePreference, writeWorkspacePreference } from "./workspace-drafts"
 import { readSessionRoute, sessionTab, writeSessionRoute } from "./session-route"
 import { clock, transcriptForClipboard } from "./speaker-activity"
 import { copySavedMeetingTranscript } from "./desktop-meeting"
@@ -105,6 +105,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
   const captureIdRef = useRef<string | null>(null)
   const [captureFlowKey, setCaptureFlowKey] = useState<string | null>(null)
   const liveNotesFlush = useRef<(() => Promise<boolean>) | null>(null)
+  const quitDialog = useRef<HTMLDialogElement>(null)
   const savedNotesDrafts = useRef<Set<string>>(new Set())
   const setActiveCapture = useCallback((id: string | null) => {
     captureIdRef.current = id
@@ -165,6 +166,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     selectedSources.some(source => recordingAccess.permissions[source] !== "granted"))
   const [microphoneName, setMicrophoneName] = useState("Mac default microphone")
   const [systemLevel, setSystemLevel] = useState(0)
+  const [captureWarning, setCaptureWarning] = useState("")
   const [choosingFile, setChoosingFile] = useState(false)
   const [recoveredAudio, setRecoveredAudio] = useState<RecordingDraft[]>([])
   const [discarding, setDiscarding] = useState<string | null>(null)
@@ -212,6 +214,35 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     }
   }, [status])
 
+  const finishPortableQuit = useEffectEvent(async (event: MessageEvent<string>) => {
+    const dialog = quitDialog.current
+    if (!dialog || dialog.open || desktopUpdate.restartDialog.current?.open) return
+    const { token } = JSON.parse(event.data) as { token: string }
+    dialog.showModal()
+    let saved = false
+    let quitting = false
+    try {
+      try {
+        if (await liveNotesFlush.current?.() !== false) {
+          await flushWorkspaceDrafts()
+          saved = true
+        }
+      } catch {
+        // The requester receives an explicit failure if any draft isn't saved.
+      }
+      const response = await fetch("/api/portable/workspace/quit-response", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token, client, saved }),
+      })
+      quitting = saved && response.ok
+      if (quitting) onQuit()
+    } catch {
+      // If the reply can't be delivered, the desktop engine keeps running.
+    } finally {
+      if (!quitting) dialog.close()
+    }
+  })
+
+  const portableDesktop = !native && document.documentElement.hasAttribute("data-jaro-desktop-client")
   useEffect(() => {
     if (native) return
     const endpoint = `/api/clients/${client}`
@@ -219,6 +250,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     const connect = () => {
       connection?.close()
       connection = new EventSource(endpoint + "/stream")
+      if (portableDesktop) connection.addEventListener("quit", event => void finishPortableQuit(event))
       if (portableUpdates) connection.addEventListener("update", event => {
         window.dispatchEvent(new CustomEvent("native-sdk:jard-update", { detail: JSON.parse(event.data) }))
       })
@@ -239,7 +271,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
       window.removeEventListener("pagehide", disconnect)
       disconnect()
     }
-  }, [native, client])
+  }, [native, client, portableDesktop])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -367,6 +399,18 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     if (!preserveCapture) setActiveCapture(null)
   }
 
+  const checkMissingSession = useEffectEvent(async (id: string, signal: AbortSignal) => {
+    try {
+      await readSession(id, signal)
+    } catch (error) {
+      if (signal.aborted || readSessionRoute().id !== id || !(error instanceof MissingSessionError)) return false
+      clearSession(error.message)
+      writeSessionRoute(null, "overview", true)
+      return true
+    }
+    return false
+  })
+
   function openSaved(saved: SavedSession, reopening = true, preserveLive = false) {
     restoreRequest.current?.abort()
     setRestoring(false)
@@ -393,7 +437,12 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         if (interruption) setFeedback("Saved the audio captured before the recording was interrupted.")
       }
     } catch (error) {
-      if (!controller.signal.aborted) setFeedback(message(error))
+      if (!controller.signal.aborted) {
+        if (error instanceof MissingSessionError && readSessionRoute().id === id) {
+          clearSession(error.message)
+          writeSessionRoute(null, "overview", true)
+        } else setFeedback(message(error))
+      }
     } finally {
       if (!controller.signal.aborted) setPhase("idle")
     }
@@ -409,7 +458,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         nativeStopping.current = false
         nativeMeeting.current = !!event.meeting
         setLiveMeeting(event.meeting ? { shared: !!event.warm } : null)
-        setMeetingStopPending(false)
+        if (!event.meeting) setMeetingStopPending(false)
         setMode(event.mode)
         if (event.live !== undefined) setLive(event.live)
         setMicrophoneName(event.microphone)
@@ -420,6 +469,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         setElapsed(0)
         setLevel(0)
         setSystemLevel(0)
+        setCaptureWarning("")
         setPhase("recording")
         break
       }
@@ -433,6 +483,11 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
       case "sourceChanged":
         if (event.microphone) setMicrophoneName(event.microphone)
         setFeedback(event.message)
+        break
+      case "sourceStatus":
+        if (nativeCapture.current && !nativeStopping.current) {
+          setCaptureWarning(captureAudioWarning(event.missing, event.systemPermissionDenied, event.microphonePermissionDenied))
+        }
         break
       case "preview":
         if (nativeCapture.current && live && !nativeStopping.current) {
@@ -453,12 +508,17 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
       case "warning":
         setFeedback(event.message)
         break
+      case "cancelled":
       case "error":
         nativeCapture.current = false
         nativeStopping.current = false
         setPhase("idle")
         if (captureIdRef.current && !savedNotesDrafts.current.has(captureIdRef.current)) {
           setActiveCapture(null)
+        }
+        if (event.event === "cancelled") {
+          setFeedback("")
+          break
         }
         if (event.permission) {
           recordingAccess.refused(event.permission)
@@ -479,9 +539,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     let disposed = false
     const receive = (e: WindowEventMap["jard-capture"]) => receiveCapture(e.detail)
     const receiveMeeting = (e: WindowEventMap["native-sdk:jard-meetings"]) => {
-      if (!nativeCapture.current || !nativeMeeting.current) return
-      if (e.detail.phase === "saving") setMeetingStopPending(true)
-      else if (e.detail.phase === "recording" || e.detail.phase === "callEnded") setMeetingStopPending(false)
+      setMeetingStopPending(e.detail.phase === "stopping" || e.detail.phase === "saving")
     }
     const sync = async () => {
       const revision = deviceRevision.current
@@ -499,6 +557,8 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
           setMode(devices.capture.mode)
           setLive(devices.capture.live)
           setElapsed(Math.floor(devices.capture.seconds ?? 0))
+          const audioStatus = devices.capture.sourceStatus
+          setCaptureWarning(captureAudioWarning(audioStatus?.missing, audioStatus?.systemPermissionDenied, audioStatus?.microphonePermissionDenied))
           if (devices.capture.text || devices.capture.tentative) {
             setResult({
               ...EMPTY_TRANSCRIPT,
@@ -556,7 +616,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     } catch (error) {
       if (controller.signal.aborted) return
       if (error instanceof MissingSessionError) {
-        discardSessionDrafts(route.id)
+        if (!error.archivedMeeting) discardSessionDrafts(route.id)
         writeSessionRoute(null, "overview", true)
       }
       setFeedback(error instanceof MissingSessionError ? error.message : "Could not open this session. Reload to try again.")
@@ -604,8 +664,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         if (controller.signal.aborted || readSessionRoute().id !== selectedId) return
         const selected = rows.find(row => row.id === selectedId)
         if (!selected) {
-          clearSession("Session no longer exists.")
-          writeSessionRoute(null, "overview", true)
+          await checkMissingSession(selectedId!, controller.signal)
         } else if (selectedCustomStorage) {
           const latest = await readSession(selectedId!, controller.signal)
           if (controller.signal.aborted || readSessionRoute().id !== selectedId) return
@@ -657,16 +716,15 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         if (response.ok) {
           const rows: (Pick<SavedSession, "id" | "status" | "finalizationPending"> & { processed: number })[] = await response.json()
           const found = rows.find(row => row.id === processingId)
-          if (!found || (found.status !== "processing" && !found.finalizationPending)) {
+          if (!found) {
+            if (await checkMissingSession(processingId!, abort.signal)) return
+          } else if (found.status !== "processing" && !found.finalizationPending) {
             if (abort.signal.aborted || readSessionRoute().id !== processingId) return
-            if (found) {
-              const saved = await readSession(found.id, abort.signal)
-              const route = readSessionRoute()
-              if (!abort.signal.aborted && route.id === saved.id) showSession(saved, saved.annotation ? route.tab : tabRef.current === "notes" ? "notes" : "transcript")
-            } else { clearSession("Session no longer exists."); writeSessionRoute(null, "overview", true) }
+            const saved = await readSession(found.id, abort.signal)
+            const route = readSessionRoute()
+            if (!abort.signal.aborted && route.id === saved.id) showSession(saved, saved.annotation ? route.tab : tabRef.current === "notes" ? "notes" : "transcript")
             return
-          }
-          if ((found.processed !== processed || found.status !== lastState) && readSessionRoute().id === processingId) {
+          } else if ((found.processed !== processed || found.status !== lastState) && readSessionRoute().id === processingId) {
             const saved = await readSession(found.id, abort.signal)
             if (!abort.signal.aborted && readSessionRoute().id === saved.id) {
               if (saved.status !== "processing" && !saved.finalizationPending) { showSession(saved, tabRef.current === "notes" ? "notes" : "transcript"); return }
@@ -708,9 +766,10 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     if (saved.status === "complete" && !saved.transcript.text) setFeedback("No speech detected. Try another recording or audio file.")
   }
 
-  async function startRecording(meeting = false, detected?: DetectedCall) {
+  async function startRecording(meeting = false, detected?: DetectedCall, useAvailableAudio = false) {
     if (detected ? !desktopReady || screenBusy || detected.id !== detectedRecording?.id : !canStart) return
     setFeedback("")
+    setCaptureWarning("")
     if (meeting) {
       setMeetingFeedback("")
       setMeetingTake(true)
@@ -727,11 +786,14 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         const sources = captureSources(mode)
         if (sources.some(source => statuses[source] !== "granted")) {
           setPermissionGuide("record")
-          for (const source of sources) {
-            if (statuses[source] !== "unavailable") continue
-            statuses[source] = await recordingAccess.request(source)
+          if (!useAvailableAudio) {
+            for (const source of sources) {
+              if (statuses[source] !== "unavailable") continue
+              statuses[source] = await recordingAccess.request(source)
+            }
           }
-          if (sources.some(source => statuses[source] !== "granted")) {
+          const available = sources.filter(source => statuses[source] === "granted")
+          if (available.length !== sources.length && !(useAvailableAudio && mode === "both" && available.length)) {
             setPhase("idle")
             return
           }
@@ -739,11 +801,15 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         setPermissionGuide(null)
         nativeCapture.current = true
         nativeStopping.current = false
-        await native.request("record", { mode, live, diarization: withSpeakers, languages })
+        await native.request("record", {
+          mode, live, diarization: withSpeakers, languages,
+          ...(useAvailableAudio && mode === "both" && statuses.system !== "granted" ? { skipSystemAudio: true } : {}),
+        })
         return
       }
       const inputMode = meeting ? "both" : mode
       const systemAudio = hasPortableAudio && inputMode === "system"
+      const onSourceStatus = (missing: string) => setCaptureWarning(captureAudioWarning(missing))
       const onFrame = (audio: AudioFrames, samples: Float32Array, levels?: SourceLevels) => {
         const seconds = audio.length / audio.sampleRate
         setElapsed(Math.floor(seconds))
@@ -780,9 +846,9 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         }).catch(() => {})
       }
       const microphone = detected
-        ? followPortableRecording(detected.id, detected.sampleRate, inputMode, onFrame, onEnded)
+        ? followPortableRecording(detected.id, detected.sampleRate, inputMode, onFrame, onEnded, onSourceStatus)
         : hasPortableAudio
-        ? await openPortableRecording(inputMode, onFrame, onEnded, { meeting, languages, live, diarization: withSpeakers })
+        ? await openPortableRecording(inputMode, onFrame, onEnded, { meeting, languages, live, diarization: withSpeakers }, onSourceStatus)
         : await openMicrophone(onFrame, onEnded)
       const onPreviewDelayed = () => setPreviewPaused(true)
       const preview = live || detected
@@ -1040,6 +1106,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     || modelSetup?.phase === "downloading" || modelSetup?.phase === "starting"
   const meetingControls: PortableMeetingControls | undefined = hasPortableAudio && !native ? {
     phase: meetingTake ? phase : "idle", elapsed, canStart, feedback: meetingFeedback,
+    audioWarning: meetingTake && phase === "recording" ? captureWarning : "",
     start: () => void startRecording(true), stop: () => void stopRecording(),
     showLive: () => { if (!live) toggleLive(); setActiveTab("transcript") },
   } : undefined
@@ -1063,6 +1130,10 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     {!native && portableUpdates && <dialog ref={desktopUpdate.restartDialog} className="workspace-restart-dialog"
       aria-label={t("Restarting…")} onCancel={event => event.preventDefault()} onKeyDown={event => event.stopPropagation()}>
       {t("Restarting…")}
+    </dialog>}
+    {portableDesktop && <dialog ref={quitDialog} className="workspace-restart-dialog"
+      aria-label={t("Quitting…")} onCancel={event => event.preventDefault()} onKeyDown={event => event.stopPropagation()}>
+      {t("Quitting…")}
     </dialog>}
     {native && <DictationVocabulary external request={vocabularyRequest} saved={systemDictation.status?.vocabularyEntries}
       saveVocabulary={systemDictation.saveVocabulary} />}
@@ -1106,6 +1177,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         annotate: hasDesktopAnnotationSettings ? <DesktopAnnotationSettings busy={updateBusy} /> : undefined,
       } : undefined}
       busy={phase !== "idle" || restoring || dictating || screenBusy} currentId={current?.id}
+      onSaveNotesBeforeArchive={() => liveNotesFlush.current?.() ?? Promise.resolve(true)}
       onHome={newSession} onSelect={openSaved} onDelete={id => {
         discardSessionDrafts(id)
         if (current?.id !== id && readSessionRoute().id !== id) return
@@ -1217,7 +1289,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
               </span>}
               <span className="timer" aria-hidden="true">{clock(elapsed)}</span>
             </span>
-            <span>{recordingActivity}</span>
+            <span>{captureWarning ? t(captureWarning) : recordingActivity}</span>
           </div>}
           {(feedback || status === "error") && (
             <p className="feedback" role="alert">
@@ -1271,7 +1343,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     </div>
     {native && permissionGuide && <RecordingAccessDialog native={native} mode={mode} access={recordingAccess} inspection={permissionGuide === "inspection"}
       refusedSource={selectedRefusal} starting={phase === "starting"}
-      onClose={() => setPermissionGuide(null)} onRetry={() => void startRecording()} />}
+      onClose={() => setPermissionGuide(null)} onRetry={available => void startRecording(false, undefined, available)} />}
     </SessionLibrary>
     </>
   )

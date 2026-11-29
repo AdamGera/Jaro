@@ -113,6 +113,9 @@ def build(target, output):
                             *flags, *x11, "-o", output / "bin/jaro-call-surface"], check=True)
             subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "save_dialog.c",
                             *flags, "-o", output / "bin/jaro-save-video"], check=True)
+            pulse = subprocess.check_output(["pkg-config", "--cflags", "--libs", "libpulse"], text=True).split()
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "linux/pulse_capture.c",
+                            *pulse, "-o", output / "bin/jaro-pulse-capture"], check=True)
 
             wayland = subprocess.check_output(["pkg-config", "--cflags", "--libs", "wayland-client", "xkbcommon"],
                                               text=True).split()

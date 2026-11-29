@@ -435,9 +435,42 @@ class NativeEngineTests(unittest.TestCase):
     async def wait_for_jobs():
         await asyncio.wait_for(asyncio.gather(*app.state.jobs), timeout=10)
 
-    def test_meeting_diarizes_the_mix_and_keeps_the_internal_mic_track(self):
-        stage = self.client.post("/api/native/staging?recording=true&meeting=true", headers=self.header).raise_for_status().json()
+    def test_recovered_native_session_keeps_both_tracks_without_becoming_a_meeting(self):
+        stage = self.client.post("/api/native/staging", headers=self.header,
+                                 params={"recording": "true", "separate_tracks": "true"}).raise_for_status().json()
         path = Path(stage["path"])
+        originals = source_tracks(path)
+        self.assertTrue(all(track.is_file() for track in originals.values()))
+        audio = {}
+        for filename, value in ((path, 600), (originals["mic"], 400), (originals["system"], 800)):
+            with wave.open(str(filename), "wb") as wav:
+                wav.setparams((1, 2, 48_000, 0, "NONE", ""))
+                wav.writeframes(struct.pack("<h", value) * 48_000)
+            audio[filename] = filename.read_bytes()
+        drafts = self.client.get("/api/native/staging", headers=self.header).raise_for_status().json()
+        draft = next(item for item in drafts if item["id"] == stage["id"])
+        self.assertFalse(draft["meeting"])
+
+        with patch("server.meetings_managed", return_value=True):
+            saved = self.client.post(f"/api/native/staging/{stage['id']}/submit", headers=self.header,
+                                     params={"recording": "true", "recover": "true", "name": "Combined Session",
+                                             "mime": "audio/wav"}).raise_for_status().json()
+        row = self.client.get(f"/api/sessions/{saved['id']}").raise_for_status().json()
+        self.assertFalse(row.get("meeting"))
+        self.assertEqual(set(row["recordingTracks"]), {"mic", "system"})
+        self.assertEqual(self.client.get(row["audioUrl"]).raise_for_status().content, audio[path])
+        for source, original in originals.items():
+            reply = self.client.get(row["audioUrl"], params={"track": source}).raise_for_status()
+            self.assertEqual(reply.content, audio[original])
+
+    def test_meeting_diarizes_the_mix_and_keeps_the_internal_mic_track(self):
+        calendar = {"title": "Calendar title", "attendees": ["Sam"]}
+        stage = self.client.post("/api/native/staging?recording=true&meeting=true", headers=self.header,
+                                 json=calendar).raise_for_status().json()
+        path = Path(stage["path"])
+        marker = recording_marker(path)
+        metadata = json.loads(marker.read_bytes())
+        marker.write_text(json.dumps({**metadata, "meetingTitle": "Manual title"}))
         tracks = source_tracks(path)
         for destination in (path, *tracks.values()):
             with wave.open(str(destination), "wb") as wav:
@@ -469,6 +502,8 @@ class NativeEngineTests(unittest.TestCase):
             self.assertAlmostEqual(struct.unpack_from("<f", call.args[0], 8000 * 4)[0], .25, places=3)
         session = self.client.get(f"/api/sessions/{stage['id']}").raise_for_status().json()
         self.assertEqual(session["status"], "complete")
+        self.assertEqual(session["name"], "Manual title")
+        self.assertEqual(session["meetingCalendar"], calendar)
         self.assertTrue(session["diarization"])
         self.assertEqual(session["transcript"]["segments"], turns)
         self.assertNotIn("speakerNames", session["transcript"])
@@ -517,6 +552,153 @@ class NativeEngineTests(unittest.TestCase):
         error = self.client.get(f"/api/sessions/{silent}/transcript-clipboard")
         self.assertEqual(error.status_code, 409)
         self.assertEqual(error.json()["detail"], "This meeting has no transcript to copy.")
+
+    def test_final_meeting_refines_one_speaker_only_with_separate_source_evidence(self):
+        fixture = ("Red notebook.", "Blue lantern.", "Project team.")
+        text = " ".join(fixture)
+        words = []
+        for second, line in enumerate(fixture):
+            for index, word in enumerate(line.split()):
+                start = second + 0.15 + index * 0.35
+                words.append({"speaker": 1, "text": word, "separator": " ", "start": start, "end": start + 0.2})
+        diarization = {
+            "text": text, "language": "English", "words": words,
+            "segments": [{"speaker": 1, "start": words[0]["start"], "end": words[-1]["end"], "text": text}],
+            "activity": [{"speaker": 1, "start": 0.1, "end": 2.9}],
+        }
+
+        def finalize(mic_during_system):
+            stage = self.client.post("/api/native/staging?recording=true&meeting=true",
+                                     headers=self.header).raise_for_status().json()
+            path = Path(stage["path"])
+            silence = bytes(96_000)
+            load = struct.pack("<h", 8000) * 48_000
+            shared_mic = load if mic_during_system else silence
+            tracks = source_tracks(path)
+            samples = {
+                path: load * 3,
+                tracks["mic"]: shared_mic + load + shared_mic,
+                tracks["system"]: load + silence + load,
+            }
+            for output, pcm in samples.items():
+                with wave.open(str(output), "wb") as writer:
+                    writer.setparams((1, 2, 48_000, 0, "NONE", ""))
+                    writer.writeframes(pcm)
+            endpoint = f"/api/native/staging/{stage['id']}/submit"
+            self.client.post(endpoint, headers=self.header, params={
+                "recording": True, "recover": True,
+            }).raise_for_status()
+            self.client.portal.call(self.wait_for_jobs)
+            return self.client.get(f"/api/sessions/{stage['id']}").raise_for_status().json()["transcript"]
+
+        with (patch.object(app.state, "diarizer", Mock()),
+              patch("server.decode_pcm", new_callable=AsyncMock, return_value=diarization) as recognize):
+            distinct = finalize(mic_during_system=False)
+            ambiguous = finalize(mic_during_system=True)
+            recognized = {"text": text, "language": "English",
+                          "activity": [{"speaker": 3, "start": 0.1, "end": 1},
+                                       {"speaker": 6, "start": 1.1, "end": 2},
+                                       {"speaker": 3, "start": 2.1, "end": 2.9}],
+                          "segments": [{"speaker": number, "start": index + 0.15, "end": index + 0.7, "text": line}
+                                       for index, (number, line) in enumerate(zip((3, 6, 3), fixture, strict=True))],
+                          "words": [{**word, "speaker": 6 if index in (2, 3) else 3} for index, word in enumerate(words)]}
+            recognize.return_value = recognized
+            model_distinct = finalize(mic_during_system=False)
+
+        self.assertEqual(distinct["text"], text)
+        self.assertEqual([{**word, "speaker": 1} for word in distinct["words"]], words)
+        self.assertEqual(distinct["speakerNames"], {"1": "Computer audio", "2": "Microphone"})
+        self.assertEqual([turn["speaker"] for turn in distinct["segments"]], [1, 2, 1])
+        self.assertEqual([turn["text"] for turn in distinct["segments"]], list(fixture))
+        self.assertEqual({row["speaker"] for row in distinct["speakerActivity"]}, {1, 2})
+        self.assertAlmostEqual(sum(row["seconds"] for row in distinct["speakerActivity"]), 2.8)
+        self.assertNotIn("speakerNames", ambiguous)
+        self.assertEqual(ambiguous["segments"], diarization["segments"])
+        self.assertEqual(ambiguous["words"], words)
+        self.assertNotIn("speakerNames", model_distinct)
+        self.assertEqual(model_distinct["segments"], recognized["segments"])
+        self.assertEqual(model_distinct["words"], recognized["words"])
+        self.assertEqual({row["speaker"] for row in model_distinct["speakerActivity"]}, {3, 6})
+
+    def test_no_speech_finalization_archives_only_the_empty_meeting(self):
+        from meeting_retention import archive_path
+
+        def stage(meeting=True, preview=None, title=None):
+            staged = self.client.post("/api/native/staging", headers=self.header, params={
+                "recording": True, "meeting": meeting,
+            }).raise_for_status().json()
+            path = Path(staged["path"])
+            tracks = {"source": path, **source_tracks(path)} if meeting else {"source": path}
+            for output in tracks.values():
+                with wave.open(str(output), "wb") as writer:
+                    writer.setparams((1, 2, 48_000, 0, "NONE", ""))
+                    writer.writeframes(bytes(96_000))
+            if preview is not None:
+                append_rolling(path, 0, 48_000, preview)
+            if title is not None:
+                marker = recording_marker(path)
+                marker.write_text(json.dumps({**json.loads(marker.read_text()), "meetingTitle": title}))
+            return staged["id"], {name + ".wav": output.read_bytes() for name, output in tracks.items()}
+
+        def finalize(key):
+            submitted = self.client.post(f"/api/native/staging/{key}/submit", headers=self.header,
+                                         params={"recording": True, "recover": True}).raise_for_status().json()
+            self.assertEqual(submitted, {"id": key})
+            self.client.portal.call(self.wait_for_jobs)
+
+        library = app.state.library
+        empty = {"text": "", "language": None, "segments": [], "words": []}
+        with (patch("server.decode_pcm", new_callable=AsyncMock, return_value=empty),
+              patch("server.publish_finished_meeting") as published,
+              patch("meeting_retention.trash_path", side_effect=OSError("Trash is offline"))):
+            key, tracks = stage()
+            complete = f"/api/native/meetings/{key}/completion"
+            finalize(key)
+            pending = self.client.get(f"/api/sessions/{key}")
+            self.assertEqual(pending.status_code, 404, pending.text)
+            self.assertEqual(pending.json()["code"], "silent-meeting-archived")
+            notice = "No speech was detected. The meeting archive is waiting to move to Trash."
+            self.assertEqual(self.client.get(complete, headers=self.header).json(), {"status": "discarded", "message": notice})
+            archive = archive_path(library.root, key)
+            self.assertEqual({path.name: path.read_bytes() for path in (archive / "Audio").iterdir()}, tracks)
+            finalize(key)
+            self.assertEqual(self.client.post(f"/api/personal-note-drafts/{key}/reserve",
+                                             headers={"Origin": URL}).status_code, 404)
+            published.assert_not_called()
+
+            document = {"type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "Keep my note."}]}]}
+            noted, _ = stage()
+            self.client.put(f"/api/personal-note-drafts/{noted}", headers={"Origin": URL},
+                            json={"document": document, "revision": 0}).raise_for_status()
+            finalize(noted)
+            self.assertEqual(library.get(noted)["personalNotes"]["document"], document)
+            reserved, _ = stage()
+            reservation = self.client.post(f"/api/personal-note-drafts/{reserved}/reserve",
+                                           headers={"Origin": URL}).raise_for_status().json()
+            self.assertFalse(reservation["promoted"])
+            finalize(reserved)
+            self.client.put(f"/api/sessions/{reserved}/personal-notes", headers={"Origin": URL},
+                            json={"document": document, "revision": reservation["revision"]}).raise_for_status()
+            self.assertEqual(library.get(reserved)["personalNotes"]["document"], document)
+            rolling, _ = stage(preview={**empty, "activity": [], "text": "Speech from the earlier preview."})
+            finalize(rolling)
+            self.assertEqual(library.get(rolling)["status"], "complete")
+            named, _ = stage(title="Planning meeting")
+            finalize(named)
+            self.assertEqual(library.get(named)["name"], "Planning meeting")
+            normal, _ = stage(meeting=False)
+            finalize(normal)
+            self.assertEqual(library.get(normal)["status"], "complete")
+            self.assertEqual([call.args for call in published.call_args_list],
+                             [(app.state, retained) for retained in (noted, reserved, rolling, named)])
+
+        trash = self.root / "Fixture Trash"
+        self.assertEqual(library.expire_meetings(trash=lambda folder: folder.rename(trash)), [])
+        self.assertTrue((trash / "Audio/source.wav").is_file())
+        self.assertEqual(self.client.get(complete, headers=self.header).json(), {
+            "status": "discarded", "message": "No speech was detected. The meeting moved to Trash.",
+        })
 
     def test_meeting_delete_reports_and_retries_a_committed_trash_archive(self):
         source = self.root / "trash-fixture.wav"

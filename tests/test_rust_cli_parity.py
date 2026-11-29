@@ -224,7 +224,9 @@ class RustCliParityTests(unittest.TestCase):
             data_dir = base / "lib"
             log_dir = base / "logs"
             mid, sid, aid = seed_library(data_dir)
-            env = self._env(home, data_dir, log_dir)
+            library_link = base / "library-link"
+            library_link.symlink_to(data_dir, target_is_directory=True)
+            env = self._env(home, library_link, log_dir)
 
             # JSON commands: exact JSON object parity
             for args in (

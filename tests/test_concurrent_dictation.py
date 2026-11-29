@@ -183,7 +183,7 @@ class ConcurrentDictationTests(unittest.IsolatedAsyncioTestCase):
             await dictation.cancel_capture()
 
     async def test_computer_audio_capture_releases_existing_dictation_playback_effect(self):
-        from unittest.mock import patch
+        from unittest.mock import AsyncMock, patch
 
         # 1. Dictation starts first (mutes playback), then a system/both Session starts -> releases playback effect.
         for mode, expect_settle in (("mic", 0), ("system", 1), ("both", 1)):
@@ -221,10 +221,16 @@ class ConcurrentDictationTests(unittest.IsolatedAsyncioTestCase):
 
             fake_linux_screencast = SimpleNamespace(supported=lambda: True, ScreenRecording=_FakeScreenTake)
             fake_linux_x11 = SimpleNamespace(x11_session=lambda: True, recording_target=lambda area: area)
+            fake_windows_screencast = SimpleNamespace(
+                validate_target=AsyncMock(),
+                WindowsScreenRecording=lambda staging, source, target, mic, comp, **kw:
+                    _FakeScreenTake(staging, source, mic, comp, **kw),
+            )
             with patch("server.require_annotation", lambda: None), \
                  patch("server.annotation_storage.capture_location", lambda db: None), \
                  patch("server.start_job", side_effect=lambda s, coro: (coro.close(), None)[1]), \
-                 patch.dict(sys.modules, {"linux_screencast": fake_linux_screencast, "linux_x11": fake_linux_x11}), \
+                 patch.dict(sys.modules, {"linux_screencast": fake_linux_screencast, "linux_x11": fake_linux_x11,
+                                          "windows_screencast": fake_windows_screencast}), \
                  patch.object(state.library, "connection", create=True):
                 await start_screen_take(state, "display", True, computer_audio, "")
             self.assertEqual(dictation.audio_control.settled - settled_before, expect_settle)
@@ -311,6 +317,7 @@ class ConcurrentDictationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(tray.shutdown_busy())
         await dictation.cancel_capture()
 
+    @unittest.skipIf(sys.platform == "win32", "The macOS bridge uses POSIX file locks.")
     async def test_mac_bridge_unifies_sessions_meetings_and_dictation_on_warm_worker(self):
         desktop_dir = str(Path(__file__).resolve().parents[1] / "desktop")
         if desktop_dir not in sys.path:

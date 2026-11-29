@@ -1,11 +1,8 @@
 import { useRef, useState, type PointerEvent } from "react"
 import { Dialog } from "radix-ui"
+import { adjustImageArea, areaBetween, boundedImagePoint } from "@/image-area"
 import type { ScreenArea } from "@/portable-capture"
 import { Button } from "./ui/button"
-
-function clamp(value: number, min: number, max: number) {
-  return Math.min(max, Math.max(min, value))
-}
 
 export function ScreenAreaDialog({ size, imageUrl, pending, error, action, onCancel, onRefresh, onConfirm }: {
   size: { width: number; height: number }
@@ -28,17 +25,16 @@ export function ScreenAreaDialog({ size, imageUrl, pending, error, action, onCan
 
   function point(event: PointerEvent<HTMLDivElement>) {
     const bounds = event.currentTarget.getBoundingClientRect()
-    return {
-      x: clamp(Math.round((event.clientX - bounds.left) * width / bounds.width), 0, width),
-      y: clamp(Math.round((event.clientY - bounds.top) * height / bounds.height), 0, height),
-    }
+    return boundedImagePoint({
+      x: (event.clientX - bounds.left) * width / bounds.width,
+      y: (event.clientY - bounds.top) * height / bounds.height,
+    }, size)
   }
 
   function fromDrag(event: PointerEvent<HTMLDivElement>, finished = false) {
     if (drag.current?.pointer !== event.pointerId) return
     const end = point(event)
-    const { x, y } = drag.current
-    const next = { x: Math.min(x, end.x), y: Math.min(y, end.y), width: Math.abs(end.x - x), height: Math.abs(end.y - y) }
+    const next = areaBetween(drag.current, end)
     setArea(finished && (next.width < 2 || next.height < 2) ? drag.current.previous : next)
   }
 
@@ -69,13 +65,10 @@ export function ScreenAreaDialog({ size, imageUrl, pending, error, action, onCan
           }}
           onKeyDown={event => {
             if (image !== "ready" || pending || !valid) return
-            const dx = event.key === "ArrowLeft" ? -8 : event.key === "ArrowRight" ? 8 : 0
-            const dy = event.key === "ArrowUp" ? -8 : event.key === "ArrowDown" ? 8 : 0
-            if (!dx && !dy) return
+            const next = adjustImageArea(area, size, event.key, event.shiftKey)
+            if (!next) return
             event.preventDefault()
-            setArea(rect => event.shiftKey ? {
-              ...rect, width: clamp(rect.width + dx, 2, width - rect.x), height: clamp(rect.height + dy, 2, height - rect.y),
-            } : { ...rect, x: clamp(rect.x + dx, 0, width - rect.width), y: clamp(rect.y + dy, 0, height - rect.height) })
+            setArea(next)
           }}>
           <img src={imageUrl} alt="Preview of the shared display" draggable={false} width={width} height={height}
             onLoad={() => setImage("ready")} onError={() => setImage("error")} />

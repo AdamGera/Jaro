@@ -46,7 +46,7 @@ def current_control(watcher):
         return CallControl(offer.token, mode, recording_label(offer.call), offer.expires,
                            can_always=offer.choosing and offer.call.verified)
     if active := watcher.active:
-        if active.finishing:
+        if watcher.is_stopping(active):
             mode = "saving"
         elif active.stop_at is not None:
             mode = "switching" if active.ending_reason == "page" else "ending"

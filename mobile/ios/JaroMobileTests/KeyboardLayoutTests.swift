@@ -23,6 +23,38 @@ final class KeyboardLayoutTests: XCTestCase {
         super.tearDown()
     }
 
+    func testDockedIPadFlicksFollowTheVisibleKeys() {
+        let pad = KeyboardPadPlacement.docked(.mini)
+        let english = KeyboardLayout(width: 744, pad: pad)
+        XCTAssertEqual(english.keys.filter { $0.row == 0 }.compactMap(\.flick).joined(), "1234567890")
+        XCTAssertEqual(english.key(.character("a"))?.flick, "@")
+        XCTAssertEqual(english.key(.character("z"))?.flick, "%")
+        XCTAssertNil(english.key(.character(","))?.flick)
+
+        let german = KeyboardLayout(width: 744, language: .german, pad: pad)
+        XCTAssertEqual(german.key(.character("q"))?.flick, "1")
+        XCTAssertEqual(german.key(.character("p"))?.flick, "0")
+        XCTAssertNil(german.key(.character("ü"))?.flick)
+        XCTAssertEqual(german.key(.character("a"))?.flick, "@")
+
+        let french = KeyboardLayout(width: 744, language: .french, letters: .azerty, pad: pad)
+        XCTAssertEqual(french.key(.character("a"))?.flick, "1")
+        XCTAssertEqual(french.key(.character("q"))?.flick, "@")
+        XCTAssertEqual(french.key(.character("x"))?.flick, "_")
+
+        let numbers = KeyboardLayout(width: 744, layer: .numbers, pad: pad)
+        XCTAssertEqual(numbers.key(.character("@"))?.flick, "€")
+        XCTAssertEqual(numbers.key(.character("%"))?.flick, "§")
+        XCTAssertNil(numbers.key(.character("1"))?.flick)
+
+        let symbols = KeyboardLayout(width: 744, layer: .symbols, pad: pad)
+        let floating = KeyboardLayout(width: 320, pad: .floating)
+        let phone = KeyboardLayout(width: 393)
+        for layout in [symbols, floating, phone] {
+            XCTAssertTrue(layout.keys.compactMap(\.flick).isEmpty)
+        }
+    }
+
     private func everyPortraitLayout() -> [KeyboardLayout] {
         var layouts: [KeyboardLayout] = []
         for width in portraitWidths {

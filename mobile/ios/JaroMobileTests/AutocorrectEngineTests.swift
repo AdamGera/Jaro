@@ -1374,6 +1374,56 @@ final class AutocorrectEngineTests: XCTestCase {
         XCTAssertEqual(target.text, "see Mary on Monday in Boston ")
     }
 
+    func testBundledEnglishModelIncludesNamesAndUsesCurrentSpellings() throws {
+        let model = try XCTUnwrap(TypingDecoderModel.bundled("en"))
+        let spellings = try XCTUnwrap(JaroWordList.bundled("en", "spellings"))
+        for word in ["claude", "london", "monday", "chatgpt", "iphone", "github"] {
+            XCTAssertNotNil(model.index(of: word), word)
+        }
+        XCTAssertEqual(spellings.text(of: "chatgpt"), "ChatGPT")
+        XCTAssertEqual(spellings.text(of: "iphone"), "iPhone")
+        XCTAssertNil(spellings.text(of: "house"))
+
+        engine.autocorrect.contextModel = model
+        XCTAssertEqual(fix(engine.autocorrect, "chatgpt"), "ChatGPT")
+        XCTAssertEqual(fix(engine.autocorrect, "iphone"), "iPhone")
+        XCTAssertEqual(fix(engine.autocorrect, "Chatgpt"), "ChatGPT")
+        XCTAssertEqual(fix(engine.autocorrect, "Iphone"), "iPhone")
+        XCTAssertNil(fix(engine.autocorrect, "CHATGPT"))
+        XCTAssertNil(fix(engine.autocorrect, "ChatGpt"))
+        XCTAssertNil(fix(engine.autocorrect, "iPhone"))
+        engine.autocorrect.addsCapitals = false
+        XCTAssertNil(fix(engine.autocorrect, "chatgpt"))
+        XCTAssertNil(fix(engine.autocorrect, "Iphone"))
+        engine.autocorrect.setVocabulary(["Chatgpt"])
+        XCTAssertEqual(fix(engine.autocorrect, "chatgpt"), "Chatgpt")
+
+        engine.autocorrect.contextModel = try XCTUnwrap(TypingDecoderModel.bundled("de"))
+        XCTAssertNil(engine.autocorrect.modelSpelling(of: "iphone"), "a mismatched model must not supply spellings")
+    }
+
+    func testSentenceStartSpellingsApplyAfterSpatialCorrection() throws {
+        try useDecoder()
+        target.autocapitalizationType = .sentences
+        engine.refreshAutoCapitalization()
+        typeTaps("chatgpy")
+        XCTAssertEqual(target.text, "ChatGPT ")
+
+        let points = try "sigma".map { letter in
+            let frame = try XCTUnwrap(engine.layout.key(.character(String(letter)))).frame
+            return CGPoint(x: frame.midX, y: frame.midY)
+        }
+        engine.autocorrect.decoderTaps = points
+        XCTAssertEqual(fix(engine.autocorrect, "Figma"), "Sigma", "spelling must follow a confident decoder decision")
+    }
+
+    func testSentenceStartSpellingSurvivesDictionaryCorrection() {
+        let engine = stubbed {
+            $0.guessTable = ["iphonr": ["iPhone"]]
+        }
+        XCTAssertEqual(fix(engine, "Iphonr"), "iPhone")
+    }
+
     /// Auto-capitalization off: a name typed in lowercase stays lowercase, and a slip in one
     /// of your own names still gets its capital.
     func testSpatialAutocorrectKeepsNamesLowercaseWithAutoCapitalizationOff() throws {

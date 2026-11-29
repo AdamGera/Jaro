@@ -1,12 +1,13 @@
 """Claim one portable window and its engine for a local library."""
 
 from contextlib import contextmanager, suppress
-import errno
 import os
 import stat
 import sys
 import tempfile
 import time
+
+from desktop_owner import desktop_lock, try_desktop_lock
 
 
 MAX_STARTUP_ID = 512
@@ -109,46 +110,10 @@ class DesktopInstance:
                 self.claimed.unlink(missing_ok=True)
 
 
-def try_lock(fd):
-    if os.name == "nt":
-        import ctypes
-        from ctypes import wintypes
-        from msvcrt import get_osfhandle
-
-        lock = ctypes.WinDLL("kernel32", use_last_error=True).LockFile
-        lock.argtypes = [wintypes.HANDLE, *([wintypes.DWORD] * 4)]
-        lock.restype = wintypes.BOOL
-        if lock(get_osfhandle(fd), 0, 0, 1, 0):
-            return True
-        error = ctypes.get_last_error()
-        if error == 33:  # ERROR_LOCK_VIOLATION
-            return False
-        raise ctypes.WinError(error)
-
-    import fcntl
-
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as error:
-        if error.errno not in (errno.EACCES, errno.EAGAIN):
-            raise
-        return False
-    return True
-
-
 @contextmanager
 def claim_desktop(root):
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    folder = root / ".desktop-instance"
-    folder.mkdir(mode=0o700, exist_ok=True)
-    info = folder.lstat()
-    if (not stat.S_ISDIR(info.st_mode) or (os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077))):
-        raise OSError("Jaro could not use its private desktop instance directory.")
-    lock = os.open(folder / "lock", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    try:
-        if not stat.S_ISREG(os.fstat(lock).st_mode):
-            raise OSError("Invalid desktop instance lock.")
-        instance = DesktopInstance(folder, try_lock(lock))
+    with desktop_lock(root, create=True) as lock:
+        instance = DesktopInstance(root / ".desktop-instance", try_desktop_lock(lock))
         if instance.primary:
             with suppress(OSError):
                 instance.pid.unlink(missing_ok=True)
@@ -158,5 +123,3 @@ def claim_desktop(root):
             if instance.primary:
                 with suppress(OSError):
                     instance.pid.unlink(missing_ok=True)
-    finally:
-        os.close(lock)

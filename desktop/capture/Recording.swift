@@ -97,15 +97,30 @@ struct Timeline {
     var micEnd: Int { lastEnd[.mic] ?? 0 }
     var systemEnd: Int { lastEnd[.system] ?? 0 }
 
-    func microphoneSamples(in range: Range<Int>) -> [Float] {
+    mutating func skipLeadingSilence(through frame: Int) -> Int {
+        guard cursor == 0 else { return 0 }
+        cursor = max(0, blocks.reduce(frame) { min($0, $1.start) })
+        return cursor
+    }
+
+    func microphoneWindow(in range: Range<Int>) -> (samples: [Float], gaps: [Range<Int>]) {
         var samples = [Float](repeating: 0, count: range.count)
+        var coverage = [Range<Int>]()
         for block in blocks where block.source == .mic {
             let start = max(range.lowerBound, block.start)
             let end = min(range.upperBound, block.end)
             guard start < end else { continue }
+            coverage.append(start..<end)
             for frame in start..<end { samples[frame - range.lowerBound] += block.samples[frame - block.start] }
         }
-        return samples
+        var gaps = [Range<Int>]()
+        var coveredThrough = range.lowerBound
+        for interval in coverage.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            if coveredThrough < interval.lowerBound { gaps.append(coveredThrough..<interval.lowerBound) }
+            coveredThrough = max(coveredThrough, interval.upperBound)
+        }
+        if coveredThrough < range.upperBound { gaps.append(coveredThrough..<range.upperBound) }
+        return (samples, gaps)
     }
 
     mutating func renderWindow(through frame: Int, includeSources: Bool) -> AudioWindow {
@@ -139,40 +154,54 @@ struct DictationVoice {
     static let frameSize = Timeline.rate / 50
     static let base = 10 * frameSize
     static let cap = 30 * frameSize
+    private static let minimumQuietTail = 2 * frameSize
+    private struct Level {
+        let speech: Bool
+        let quiet: Bool
+    }
     private var floor: Double?
-    private var speech = [Bool]()
+    private var heardSpeech = false
+    private var levels = [Level]()
     private var first = 0
-    private var end: Int { first + speech.count }
+    private var end: Int { first + levels.count }
 
     mutating func observe(_ timeline: Timeline) {
         let through = min(timeline.micEnd, Timeline.limit) / Self.frameSize
         let from = max(end, (timeline.cursor + Self.frameSize - 1) / Self.frameSize, through - 150)
         guard through > from else { return }
         if from > end {
-            speech.removeAll(keepingCapacity: true)
+            levels.removeAll(keepingCapacity: true)
             first = from
         }
-        let samples = timeline.microphoneSamples(in: from * Self.frameSize..<through * Self.frameSize)
+        let start = from * Self.frameSize
+        let (samples, gaps) = timeline.microphoneWindow(in: start..<through * Self.frameSize)
         for index in stride(from: 0, to: samples.count, by: Self.frameSize) {
             let frame = samples[index..<index + Self.frameSize]
+            let span = (start + index)..<(start + index + Self.frameSize)
+            let covered = !gaps.contains { $0.overlaps(span) }
             let mean = frame.reduce(0.0) { $0 + Double($1) } / Double(frame.count)
             let energy = frame.reduce(0.0) { total, sample in
                 let centered = Double(sample) - mean
                 return total + centered * centered
             } / Double(frame.count)
+            // Gaps can be rendered as silence, but they cannot justify a shorter recording.
+            guard energy.isFinite else { levels.append(Level(speech: false, quiet: false)); continue }
             let level = 10 * log10(max(1e-18, energy))
             let noise = max(-90, min(level, (floor ?? level) + 0.06))
-            floor = noise
-            speech.append(level > max(-55, noise + 12))
+            if covered { floor = noise }
+            let speech = level > max(-55, noise + 12)
+            heardSpeech = heardSpeech || (covered && speech)
+            levels.append(Level(speech: speech, quiet: covered && level <= max(-70, noise + 4)))
         }
-        if speech.count > 150 {
-            let overflow = speech.count - 150
-            speech.removeFirst(overflow)
+        if levels.count > 150 {
+            let overflow = levels.count - 150
+            levels.removeFirst(overflow)
             first += overflow
         }
     }
 
     func cutoff(after release: Int, through captured: Int) -> Int? {
+        if let early = quietCutoff(after: release) { return early }
         let base = release + Self.base
         let cap = release + Self.cap
         guard captured >= base else { return nil }
@@ -198,8 +227,24 @@ struct DictationVoice {
         return captured >= cap ? cap : nil
     }
 
+    private func quietCutoff(after release: Int) -> Int? {
+        let index = release / Self.frameSize
+        guard heardSpeech, index >= first, index < end else { return nil }
+        // The release frame may straddle the key-up. Only count complete frames before it.
+        let quietBefore = (max(first, index - 10)..<index).reversed()
+            .prefix { levels[$0 - first].quiet }.count
+        guard quietBefore >= 3 else { return nil }
+        let cutoff = release + max(Self.minimumQuietTail, Self.base - quietBefore * Self.frameSize)
+        let last = cutoff / Self.frameSize
+        guard last < end else { return nil }
+        // If the callback already delivered later samples within the normal grace period,
+        // preserve any renewed speech or ambiguous sound we have heard there as well.
+        let observed = min(end, (release + Self.base) / Self.frameSize + 1)
+        return (index..<observed).allSatisfy { levels[$0 - first].quiet } ? cutoff : nil
+    }
+
     private func isSpeech(_ index: Int) -> Bool {
-        (first..<end).contains(index) && speech[index - first]
+        (first..<end).contains(index) && levels[index - first].speech
     }
 }
 
@@ -235,6 +280,15 @@ final class WaveSink {
         guard !samples.isEmpty else { return }
         try samples.withUnsafeBytes { try file.write(contentsOf: $0) }
         frames += samples.count
+        if frames - lastHeader >= Timeline.rate { try checkpoint() }
+    }
+
+    func appendSilence(_ count: Int) throws {
+        guard count > 0 else { return }
+        let end = UInt64(44 + (frames + count) * 2)
+        try file.truncate(atOffset: end)
+        try file.seek(toOffset: end)
+        frames += count
         if frames - lastHeader >= Timeline.rate { try checkpoint() }
     }
 

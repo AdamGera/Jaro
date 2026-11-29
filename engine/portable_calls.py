@@ -1,6 +1,7 @@
 """Offer or record recognized microphone activity on the portable desktop."""
 
 import asyncio
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from hashlib import sha256
 import json
@@ -115,7 +116,6 @@ class DetectedRecording:
     missing: float | None = None
     stop_at: float | None = None
     keep: bool = False
-    finishing: bool = False
     changed_room: str = ""
     changed_since: float = 0
     kept_room: str = ""
@@ -125,6 +125,30 @@ class DetectedRecording:
     @property
     def name(self):
         return self.title or recording_label(self.call)
+
+
+def meeting_capture_phase(state):
+    if capture := getattr(state, "portable_meeting_stopping", None):
+        return "stopping", capture
+    if capture := getattr(state, "portable_meeting_starting", None):
+        return "starting", capture
+    capture = state.portable_recording
+    if capture and getattr(capture, "meeting", False):
+        return "recording", capture
+    return "idle", None
+
+
+@contextmanager
+def stopping_meeting(state, capture):
+    owns_stop = (capture is not None and getattr(capture, "meeting", False)
+                 and getattr(state, "portable_meeting_stopping", None) is None)
+    if owns_stop:
+        state.portable_meeting_stopping = capture
+    try:
+        yield
+    finally:
+        if owns_stop:
+            state.portable_meeting_stopping = None
 
 
 class CallWatcher:
@@ -296,13 +320,18 @@ class CallWatcher:
         recording = self.active
         active = None
         if recording:
+            saving = self.is_stopping(recording)
             active = {
                 "id": str(recording.id), "name": recording.name, "automatic": recording.automatic,
-                "elapsed": max(0, int(self.clock() - recording.started)), "saving": recording.finishing,
+                "elapsed": max(0, int(self.clock() - recording.started)), "saving": saving,
                 "stopSeconds": max(1, round(recording.stop_at - self.clock())) if recording.stop_at is not None else None,
                 "roomChanged": recording.ending_reason == "page",
                 "sampleRate": SAMPLE_RATE, "languages": recording.languages,
             }
+            capture = getattr(self.state, "portable_recording", None)
+            if not saving and getattr(capture, "key", None) == recording.id:
+                if unavailable := getattr(capture, "unavailable", None):
+                    active["missingAudio"] = ",".join(sorted(unavailable))
         offer = self.visible_offer()
         sources = [app for app in (*APPS, *WEB_PROVIDERS)
                    if app.binaries or self.browser_pages or app.key in self.recent_sources or app.key in self.preferences["policies"]]
@@ -317,6 +346,10 @@ class CallWatcher:
                            "canAlwaysRecord": not app.browser and app.key not in CONFIRMATION_ONLY_SITES,
                            "lastSeen": self.recent_sources.get(app.key)} for app in sources],
         }
+
+    def is_stopping(self, recording):
+        phase, capture = meeting_capture_phase(self.state)
+        return phase == "stopping" and capture.key == recording.id
 
     async def answer(self, token, action, languages):
         async with self.transition:
@@ -376,21 +409,33 @@ class CallWatcher:
         return key
 
     async def stop(self, key, *, monitoring=False):
+        phase, capture = meeting_capture_phase(self.state)
+        if phase == "stopping" and capture.key == key:
+            return
         async with self.transition:
             await self._finish_active(key, monitoring=monitoring)
 
     async def stop_requested(self):
-        async with self.transition:
-            capture = self.state.portable_recording
-            if not capture or not capture.meeting:
-                return None
-            key = capture.key
-            if self.active and self.active.id == key:
-                await self._finish_active(key)
-            else:
-                await self.finish(key)
-                self.completed = str(key)
-            return key
+        phase, target = meeting_capture_phase(self.state)
+        if phase == "stopping":
+            return None
+        with stopping_meeting(self.state, target):
+            async with self.transition:
+                if phase == "starting":
+                    # A workspace start can run without the call watcher lock.
+                    async with self.state.portable_recording_lock:
+                        pass
+                capture = self.state.portable_recording
+                if not capture or not capture.meeting or (target is not None and target is not capture):
+                    return None
+                key = capture.key
+                if self.active and self.active.id == key:
+                    await self._finish_active(key)
+                else:
+                    with stopping_meeting(self.state, capture):
+                        await self.finish(key)
+                    self.completed = str(key)
+                return key
 
     async def _finish_active(self, key, *, monitoring=False):
         current = self.active
@@ -400,9 +445,9 @@ class CallWatcher:
         call_ended = monitoring and current.stop_at is not None and self.clock() >= current.stop_at
         if monitoring and capture and not capture.worker.done() and not call_ended:
             return
-        current.finishing = True
         try:
-            await self.finish(key)
+            with stopping_meeting(self.state, capture if getattr(capture, "key", None) == key else None):
+                await self.finish(key)
         except (HTTPException, OSError):
             self.message = "Could not save the meeting. Open Home to recover the recorded audio."
             raise

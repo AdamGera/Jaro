@@ -398,13 +398,13 @@ nonisolated struct KeyboardHeldDictation: Codable, Equatable, Sendable {
         case expired
     }
 
-    /// `document` is the field the keyboard is in now. A field either side couldn't name
-    /// counts as the same one, as Jaro's own results go into whichever field is open.
+    /// `document` is the field the keyboard is in now. UIKit may not have named it yet
+    /// during a focus change. Require a confirmed match before inserting a held result.
     func delivery(in document: UUID?, at now: TimeInterval) -> Delivery {
         let age = now - finishedAt
         guard age < KeyboardSnapshot.resultOfferWindow else { return .expired }
-        let sameField = self.document == nil || document == nil || self.document == document
-        return sameField && age < Self.insertWindow ? .insert : .offer
+        guard let original = self.document, original == document, age < Self.insertWindow else { return .offer }
+        return .insert
     }
 }
 

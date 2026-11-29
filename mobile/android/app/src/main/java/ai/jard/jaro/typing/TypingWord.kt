@@ -91,12 +91,12 @@ internal class TypingWord(val decoder: SpatialDecoder, val spatial: Boolean) {
     /** Up to three words for the strip between words (iOS #2125): at a sentence's start three common
      * first words, after a comma or other mid-sentence mark words that start a clause, after a word
      * the likeliest next words from the word pairs with the language's commonest words filling the
-     * rest; nothing after a handle, path, number or a second space, or before a space is typed.
+     * rest; nothing after a handle, path, number or a second space.
      * `before` is the text before the cursor; a bare word counts as one just finished. Capitalised
      * as shift would be, by default at a sentence's start. */
     fun predictions(before: String, capitalize: Boolean? = null): List<String> {
         if (standIn) return emptyList()
-        val text = if (before.lastOrNull()?.let { it.isLetter() || it == '\'' || it == '\u2019' } == true) "$before " else before
+        val text = if (endsBareWord(before)) "$before " else before
         val words = when {
             startsSentence(text) -> sentenceStarters[model.language]
             !text.last().isWhitespace() -> return emptyList()
@@ -114,7 +114,8 @@ internal class TypingWord(val decoder: SpatialDecoder, val spatial: Boolean) {
         val upper = addsCapitals && (capitalize ?: startsSentence(text))
         val out = ArrayList<String>(3)
         for (w in words) {
-            val shown = if (upper) w.replaceFirstChar { it.uppercase() } else if (addsCapitals) displayed(w) else w.lowercase()
+            val shown = if (upper) model.spellings?.of(w) ?: w.replaceFirstChar { it.uppercase() }
+                else if (addsCapitals) displayed(w) else w.lowercase()
             if (out.none { it.equals(shown, ignoreCase = true) }) out.add(shown)
             if (out.size == 3) break
         }
@@ -174,7 +175,8 @@ internal class TypingWord(val decoder: SpatialDecoder, val spatial: Boolean) {
     }
 
     // A candidate cased as the word was typed, with the capital the strip shows for names.
-    private fun shown(word: String) = matchCase(token, if (token.firstOrNull()?.isUpperCase() == true) word else displayed(word))
+    private fun shown(word: String) = model.spellings?.of(word)
+        ?: matchCase(token, if (token.firstOrNull()?.isUpperCase() == true) word else displayed(word))
     fun letter(text: String, x: Double, y: Double, grid: KeyGrid) {
         token += text; decision = null
         if (spatial && !literalOnly && taps.size < MAX_LENGTH) taps.add(decoder.score(grid, x, y))
@@ -241,7 +243,9 @@ internal class TypingWord(val decoder: SpatialDecoder, val spatial: Boolean) {
     fun textReplacement(before: String): Correction? = decoder.personal?.replacement(before)
     // A capitalised word of yours that is also an ordinary lowercase word ("Will", "Bill") stays
     // lowercase when typed so, as iOS's withoutStrayCapital.
-    private fun ordinary(word: String) = word.lowercase().let { model.index(it) >= 0 && (model.capitals?.percent(it) ?: -1) < 95 }
+    private fun ordinary(word: String) = word.lowercase().let {
+        model.index(it) >= 0 && (model.capitals?.percent(it) ?: -1) < 95 && model.spellings?.of(it) == null
+    }
     private fun yours(word: String): String =
         if (token.firstOrNull()?.isUpperCase() != true && word.drop(1).none { it.isUpperCase() } && ordinary(word)) word.lowercase()
         else matchCase(token, word)
@@ -279,12 +283,23 @@ internal class TypingWord(val decoder: SpatialDecoder, val spatial: Boolean) {
         }
         if (allCaps || !spatial) return null
         // A name, day or place typed in lowercase takes its capital ("mary" -> "Mary"), and so does a
-        // German noun ("haus" -> "Haus"), as the capitals list beside the model says.
-        val fix = decision().replace?.let { if (decoder.personal?.owns(it) == true) yours(it) else cased(it) } ?: return capitalised(token)
+        // German noun ("haus" -> "Haus"), as the capitals list beside the model says, and a word with a
+        // spelling of its own takes it ("github" -> "GitHub").
+        val reading = decision().replace
+        if (reading == null) {
+            if (token == lower || (addsCapitals && sentenceStart)) {
+                model.spellings?.of(lower)?.let { return it.takeUnless { it == token } }
+            }
+            return capitalised(token)
+        }
+        if (decoder.personal?.owns(reading) == true) return yours(reading)
+        model.spellings?.of(reading)?.let { return if (addsCapitals) it else cased(reading) }
+        val fix = cased(reading)
         // A missed space after English "i" ("iwant") gives "I want", as "i" alone does.
         if (model.language == "en" && ' ' in fix) return fix.split(' ').joinToString(" ") { if (it == "i") "I" else it }
-        // German's model is lowercase: a noun it corrects to takes its capital ("hsus" -> "Haus").
-        return if (model.language == "de" && ' ' !in fix) capitalised(fix) ?: fix else fix
+        // The German and English models are lowercase: a name or German noun they correct to takes its
+        // capital ("mray" -> "Mary", "hsus" -> "Haus"), a word with a spelling its spelling.
+        return if ((model.language == "de" || model.language == "en") && ' ' !in reading) capitalised(reading) ?: fix else fix
     }
 
     /** A swiped reading ([SwipeReader]'s: the model's lowercase spelling, a contraction such as "I'm", or your own
@@ -292,29 +307,37 @@ internal class TypingWord(val decoder: SpatialDecoder, val spatial: Boolean) {
      * contractions, names the books nearly always capitalise and German nouns take their capital (as the tap decoder
      * gives them), your own words keep your spelling unless that is an ordinary word with a stray capital ("Will").
      * With Auto-capitalisation off, no capital you didn't type, your own spellings aside. */
-    fun swiped(reading: String, previous: String?): String {
+    fun swiped(reading: String, previous: String?, capital: Boolean = false): String {
+        fun starting(text: String) = if (capital) text.replaceFirstChar { it.uppercase() } else text
         val own = decoder.personal?.owns(reading) == true
-        if (!addsCapitals) return if (own) reading else reading.lowercase()
-        if (own) return if (reading.drop(1).none { it.isUpperCase() } && ordinary(reading)) reading.lowercase() else reading
+        if (own) return if (addsCapitals && reading.drop(1).none { it.isUpperCase() } && ordinary(reading)) {
+            starting(reading.lowercase())
+        } else reading
         val lower = reading.lowercase()
+        if (!addsCapitals) return starting(lower)
         if (model.language == "en" && (lower == "i" || lower.startsWith("i'"))) return "I" + lower.drop(1)
-        if (lower.length < 2) return lower
-        val share = model.capitals?.percent(lower) ?: return lower
-        val capital = share >= 95 || (model.language == "de" && share >= 50 && previous in germanDeterminers)
+        if (lower.length < 2) return starting(lower)
+        model.spellings?.of(lower)?.let { return it }
+        val share = model.capitals?.percent(lower) ?: return starting(lower)
+        val nounCapital = share >= 95 || (model.language == "de" && share >= 50 && previous in germanDeterminers)
         val first = lower.first().uppercase()
-        return if (capital && first.length == 1) first + lower.drop(1) else lower
+        return if (nounCapital && first.length == 1) first + lower.drop(1) else starting(lower)
     }
 
     private fun capitalisedName(word: String): String? {
-        if (word.length < 2 || word != word.lowercase() || (model.capitals?.percent(word) ?: -1) < 95) return null
+        if (word.length < 2 || word != word.lowercase()) return null
+        model.spellings?.of(word)?.let { return it }
+        if ((model.capitals?.percent(word) ?: -1) < 95) return null
         val first = word.first().uppercase()
         return if (first.length == 1) first + word.drop(1) else null
     }
 
     // `word` with its capital when it is all lowercase and the books nearly always write it with one
-    // (95%), or, in German, half the time after an article or determiner ("das leben"); else null.
+    // (95%), or, in German, half the time after an article or determiner ("das leben"); its own spelling
+    // when it has one ("chatgpt" -> "ChatGPT"); else null.
     private fun capitalised(word: String): String? {
         if (word.length < 2 || word != word.lowercase()) return null
+        model.spellings?.of(word)?.let { return it }
         val share = model.capitals?.percent(word) ?: return null
         if (share < 95 && !(model.language == "de" && share >= 50 && previousText in germanDeterminers)) return null
         val first = word.first().uppercase()
@@ -373,7 +396,7 @@ internal class TypingWord(val decoder: SpatialDecoder, val spatial: Boolean) {
         return if (addsCapitals || text.first().isUpperCase()) choice else choice.lowercase().takeIf { it != key }
     }
 
-    private fun knows(spelling: String) = lookup(spelling.lowercase()).let {
+    fun knows(spelling: String) = lookup(spelling.lowercase()).let {
         model.index(it) >= 0 || model.known(it) || it in shorthand || (decoder.personal?.index(it) ?: -1) >= 0
     }
 
@@ -479,5 +502,6 @@ internal class TypingWord(val decoder: SpatialDecoder, val spatial: Boolean) {
             "it" to setOf("c", "d", "l", "m", "n", "s", "t", "v", "un", "all", "dall", "dell", "nell", "sull", "coll",
                 "quest", "quell", "bell", "sant", "tutt", "nessun", "buon"))
         fun boundary(c: Char?) = c == null || c.isWhitespace() || c in "([{“‘\",;!?"
+        fun endsBareWord(before: String) = before.lastOrNull()?.let { it.isLetter() || it == '\'' || it == '\u2019' } == true
     }
 }

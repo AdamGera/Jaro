@@ -6,13 +6,15 @@
 
 enum {
     HOLD_MS = 180, DOUBLE_TAP_MS = 350, KEY_POLL_MS = 20, PASTE_PICKER_HOLD_MS = 200,
-    WATCHDOG_MS = 1000, HOOK_SILENCE_MS = 3000, MAX_REARM_MS = 60000
+    WATCHDOG_MS = 1000, HOOK_SILENCE_MS = 3000, MAX_REARM_MS = 60000, FOREGROUND_REARM_MS = 1500
 };
 enum {
     EVENT_START = WM_APP + 1, EVENT_FINISH, EVENT_CANCEL, EVENT_ESCAPE,
     EVENT_RECOVERY_TARGET, EVENT_PASTE_FOCUS_LOST, EVENT_RESET, EVENT_ACTIVITY, EVENT_START_RAW,
-    EVENT_COMMAND_TARGET, EVENT_PICKER_ROWS, EVENT_PICKER_KEY
+    EVENT_COMMAND_TARGET, EVENT_PICKER_ROWS, EVENT_PICKER_KEY,
+    EVENT_RECORD_MOUSE, EVENT_CANCEL_MOUSE, EVENT_RECORDED_MOUSE
 };
+enum { MOUSE_CANCELLED, MOUSE_FOCUS_LOST, MOUSE_OUTSIDE, MOUSE_MODIFIERS, MOUSE_BUSY };
 typedef enum { HOLD, TAP, HOLD_DOUBLE, DOUBLE_TAP } ShortcutMode;
 typedef struct {
     WORD key;
@@ -39,6 +41,20 @@ static DWORD pressed_at, last_tap;
 static volatile LONG *activity;
 static bool activity_pending;
 static DWORD last_hook_event, last_rearm, rearm_delay = HOOK_SILENCE_MS;
+static HHOOK keyboard_listener, mouse_listener;
+static HWND foreground_rearm_window;
+static DWORD foreground_rearm_at;
+static const WORD mouse_keys[] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
+static bool mouse_only;
+static WORD mouse_release_to_skip;
+static struct {
+    DWORD sequence, modifiers;
+    HWND window;
+    WORD button;
+    bool armed, right_alt;
+} mouse_record;
+
+static bool install_input_hooks(HHOOK *keyboard, HHOOK *mouse);
 
 typedef struct {
     DictationTarget target;
@@ -112,6 +128,46 @@ static DWORD chord_modifiers(DWORD released) {
     if (modifier_held(released, VK_LSHIFT, VK_RSHIFT)) actual |= MOD_SHIFT;
     if (modifier_held(released, VK_LWIN, VK_RWIN)) actual |= MOD_WIN;
     return actual;
+}
+
+static void report_mouse_shortcut(DWORD sequence, WORD button, DWORD detail) {
+    PostThreadMessageW(monitor_thread, EVENT_RECORDED_MOUSE, sequence, MAKELPARAM(button, detail));
+}
+
+static void finish_mouse_recording(WORD button, DWORD detail) {
+    DWORD sequence = mouse_record.sequence;
+    if (mouse_record.button) mouse_release_to_skip = mouse_record.button;
+    memset(&mouse_record, 0, sizeof(mouse_record));
+    report_mouse_shortcut(sequence, button, detail);
+}
+
+static void begin_mouse_recording(DWORD sequence, DWORD pid) {
+    HWND window = GetForegroundWindow();
+    DWORD actual = 0;
+    if (window) GetWindowThreadProcessId(window, &actual);
+    if (mouse_record.sequence || held || recording) {
+        report_mouse_shortcut(sequence, 0, MOUSE_BUSY);
+    } else if (!pid || actual != pid) {
+        report_mouse_shortcut(sequence, 0, MOUSE_FOCUS_LOST);
+    } else {
+        mouse_record.sequence = sequence;
+        mouse_record.window = window;
+        tap_armed = false;
+    }
+}
+
+static void poll_mouse_recording(void) {
+    if (!mouse_record.sequence) return;
+    if (GetForegroundWindow() != mouse_record.window) {
+        finish_mouse_recording(0, MOUSE_FOCUS_LOST);
+        return;
+    }
+    if (!mouse_record.armed) {
+        // The click that opened the recorder and other held buttons must be released first.
+        for (size_t i = 0; i < sizeof(mouse_keys) / sizeof(*mouse_keys); ++i)
+            if (key_down(mouse_keys[i])) return;
+        mouse_record.armed = true;
+    }
 }
 
 static bool chord_modifiers_match(const ShortcutTrigger *trigger, DWORD released) {
@@ -226,11 +282,11 @@ static bool mask_menu_release(const KBDLLHOOKSTRUCT *key) {
     return SendInput(3, keys, sizeof(INPUT)) == 3;
 }
 
-static bool custom_chord(const KBDLLHOOKSTRUCT *key, bool down) {
+static bool custom_button(WORD key, bool down) {
     ShortcutTrigger *matched = NULL;
     for (size_t i = 0; i < sizeof(triggers) / sizeof(*triggers); ++i) {
         ShortcutTrigger *trigger = &triggers[i];
-        if (!trigger->key || trigger->key == VK_LMENU || key->vkCode != trigger->key) continue;
+        if (!trigger->key || trigger->key == VK_LMENU || key != trigger->key) continue;
         if (trigger->owned || (down && !trigger->down && chord_modifiers_match(trigger, 0))) matched = trigger;
         trigger->down = down;
     }
@@ -261,6 +317,11 @@ static bool custom_chord(const KBDLLHOOKSTRUCT *key, bool down) {
         }
         return true;
     }
+    return false;
+}
+
+static bool custom_chord(const KBDLLHOOKSTRUCT *key, bool down) {
+    if (custom_button((WORD)key->vkCode, down)) return true;
     if (!down && modifier_key(key->vkCode) && held && gesture_trigger->key != VK_LMENU
         && !chord_modifiers_match(gesture_trigger, key->vkCode)) {
         release_shortcut(GetTickCount());
@@ -307,6 +368,11 @@ static LRESULT CALLBACK keyboard_hook(int code, WPARAM event, LPARAM payload) {
     rearm_delay = HOOK_SILENCE_MS;
     const KBDLLHOOKSTRUCT *key = (const KBDLLHOOKSTRUCT *)payload;
     bool down = event == WM_KEYDOWN || event == WM_SYSKEYDOWN;
+    if (mouse_record.sequence || mouse_only) {
+        if (mouse_record.sequence && down && key->vkCode == VK_ESCAPE && !(key->flags & LLKHF_INJECTED))
+            finish_mouse_recording(0, MOUSE_CANCELLED);
+        return CallNextHookEx(NULL, code, event, payload);
+    }
     if (key->flags & LLKHF_INJECTED) {
         if (down && !modifier_key(key->vkCode) && key->dwExtraInfo != JARO_DICTATION_INPUT) {
             input_activity();
@@ -370,17 +436,68 @@ static LRESULT CALLBACK keyboard_hook(int code, WPARAM event, LPARAM payload) {
     return CallNextHookEx(NULL, code, event, payload);
 }
 
+static WORD mouse_button(WPARAM event, DWORD data) {
+    switch (event) {
+        case WM_LBUTTONDOWN: case WM_LBUTTONUP: return VK_LBUTTON;
+        case WM_RBUTTONDOWN: case WM_RBUTTONUP: return VK_RBUTTON;
+        case WM_MBUTTONDOWN: case WM_MBUTTONUP: return VK_MBUTTON;
+        case WM_XBUTTONDOWN: case WM_XBUTTONUP:
+            if (HIWORD(data) == XBUTTON1) return VK_XBUTTON1;
+            if (HIWORD(data) == XBUTTON2) return VK_XBUTTON2;
+    }
+    return 0;
+}
+
+static bool record_mouse_button(WORD key, bool down, POINT point) {
+    if (GetForegroundWindow() != mouse_record.window) {
+        finish_mouse_recording(0, MOUSE_FOCUS_LOST);
+        return false;
+    }
+    if (!mouse_record.armed) return false;
+    if (mouse_record.button) {
+        if (key != mouse_record.button) return false;
+        if (!down) {
+            DWORD detail = mouse_record.modifiers;
+            bool right_alt = mouse_record.right_alt;
+            mouse_record.button = 0;
+            finish_mouse_recording(right_alt ? 0 : key, right_alt ? MOUSE_MODIFIERS : detail);
+        }
+        return true;
+    }
+    if (!down) return false;
+    if (GetAncestor(WindowFromPoint(point), GA_ROOT) != mouse_record.window) {
+        finish_mouse_recording(0, MOUSE_OUTSIDE);
+        return false;
+    }
+    mouse_record.button = key;
+    mouse_record.modifiers = chord_modifiers(0);
+    mouse_record.right_alt = key_down(VK_RMENU);
+    return true;
+}
+
 static LRESULT CALLBACK mouse_hook(int code, WPARAM event, LPARAM payload) {
     if (code == HC_ACTION) {
         last_hook_event = GetTickCount();
-        if (event == WM_LBUTTONDOWN || event == WM_RBUTTONDOWN
-            || event == WM_MBUTTONDOWN || event == WM_XBUTTONDOWN) {
-            const MSLLHOOKSTRUCT *mouse = (const MSLLHOOKSTRUCT *)payload;
-            if (active_picker && paste_picker_contains(mouse->pt))
-                return CallNextHookEx(NULL, code, event, payload);
-            input_activity();
-            lose_recovery_focus();
-            interrupt_hold();
+        const MSLLHOOKSTRUCT *mouse = (const MSLLHOOKSTRUCT *)payload;
+        WORD key = mouse_button(event, mouse->mouseData);
+        bool down = event == WM_LBUTTONDOWN || event == WM_RBUTTONDOWN
+            || event == WM_MBUTTONDOWN || event == WM_XBUTTONDOWN;
+        if (key && key == mouse_release_to_skip && !(mouse->flags & LLMHF_INJECTED)) {
+            mouse_release_to_skip = 0;
+            if (!down) return 1;
+        }
+        if (mouse_record.sequence || mouse_only) {
+            if (mouse_record.sequence && key && !(mouse->flags & LLMHF_INJECTED)
+                && record_mouse_button(key, down, mouse->pt)) return 1;
+            return CallNextHookEx(NULL, code, event, payload);
+        }
+        if (key && !(down && active_picker && paste_picker_contains(mouse->pt))) {
+            if (down) lose_recovery_focus();
+            if (!(mouse->flags & LLMHF_INJECTED) && custom_button(key, down)) return 1;
+            if (down) {
+                input_activity();
+                interrupt_hold();
+            }
         }
     }
     return CallNextHookEx(NULL, code, event, payload);
@@ -407,6 +524,14 @@ static bool focus_object_changed(FocusWatch *watch, HWND window, LONG object, LO
 static void CALLBACK focus_event(HWINEVENTHOOK hook, DWORD event, HWND window, LONG object,
                                  LONG child, DWORD thread, DWORD occurred) {
     (void)hook; (void)thread;
+    if (event == EVENT_SYSTEM_FOREGROUND && keyboard_listener && mouse_listener
+        && window && window == GetForegroundWindow()) {
+        // A newly foregrounded app can interrupt hook delivery. Keep gesture state
+        // through the swap, and retry once for apps that register input after showing.
+        install_input_hooks(&keyboard_listener, &mouse_listener);
+        foreground_rearm_window = window;
+        foreground_rearm_at = GetTickCount();
+    }
     if (!dictation_focus.target.window && !recovery_focus.target.window) return;
     DictationTarget current = active_target();
     bool changed = focus_event_changed(&dictation_focus, current, occurred);
@@ -554,14 +679,17 @@ static DWORD WINAPI wait_for_stop(void *context) {
             if (!rows) break;
             free_paste_picker(InterlockedExchangePointer(&pending_picker_rows, rows));
             if (!PostThreadMessageW(monitor_thread, EVENT_PICKER_ROWS, 0, 0)) break;
-        } else if (byte == 'f' || byte == 'p') {
-            DWORD request, offset = 0;
-            while (offset < sizeof(request)) {
-                if (!ReadFile((HANDLE)context, (char *)&request + offset, sizeof(request) - offset, &received, NULL)
+        } else if (byte == 'f' || byte == 'p' || byte == 'm' || byte == 'b') {
+            DWORD request[2], offset = 0;
+            DWORD length = byte == 'm' ? sizeof(request) : sizeof(request[0]);
+            while (offset < length) {
+                if (!ReadFile((HANDLE)context, (char *)request + offset, length - offset, &received, NULL)
                     || !received) goto closed;
                 offset += received;
             }
-            PostThreadMessageW(monitor_thread, EVENT_COMMAND_TARGET, request, byte == 'p');
+            if (byte == 'm') PostThreadMessageW(monitor_thread, EVENT_RECORD_MOUSE, request[0], request[1]);
+            else if (byte == 'b') PostThreadMessageW(monitor_thread, EVENT_CANCEL_MOUSE, request[0], 0);
+            else PostThreadMessageW(monitor_thread, EVENT_COMMAND_TARGET, request[0], byte == 'p');
         }
         else break;
     }
@@ -584,6 +712,13 @@ static bool install_input_hooks(HHOOK *keyboard, HHOOK *mouse) {
     *keyboard = new_keyboard;
     *mouse = new_mouse;
     return true;
+}
+
+static void check_foreground_rearm(DWORD now) {
+    if (!foreground_rearm_window || now - foreground_rearm_at < FOREGROUND_REARM_MS) return;
+    HWND window = foreground_rearm_window;
+    foreground_rearm_window = NULL;
+    if (window == GetForegroundWindow()) install_input_hooks(&keyboard_listener, &mouse_listener);
 }
 
 static bool should_rearm(DWORD now, DWORD session_input) {
@@ -620,8 +755,7 @@ static int monitor(void) {
     monitor_thread = GetCurrentThreadId();
     MSG message;
     PeekMessageW(&message, NULL, 0, 0, PM_NOREMOVE);
-    HHOOK keyboard = NULL, mouse = NULL;
-    install_input_hooks(&keyboard, &mouse);
+    install_input_hooks(&keyboard_listener, &mouse_listener);
     DWORD last_watchdog = last_hook_event = GetTickCount();
     HWINEVENTHOOK focus = SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, NULL, focus_event,
                                          0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
@@ -632,22 +766,33 @@ static int monitor(void) {
     int result = 1;
     for (size_t i = 0; i < sizeof(triggers) / sizeof(*triggers); ++i)
         if (triggers[i].key && triggers[i].key != VK_LMENU) triggers[i].down = key_down(triggers[i].key);
-    if (keyboard && mouse && focus && foreground && timer && control) {
+    if (keyboard_listener && mouse_listener && focus && foreground && timer && control) {
         emit("ready");
         BOOL status;
         while ((status = GetMessageW(&message, NULL, 0, 0)) > 0) {
             if (message.message == WM_TIMER) {
-                poll_gesture();
+                poll_mouse_recording();
+                if (!mouse_record.sequence && !mouse_only) poll_gesture();
                 DWORD now = GetTickCount();
+                check_foreground_rearm(now);
                 if (now - last_watchdog >= WATCHDOG_MS) {
                     last_watchdog = now;
-                    check_input_hooks(&keyboard, &mouse, now);
+                    check_input_hooks(&keyboard_listener, &mouse_listener, now);
                 }
             }
             else if (message.message == EVENT_START || message.message == EVENT_START_RAW)
                 announce_start(message.wParam, message.lParam, message.message == EVENT_START_RAW);
             else if (message.message == EVENT_COMMAND_TARGET)
                 command_target((DWORD)message.wParam, message.lParam != 0);
+            else if (message.message == EVENT_RECORD_MOUSE)
+                begin_mouse_recording((DWORD)message.wParam, (DWORD)message.lParam);
+            else if (message.message == EVENT_CANCEL_MOUSE && mouse_record.sequence == (DWORD)message.wParam)
+                finish_mouse_recording(0, MOUSE_CANCELLED);
+            else if (message.message == EVENT_RECORDED_MOUSE) {
+                printf("mouse-shortcut %lu %u %u\n", (unsigned long)message.wParam,
+                       (unsigned)LOWORD(message.lParam), (unsigned)HIWORD(message.lParam));
+                fflush(stdout);
+            }
             else if (message.message == EVENT_FINISH) emit("finish");
             else if (message.message == EVENT_CANCEL) emit("cancel");
             else if (message.message == EVENT_ESCAPE) emit("escape");
@@ -685,10 +830,10 @@ static int monitor(void) {
         }
         result = status < 0;
     }
-    if (keyboard) UnhookWindowsHookEx(keyboard);
-    if (mouse) UnhookWindowsHookEx(mouse);
     if (focus) UnhookWinEvent(focus);
     if (foreground) UnhookWinEvent(foreground);
+    if (keyboard_listener) UnhookWindowsHookEx(keyboard_listener);
+    if (mouse_listener) UnhookWindowsHookEx(mouse_listener);
     if (timer) KillTimer(NULL, timer);
     close_paste_picker();
     if (control) {
@@ -707,10 +852,12 @@ static bool argument_number(const char *argument, unsigned long long *value) {
 
 static bool read_trigger(ShortcutTrigger *trigger, const char *key_arg, const char *modifiers_arg) {
     unsigned long long key, flags;
-    if (!argument_number(key_arg, &key) || !argument_number(modifiers_arg, &flags) ||
-        key < VK_BACK || key > VK_F24 || modifier_key((DWORD)key) ||
+    if (!argument_number(key_arg, &key) || !argument_number(modifiers_arg, &flags)) return false;
+    bool mouse = key == VK_LBUTTON || key == VK_RBUTTON || key == VK_MBUTTON
+        || key == VK_XBUTTON1 || key == VK_XBUTTON2;
+    if ((!mouse && (key < VK_BACK || key > VK_F24 || modifier_key((DWORD)key))) ||
         flags & ~(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN) ||
-        (!flags && (key < VK_F1 || key > VK_F24)) ||
+        (!flags && (mouse ? key == VK_LBUTTON : key != VK_CAPITAL && key < VK_F1)) ||
         (key == 'V' && flags == (MOD_CONTROL | MOD_ALT))) return false;
     *trigger = (ShortcutTrigger){.key = (WORD)key, .modifiers = (DWORD)flags};
     return true;
@@ -757,6 +904,10 @@ bool dictation_activity_name(const char *token, char name[64]) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "record-mouse")) {
+        mouse_only = true;
+        return monitor();
+    }
     if (argc == 4 && !strcmp(argv[1], "annotate")) {
         unsigned long long key, flags;
         if (!argument_number(argv[2], &key) || !argument_number(argv[3], &flags) ||

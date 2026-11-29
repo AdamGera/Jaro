@@ -14,6 +14,7 @@ import { TranscriptFind } from "./transcript-find"
 import { LiveTranscriptScroll } from "./live-transcript-scroll"
 import { normalizeTranscriptSegments } from "./transcript-turns"
 import { desktopBridge } from "@/desktop"
+import { copySavedAnnotation } from "@/desktop-annotation"
 import { SessionImages } from "./session-images"
 import { Button } from "./ui/button"
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "./ui/tabs"
@@ -143,15 +144,14 @@ function AnnotationPanel({ id, annotation, movie, movieName, videoExpired, unava
   }
 
   async function shareAnnotation(action: "copyAnnotation" | "pasteAnnotation") {
-    if (!native) return
     setError("")
     setShareStatus("")
     setBusy(true)
     try {
       if (action === "copyAnnotation") {
-        const { includedImage } = await native.request(action, { id })
+        const { includedImage } = await copySavedAnnotation(id, native)
         setShareStatus(includedImage ? "Copied context and contact sheet for rich-text paste." : "Copied annotation context.")
-      } else {
+      } else if (native) {
         const { destination } = await native.request(action, { id })
         setShareStatus(`Sent annotation to ${destination}.`)
       }
@@ -209,11 +209,11 @@ function AnnotationPanel({ id, annotation, movie, movieName, videoExpired, unava
       ? "The narration audio moved to Trash. The transcript and strokes are still available."
       : "The video moved to Trash. Narration and annotation details are still available.")}</p>}
     {unavailable && <p role="status" className="annotation-interruption">{t("Reconnect the Annotations folder to play or export the recording and images.")}</p>}
-    {!!annotation.frames.length && movie && <div className="annotation-frame-links" aria-label="Contact sheet timestamps" role="group">
+    {!!annotation.frames.length && movie && <div className="annotation-frame-links" aria-label={t("Contact sheet timestamps")} role="group">
       {annotation.frames.map(position => {
         const time = annotationTime(position)
         return <Button key={position} type="button" size="sm" variant="outline" disabled={!canSeek}
-          aria-label={`Jump to ${time}`} onClick={() => { if (video.current) video.current.currentTime = position }}>
+          aria-label={t("Jump to {time}", { time })} onClick={() => { if (video.current) video.current.currentTime = position }}>
           {time}
         </Button>
       })}
@@ -222,10 +222,9 @@ function AnnotationPanel({ id, annotation, movie, movieName, videoExpired, unava
       <p>{annotation.strokeCount} {annotation.strokeCount === 1 ? "stroke" : "strokes"}</p>
       {canSaveVideo && annotation.manifestUrl && !unavailable && <Button variant="outline" size="sm" disabled={busy}
         onClick={() => void save("annotation-package")}><Download />{t("Export annotation…")}</Button>}
-      {native && <>
-        <Button variant="outline" size="sm" disabled={busy} onClick={() => void shareAnnotation("copyAnnotation")}><Copy />Copy for Agent</Button>
-        <Button variant="outline" size="sm" disabled={busy} onClick={() => void shareAnnotation("pasteAnnotation")}>Paste into Last App</Button>
-      </>}
+      <Button variant="outline" size="sm" disabled={busy} onClick={() => void shareAnnotation("copyAnnotation")}><Copy />{t("Copy for Agent")}</Button>
+      {native && <Button variant="outline" size="sm" disabled={busy}
+        onClick={() => void shareAnnotation("pasteAnnotation")}>{t("Paste into Last App")}</Button>}
       {assets.map(({ kind, url, name, label }) => url && (native
         ? <Button key={kind} variant="outline" size="sm" disabled={busy} onClick={() => void save(kind)}><Download />{label}</Button>
         : <Button key={kind} asChild variant="outline" size="sm"><a href={url} download={name}><Download />{label}</a></Button>))}
@@ -724,11 +723,12 @@ export function ResultsPanel({ result, session, source, captureId, notesKey, not
         className="note-body personal-note-body"
         onScroll={e => setScrolled(e.currentTarget.scrollTop > 2)}>
         {(notesOpened || tab === "notes") && <NotesErrorBoundary key={notesKey ?? liveNotesId}>
-          <Suspense fallback={<p className="notes-load-state" role="status">Opening My Notes…</p>}>
+          <Suspense fallback={<p className="notes-load-state" role="status">{t("Opening My Notes…")}</p>}>
             <PersonalNotesEditor
               sessionId={liveNotesId}
               mode={session ? "session" : "draft"}
               initial={session?.personalNotes}
+              reserveBeforeEditing={!reviewable}
               languages={session?.languageHints ?? notesLanguages ?? []}
               dictationEnabled={dictationEnabled}
               dictationDisabledReason={!complete ? t("Stop recording to dictate into notes.") : undefined}

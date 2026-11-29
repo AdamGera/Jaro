@@ -8,6 +8,7 @@ static bool keys[256];
 static unsigned focus_queries, hook_installs, hook_removals;
 static DWORD session_input;
 static bool fail_mouse_hook;
+static HWND pointer_window;
 
 static HWND WINAPI fixture_foreground(void) {
     return frontend.window;
@@ -48,6 +49,16 @@ static BOOL WINAPI fixture_unhook(HHOOK hook) {
     return TRUE;
 }
 
+static HWND WINAPI fixture_window_from_point(POINT point) {
+    (void)point;
+    return pointer_window;
+}
+
+static HWND WINAPI fixture_ancestor(HWND window, UINT kind) {
+    assert(kind == GA_ROOT);
+    return window;
+}
+
 #define main dictation_main
 #define GetForegroundWindow fixture_foreground
 #define GetWindowThreadProcessId fixture_window_thread
@@ -56,6 +67,8 @@ static BOOL WINAPI fixture_unhook(HHOOK hook) {
 #define GetLastInputInfo fixture_last_input
 #define SetWindowsHookExW fixture_hook
 #define UnhookWindowsHookEx fixture_unhook
+#define WindowFromPoint fixture_window_from_point
+#define GetAncestor fixture_ancestor
 #include "../windows_hotkeys.c"
 #undef main
 #undef GetForegroundWindow
@@ -65,6 +78,8 @@ static BOOL WINAPI fixture_unhook(HHOOK hook) {
 #undef GetLastInputInfo
 #undef SetWindowsHookExW
 #undef UnhookWindowsHookEx
+#undef WindowFromPoint
+#undef GetAncestor
 
 int main(void) {
     HWND window = (HWND)(uintptr_t)10, focus = (HWND)(uintptr_t)20;
@@ -162,6 +177,44 @@ int main(void) {
     assert(should_rearm(600, 570));
     puts("The watchdog backs off, replaces both hooks, and preserves the working pair when replacement fails.");
 
+    keyboard_listener = keyboard;
+    mouse_listener = mouse;
+    fail_mouse_hook = false;
+    triggers[0].down = triggers[0].owned = held = recording = true;
+    keys[VK_LCONTROL] = true;
+    unsigned before_foreground = hook_installs;
+    focus_event(NULL, EVENT_SYSTEM_FOREGROUND, frontend.window, OBJID_WINDOW, 0, 1, 300);
+    assert(hook_installs == before_foreground + 2 && keyboard_listener != keyboard && mouse_listener != mouse);
+    assert(held && recording && triggers[0].down && triggers[0].owned);
+    DWORD due = foreground_rearm_at + FOREGROUND_REARM_MS;
+    check_foreground_rearm(due - 1);
+    assert(hook_installs == before_foreground + 2);
+    check_foreground_rearm(due);
+    check_foreground_rearm(due + FOREGROUND_REARM_MS);
+    assert(hook_installs == before_foreground + 4 && !foreground_rearm_window);
+    assert(held && recording && triggers[0].down && triggers[0].owned);
+    KBDLLHOOKSTRUCT held_key = {.vkCode = VK_F9};
+    assert(custom_chord(&held_key, false) && !held && !recording);
+    assert(PeekMessageW(&message, NULL, EVENT_FINISH, EVENT_FINISH, PM_REMOVE));
+    assert(!PeekMessageW(&message, NULL, EVENT_FINISH, EVENT_FINISH, PM_REMOVE));
+    keys[VK_LCONTROL] = false;
+
+    old_keyboard = keyboard_listener;
+    old_mouse = mouse_listener;
+    fail_mouse_hook = true;
+    focus_event(NULL, EVENT_SYSTEM_FOREGROUND, frontend.window, OBJID_WINDOW, 0, 1, 301);
+    assert(hook_installs == before_foreground + 6 && keyboard_listener == old_keyboard && mouse_listener == old_mouse);
+    fail_mouse_hook = false;
+    check_foreground_rearm(foreground_rearm_at + FOREGROUND_REARM_MS);
+    assert(hook_installs == before_foreground + 8 && keyboard_listener != old_keyboard && mouse_listener != old_mouse);
+    HWND stale_window = frontend.window;
+    focus_event(NULL, EVENT_SYSTEM_FOREGROUND, stale_window, OBJID_WINDOW, 0, 1, 302);
+    frontend.window = (HWND)(uintptr_t)12;
+    focus_event(NULL, EVENT_SYSTEM_FOREGROUND, stale_window, OBJID_WINDOW, 0, 1, 303);
+    check_foreground_rearm(foreground_rearm_at + FOREGROUND_REARM_MS);
+    assert(hook_installs == before_foreground + 10 && !foreground_rearm_window);
+    puts("A foreground change refreshes both hooks, retries once, and preserves a held shortcut through release.");
+
     triggers[0] = (ShortcutTrigger){.key = VK_F9};
     triggers[1] = (ShortcutTrigger){.key = VK_F8};
     KBDLLHOOKSTRUCT normal = {.vkCode = VK_F9}, raw = {.vkCode = VK_F8};
@@ -239,5 +292,99 @@ int main(void) {
     focus_event(NULL, EVENT_OBJECT_FOCUS, frontend.focus, OBJID_CLIENT, 1, 1, GetTickCount() + 1);
     assert(!picker_guard && !recovery_focus.target.window);
     puts("Hold opens a nonactivating Paste Last preview and a logical focus change invalidates its target.");
+
+    memset(keys, 0, sizeof(keys));
+    assert(read_trigger(&triggers[0], "20", "0"));
+    assert(triggers[0].key == VK_CAPITAL);
+    mode = HOLD;
+    KBDLLHOOKSTRUCT caps = {.vkCode = VK_CAPITAL};
+    assert(keyboard_hook(HC_ACTION, WM_KEYDOWN, (LPARAM)&caps) == 1);
+    assert(keyboard_hook(HC_ACTION, WM_KEYDOWN, (LPARAM)&caps) == 1);
+    pressed_at = GetTickCount() - HOLD_MS;
+    poll_gesture();
+    assert(recording && PeekMessageW(&message, NULL, EVENT_START, EVENT_START, PM_REMOVE));
+    assert(keyboard_hook(HC_ACTION, WM_KEYUP, (LPARAM)&caps) == 1);
+    assert(!recording && !held && PeekMessageW(&message, NULL, EVENT_FINISH, EVENT_FINISH, PM_REMOVE));
+    puts("Caps Lock owns the full press without passing a lock toggle to Windows.");
+
+    assert(!read_trigger(&triggers[0], "1", "0") && !read_trigger(&triggers[0], "3", "0"));
+    assert(read_trigger(&triggers[0], "5", "0") && read_trigger(&triggers[1], "1", "2"));
+    MSLLHOOKSTRUCT auxiliary = {.mouseData = XBUTTON1 << 16};
+    LONG before_mouse = revision;
+    assert(mouse_hook(HC_ACTION, WM_XBUTTONDOWN, (LPARAM)&auxiliary) == 1 && held);
+    pressed_at = GetTickCount() - HOLD_MS;
+    poll_gesture();
+    assert(recording && PeekMessageW(&message, NULL, EVENT_START, EVENT_START, PM_REMOVE));
+    assert(mouse_hook(HC_ACTION, WM_XBUTTONUP, (LPARAM)&auxiliary) == 1 && !recording && !held);
+    assert(PeekMessageW(&message, NULL, EVENT_FINISH, EVENT_FINISH, PM_REMOVE) && revision == before_mouse);
+
+    MSLLHOOKSTRUCT pointer = {0};
+    assert(mouse_hook(HC_ACTION, WM_LBUTTONDOWN, (LPARAM)&pointer) == 0 && !held);
+    assert(mouse_hook(HC_ACTION, WM_LBUTTONUP, (LPARAM)&pointer) == 0 && revision == before_mouse + 1);
+    auxiliary.flags = LLMHF_INJECTED;
+    assert(mouse_hook(HC_ACTION, WM_XBUTTONDOWN, (LPARAM)&auxiliary) == 0 && !held);
+    assert(mouse_hook(HC_ACTION, WM_MOUSEWHEEL, (LPARAM)&auxiliary) == 0 && !held);
+    assert(mouse_button(WM_XBUTTONDOWN, XBUTTON2 << 16) == VK_XBUTTON2);
+    assert(mouse_button(WM_XBUTTONDOWN, 3 << 16) == 0);
+
+    mode = TAP;
+    keys[VK_LCONTROL] = true;
+    assert(mouse_hook(HC_ACTION, WM_LBUTTONDOWN, (LPARAM)&pointer) == 1);
+    assert(mouse_hook(HC_ACTION, WM_LBUTTONUP, (LPARAM)&pointer) == 1);
+    assert(recording && locked && PeekMessageW(&message, NULL, EVENT_START_RAW, EVENT_START_RAW, PM_REMOVE));
+    assert(mouse_hook(HC_ACTION, WM_LBUTTONDOWN, (LPARAM)&pointer) == 1);
+    KBDLLHOOKSTRUCT control = {.vkCode = VK_LCONTROL};
+    keys[VK_LCONTROL] = false;
+    keyboard_hook(HC_ACTION, WM_KEYUP, (LPARAM)&control);
+    assert(PeekMessageW(&message, NULL, EVENT_FINISH, EVENT_FINISH, PM_REMOVE));
+    assert(mouse_hook(HC_ACTION, WM_LBUTTONUP, (LPARAM)&pointer) == 1 && !recording && !held);
+    assert(!PeekMessageW(&message, NULL, EVENT_FINISH, EVENT_FINISH, PM_REMOVE));
+
+    mode = DOUBLE_TAP;
+    auxiliary.flags = 0;
+    for (int tap = 0; tap < 3; ++tap) {
+        assert(mouse_hook(HC_ACTION, WM_XBUTTONDOWN, (LPARAM)&auxiliary) == 1);
+        assert(mouse_hook(HC_ACTION, WM_XBUTTONUP, (LPARAM)&auxiliary) == 1);
+        assert(recording == (tap == 1));
+    }
+    assert(PeekMessageW(&message, NULL, EVENT_START, EVENT_START, PM_REMOVE));
+    assert(PeekMessageW(&message, NULL, EVENT_FINISH, EVENT_FINISH, PM_REMOVE));
+    puts("Mouse dictation shares the gesture modes and still passes ordinary clicks to the active app.");
+
+    pointer_window = frontend.window;
+    keys[VK_LBUTTON] = true;
+    begin_mouse_recording(10, frontend.process);
+    poll_mouse_recording();
+    assert(mouse_record.sequence == 10 && !mouse_record.armed);
+    assert(mouse_hook(HC_ACTION, WM_LBUTTONUP, (LPARAM)&pointer) == 0);
+    keys[VK_LBUTTON] = false;
+    poll_mouse_recording();
+    keys[VK_LSHIFT] = true;
+    assert(mouse_hook(HC_ACTION, WM_XBUTTONDOWN, (LPARAM)&auxiliary) == 1);
+    keys[VK_LSHIFT] = false;
+    assert(mouse_hook(HC_ACTION, WM_XBUTTONUP, (LPARAM)&auxiliary) == 1);
+    assert(PeekMessageW(&message, NULL, EVENT_RECORDED_MOUSE, EVENT_RECORDED_MOUSE, PM_REMOVE));
+    assert(message.wParam == 10 && LOWORD(message.lParam) == VK_XBUTTON1 && HIWORD(message.lParam) == MOD_SHIFT);
+    assert(!held && !recording && !mouse_record.sequence);
+    assert(!PeekMessageW(&message, NULL, EVENT_START, EVENT_START, PM_REMOVE));
+    assert(!PeekMessageW(&message, NULL, EVENT_START_RAW, EVENT_START_RAW, PM_REMOVE));
+
+    begin_mouse_recording(11, frontend.process);
+    poll_mouse_recording();
+    assert(mouse_hook(HC_ACTION, WM_XBUTTONDOWN, (LPARAM)&auxiliary) == 1);
+    frontend.window = (HWND)(uintptr_t)13;
+    poll_mouse_recording();
+    assert(PeekMessageW(&message, NULL, EVENT_RECORDED_MOUSE, EVENT_RECORDED_MOUSE, PM_REMOVE));
+    assert(message.wParam == 11 && !LOWORD(message.lParam) && HIWORD(message.lParam) == MOUSE_FOCUS_LOST);
+    assert(mouse_hook(HC_ACTION, WM_XBUTTONUP, (LPARAM)&auxiliary) == 1);
+    begin_mouse_recording(12, frontend.process + 1);
+    assert(PeekMessageW(&message, NULL, EVENT_RECORDED_MOUSE, EVENT_RECORDED_MOUSE, PM_REMOVE));
+    assert(message.wParam == 12 && !mouse_record.sequence && HIWORD(message.lParam) == MOUSE_FOCUS_LOST);
+    begin_mouse_recording(13, frontend.process);
+    poll_mouse_recording();
+    assert(mouse_hook(HC_ACTION, WM_LBUTTONDOWN, (LPARAM)&pointer) == 0);
+    assert(PeekMessageW(&message, NULL, EVENT_RECORDED_MOUSE, EVENT_RECORDED_MOUSE, PM_REMOVE));
+    assert(message.wParam == 13 && !LOWORD(message.lParam) && HIWORD(message.lParam) == MOUSE_OUTSIDE);
+    puts("Mouse recording ignores its opening click, captures modifiers at press, and releases cleanly when focus moves.");
     return 0;
 }

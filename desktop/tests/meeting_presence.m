@@ -32,10 +32,11 @@
 @interface TestCalendar : JardCalendar
 @property(nonatomic, copy) NSArray<JardCalendarMeeting *> *events;
 @property(nonatomic) NSUInteger requests;
+@property(nonatomic) BOOL remindersOff;
 @end
 @implementation TestCalendar
 - (BOOL)connected { return self.requests > 0; }
-- (BOOL)reminders { return YES; }
+- (BOOL)reminders { return !self.remindersOff; }
 - (NSInteger)lead { return 1; }
 - (NSString *)access { return self.connected ? @"granted" : @"notDetermined"; }
 - (NSArray<JardCalendarMeeting *> *)meetings { return self.connected ? self.events ?: @[] : @[]; }
@@ -53,6 +54,23 @@ static void exerciseCalendar(void) {
         @[@"https://meet.google.com.evil.example/abc-defg-hij", @"https://meet.google.com@evil.example/abc-defg-hij",
           @"https://zoom.us/download", @"https://zoom.us:8888/j/123", @"https://teams.microsoft.com/home"]));
     assert(!JardCalendarMatchesCall(event, JardMeetingBrowserCall([NSURL URLWithString:@"https://meet.google.com/xyz-wxyz-xyz"], @"com.google.chrome")));
+    JardCall *scheduled = JardMeetingBrowserCall(event.link, @"com.google.chrome");
+    NSArray *people = @[@"Sam"];
+    NSDate *earlier = [now dateByAddingTimeInterval:-100], *soon = [now dateByAddingTimeInterval:600];
+    JardCalendarMeeting *ongoing = JardCalendarOccurrence(@"ongoing", @"Workshop", @"work", earlier, event.end, NO, people, @[]);
+    JardCalendarMeeting *overlap = JardCalendarOccurrence(@"overlap", @"Check-in", @"work", earlier, event.end, NO, people, @[]);
+    JardCalendarMeeting *sameLink = JardCalendarOccurrence(@"same", @"Another invite", @"work", soon, event.end, NO, people, @[event.link.absoluteString]);
+    JardCalendarMeeting *otherLink = JardCalendarOccurrence(@"other", @"Other room", @"work", earlier, event.end, NO, people,
+        @[@"https://meet.google.com/xyz-wxyz-xyz"]);
+    assert(JardCalendarMatchRecording(@[ongoing, otherLink, event], scheduled, now) == event);
+    assert(JardCalendarMatchRecording(@[ongoing, sameLink], scheduled, now) == sameLink);
+    assert(!JardCalendarMatchRecording(@[event, sameLink, ongoing], scheduled, now));
+    assert(JardCalendarMatchRecording(@[otherLink, ongoing], scheduled, now) == ongoing);
+    assert(!JardCalendarMatchRecording(@[otherLink], scheduled, now));
+    assert(JardCalendarMatchRecording(@[event, ongoing], nil, now) == ongoing);
+    assert(!JardCalendarMatchRecording(@[event, overlap, ongoing], nil, now));
+    assert(!JardCalendarMatchRecording(@[event], scheduled, event.end));
+    assert(!JardCalendarMatchRecording(@[event], scheduled, [now dateByAddingTimeInterval:-801]));
 
     __block NSDictionary *take = nil;
     TestMeetings *meeting = [[TestMeetings alloc] initWithManaged:NO start:^(NSDictionary *options, BOOL prompt, JardDictationReply reply) {
@@ -94,6 +112,20 @@ static void exerciseCalendar(void) {
             assert([take[@"meetingCalendar"][@"attendees"] isEqual:@[@"Sam"]]);
         }];
     [meeting shutdown];
+
+    TestMeetings *manual = [[TestMeetings alloc] initWithManaged:NO start:^(NSDictionary *options, BOOL prompt, JardDictationReply reply) {
+        assert(!prompt);
+        assert([options[@"meetingTitle"] isEqual:@"My recording"]);
+        assert([options[@"meetingCalendar"][@"title"] isEqual:ongoing.title]);
+        reply(@{}, nil);
+    } send:^(NSString *command, NSDictionary *options, JardDictationReply reply) { assert(NO); } changed:nil];
+    TestCalendar *quietCalendar = [[TestCalendar alloc] initWithChanged:nil];
+    quietCalendar.events = @[ongoing];
+    quietCalendar.remindersOff = YES;
+    quietCalendar.requests = 1;
+    manual.calendar = quietCalendar;
+    [manual startWithEstablishedPermissionsTitle:@"My recording" reply:^(id result, NSString *error) { assert(!error); }];
+    [manual shutdown];
 }
 
 static void exerciseAutoStop(BOOL manualStop) {

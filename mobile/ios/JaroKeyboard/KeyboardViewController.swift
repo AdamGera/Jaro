@@ -1124,8 +1124,21 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func pasteOfferedDictation() {
-        guard let offer = offeredDictation else { return }
-        if offer.held { bridge.heldDictation = nil }
+        let now = Date().timeIntervalSince1970
+        guard isShown, dictationAccess(now: now), let offer = offeredDictation else { return }
+        guard bridge.lastInsertedResultID != offer.id else {
+            refreshOfferedDictation(app: bridge.snapshot(), now: now)
+            return
+        }
+        if offer.held {
+            // Recovery can publish another result after the strip was rendered.
+            guard let held = bridge.heldDictation, held.id == offer.id,
+                  held.delivery(in: currentDocument, at: now) != .expired else {
+                refreshOfferedDictation(app: bridge.snapshot(), now: now)
+                return
+            }
+            bridge.heldDictation = nil
+        }
         insertDictation(offer.text, resultID: offer.id, heard: offer.heard, stages: nil, source: offer.held ? "keyboard" : "app")
         offeredDictation = nil
         viewModel.offeredDictation = nil

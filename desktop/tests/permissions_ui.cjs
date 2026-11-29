@@ -28,7 +28,7 @@ async function run() {
       window.fixture = { log, state, answer, refuse: null }
       window.zero = { invoke: async (command, args) => {
         log.push([command, args])
-        if (command === "jard.devices") return { microphone: "Fixture Mac input", drafts: [] }
+        if (command === "jard.devices") return { microphone: "Fixture Mac input", drafts: [], capture: window.fixture.capture }
         if (command === "jard.update") return { phase: "current", currentVersion: "0.0.8" }
         if (command === "jard.permission") {
           if (args.prompt) state[args.source] = answer[args.source]
@@ -158,8 +158,62 @@ async function run() {
     await button("Stop").waitFor()
     assert.deepEqual(await calls("jard.permission"), [{source:"system",prompt:false},{source:"system",prompt:true}])
     assert.equal((await calls("jard.record")).length,1)
+    await page.reload()
+    await mode.selectOption("both")
+    await page.evaluate(() => Object.assign(window.fixture.state, {mic:"granted", system:"granted"}))
+    await button("Record").click()
+    await button("Stop").waitFor()
+    const status = page.locator(".activity")
+    const sourceStatus = (missing, systemPermissionDenied = false) => page.evaluate(detail => {
+      window.dispatchEvent(new CustomEvent("native-sdk:jard-capture", { detail }))
+    }, { event: "sourceStatus", missing, systemPermissionDenied })
+    await sourceStatus("system")
+    await status.getByText("Computer audio unavailable. Reconnecting…", {exact:true}).waitFor()
+    assert(await button("Stop").isEnabled())
+    await sourceStatus("mic,system")
+    await status.getByText("Microphone and computer audio unavailable. Reconnecting…", {exact:true}).waitFor()
+    await sourceStatus("")
+    await status.getByText("Live preview", {exact:true}).or(status.getByText("Transcribes when you stop", {exact:true})).waitFor()
+    await sourceStatus("system", true)
+    await status.getByText("Mac audio access is unavailable. Check Screen & System Audio Recording in System Settings.", {exact:true}).waitFor()
+    await page.evaluate(() => {
+      window.fixture.capture = {mode:"both", live:false, seconds:18, sourceStatus:{missing:"mic", systemPermissionDenied:false}}
+      window.dispatchEvent(new Event("focus"))
+    })
+    await status.getByText("Microphone unavailable. Reconnecting…", {exact:true}).waitFor()
+
+    for (const available of ["mic", "system", null]) {
+      await page.reload()
+      await mode.selectOption("both")
+      await page.evaluate(available => {
+        for (const source of ["mic", "system"]) {
+          window.fixture.state[source] = source === available ? "granted" : "denied"
+        }
+      }, available)
+      await button("Record").click()
+      await guide.waitFor()
+      assert.equal((await calls("jard.record")).length, 0)
+      if (!available) {
+        assert.equal(await button("Record with available audio").count(), 0)
+        assert.equal((await calls("jard.record")).length, 0)
+        break
+      }
+      const partial = button("Record with available audio")
+      await page.setViewportSize({width:360, height:650})
+      const dialogBounds = await guide.boundingBox()
+      const buttonBounds = await partial.boundingBox()
+      assert(buttonBounds.x >= dialogBounds.x && buttonBounds.x + buttonBounds.width <= dialogBounds.x + dialogBounds.width)
+      await partial.click()
+      await button("Stop").waitFor()
+      await page.setViewportSize({width:1050, height:760})
+      const recording = (await calls("jard.record"))[0]
+      assert.equal(recording.mode, "both")
+      assert.equal(recording.skipSystemAudio, available === "mic" ? true : undefined)
+      const requests = await calls("jard.permission")
+      assert(!requests.some(request => request.prompt))
+    }
     assert.deepEqual(errors, [])
-    console.log("Home permission visibility, Settings inspection for both sources, explicit verification, recovery and scoped recording prompts passed in WebKit.")
+    console.log("Mac recording permissions, one-source starts, reconnect warnings and workspace restoration passed in WebKit.")
   } finally { await browser.close() }
 }
 run().catch(error => { console.error(error); process.exitCode = 1 })

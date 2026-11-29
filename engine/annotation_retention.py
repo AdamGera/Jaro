@@ -27,7 +27,15 @@ CREATE TABLE IF NOT EXISTS annotation_video_cleanup (
 
 # Ignore active transcription and queued writing work. Recheck around the
 # filesystem operation so a settled recording can safely re-enter processing.
-ELIGIBLE = """
+SETTLED = """
+    json_type(s.options,'$.annotation')='object'
+    AND s.status IN ('complete','interrupted')
+    AND NOT EXISTS(SELECT 1 FROM overviews o WHERE o.id=s.id AND o.status='queued')
+    AND NOT EXISTS(SELECT 1 FROM chat_turns c WHERE c.id=s.id AND c.status='streaming')
+    AND (? IS NULL OR s.id=?)
+"""
+
+ELIGIBLE = f"""
     SELECT s.*, CASE
       WHEN julianday(s.created) + p.record_days <= julianday('now') THEN 'record'
       WHEN julianday(s.created) + p.media_days <= julianday('now')
@@ -35,13 +43,14 @@ ELIGIBLE = """
         AND json_extract(s.options,'$.audioRemovedAt') IS NULL THEN 'video'
     END AS expiry
     FROM sessions s JOIN annotation_retention p ON p.id=1
-    WHERE json_type(s.options,'$.annotation')='object'
+    WHERE {SETTLED}
       AND (p.media_days IS NOT NULL OR p.record_days IS NOT NULL)
       AND (p.include_existing OR json_extract(s.options,'$.annotationRetentionEligible')=1)
-      AND s.status IN ('complete','interrupted')
-      AND NOT EXISTS(SELECT 1 FROM overviews o WHERE o.id=s.id AND o.status='queued')
-      AND NOT EXISTS(SELECT 1 FROM chat_turns c WHERE c.id=s.id AND c.status='streaming')
-      AND (? IS NULL OR s.id=?)
+"""
+MANUAL_TRASH = f"""
+    SELECT s.*, 'record' AS expiry FROM readable_sessions s
+    WHERE {SETTLED}
+      AND NOT EXISTS(SELECT 1 FROM workspace_drafts d WHERE d.session=s.id)
 """
 
 SNAPSHOT_TABLES = {
@@ -109,10 +118,11 @@ def staging_folder(library, root=None):
     return library.root / ".annotation-trash"
 
 
-def transfer(library, key, trash):
+def transfer(library, key, trash, *, manual=False):
     """Move an archive to Trash, then retire the corresponding live data."""
+    eligible = MANUAL_TRASH if manual else ELIGIBLE
     with library.connection() as db:
-        initial = db.execute(ELIGIBLE, (key, key)).fetchone()
+        initial = db.execute(eligible, (key, key)).fetchone()
         if initial is None or not initial["expiry"]:
             return False
         options = json.loads(initial["options"])
@@ -126,7 +136,7 @@ def transfer(library, key, trash):
         directory = Path(directory)
         with library.connection() as db:
             db.execute("BEGIN")
-            row = db.execute(ELIGIBLE, (key, key)).fetchone()
+            row = db.execute(eligible, (key, key)).fetchone()
             if row is None or not row["expiry"]:
                 return False
             kind = row["expiry"]
@@ -158,7 +168,7 @@ def transfer(library, key, trash):
 
         with library.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            current = db.execute(ELIGIBLE, (key, key)).fetchone()
+            current = db.execute(eligible, (key, key)).fetchone()
             if current is None or current["expiry"] != kind:
                 return False
             options = json.loads(current["options"])

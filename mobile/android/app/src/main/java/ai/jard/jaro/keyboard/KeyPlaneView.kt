@@ -118,9 +118,24 @@ internal class KeyPlaneView(context: Context, private val ime: JaroKeyboard, pri
     private var swipe: KeyboardEngine.SwipeContext? = null
     private val trail = SwipeTrail(this, (ink and 0xFFFFFF) or ((if (ink.isLight()) 0x80 else 0x66) shl 24), 6 * density)
     private val preview = SwipePreview { post(it) }
+    private var deleteWordGap = 0L
     private val repeatDelete = object : Runnable {
         override fun run() {
-            if (deleting) { repeated = true; ime.engine.delete(); postDelayed(this, KeyboardMetrics.DELETE_REPEAT_EVERY) }
+            if (!deleting) return
+            repeated = true
+            val removed = if (ime.feedback.deleteWords) ime.engine.deleteWord() else null
+            if (removed == null) {
+                deleteWordGap = 0L
+                ime.engine.delete()
+                postDelayed(this, KeyboardMetrics.DELETE_REPEAT_EVERY)
+            } else {
+                if (removed > 0 && vibrates(context, ime.feedback.haptics)) {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                }
+                val gap = if (deleteWordGap == 0L) ime.feedback.deleteWordDelay.toLong() else deleteWordGap
+                deleteWordGap = HeldDeleteWords.nextGap(gap, ime.feedback.deleteWordAcceleration)
+                postDelayed(this, gap)
+            }
         }
     }
 
@@ -258,7 +273,6 @@ internal class KeyPlaneView(context: Context, private val ime: JaroKeyboard, pri
         rows.removeAllViews()
         page.pad?.let { showPad(page, it); return }
         bottom.visibility = VISIBLE
-        val language = page.language
         val symbols = page.symbols
         val letterHolds = !symbols && letterSymbols
         val lines = page.lines
@@ -277,6 +291,7 @@ internal class KeyPlaneView(context: Context, private val ime: JaroKeyboard, pri
                 val switch = if (symbols) caps.cap(context.getString(if (page.more) R.string.keyboard_page_numbers else R.string.keyboard_page_symbols),
                     context.getString(R.string.keyboard_more_symbols), modifier, 15f, ime.engine::shiftUp).also { it.textEntry = false }
                 else caps.icon(shiftIconFor(page), shiftDescription(page), modifier, { ime.engine.shiftDown(); ime.engine.shiftUp() }).also { key ->
+                    key.textEntry = false
                     shiftIcon = key.face.getChildAt(0) as ImageView
                     // Shift acts as it goes down and again as it lifts: a chord types capitals, and a slide
                     // onto a letter types its capital (Gboard), then shift goes off.
@@ -313,9 +328,12 @@ internal class KeyPlaneView(context: Context, private val ime: JaroKeyboard, pri
                 // symbol of its own (AZERTY a/z keep @/_, QWERTZ z keeps _); rows 2 and 3 always keep
                 // SwiftKey's, wherever a layout draws their letters.
                 val symbol = if (letterHolds) LetterFeedback.letterSymbol(c, topRow = index == 0) else null
-                k.hint(digit?.toString() ?: symbol?.toString())
+                val umlaut = if (page.letterLayout == KeyboardLetters.COMPACT_GERMAN && c in "aou") {
+                    LetterFeedback.options(c, page.letterLayout)[1]
+                } else null
+                k.hint(umlaut ?: digit?.toString() ?: symbol?.toString())
                 fun holds() = if (symbols) LetterFeedback.symbolHolds(c, page.currency)
-                    else LetterFeedback.holds(cased(c).single(), language.layoutCode, digit, letterHolds,
+                    else LetterFeedback.holds(cased(c).single(), page.letterLayout, digit, letterHolds,
                         topRow = index == 0)
                 if (holds().isNotEmpty()) {
                     k.setOnLongClickListener { host.openAccents(holds(), it); true }
@@ -507,6 +525,7 @@ internal class KeyPlaneView(context: Context, private val ime: JaroKeyboard, pri
                 MotionEvent.ACTION_DOWN -> {
                     roll.down(v) { lift(typing = true) }
                     repeated = false; deleting = true; v.isPressed = true; deleteSlide = null
+                    deleteWordGap = 0L
                     deleteGesture.down(e.x)
                     postDelayed(repeatDelete, KeyboardMetrics.DELETE_REPEAT_DELAY)
                 }
@@ -820,7 +839,7 @@ internal class KeyPlaneView(context: Context, private val ime: JaroKeyboard, pri
         grid?.let { return it }
         // The pitch from the layout's own first two keys and the row under them: on AZERTY, q, w and a sit on
         // other rows (160 x -155 px instead of 107 x 155). The apostrophe is no letter for the touch model.
-        val rows = KeyboardLetters.rows((current ?: return null).language.layoutCode)
+        val rows = KeyboardLetters.rows((current ?: return null).letterLayout)
         val first = letters[rows[0][0]] ?: return null; val next = letters[rows[0][1]] ?: return null; val below = letters[rows[1][0]] ?: return null
         if (first.width == 0 || next.left == first.left) return null
         val centres = letters.filterKeys { it.isLetter() }.mapValues { (_, cap) -> capCentre(cap) }

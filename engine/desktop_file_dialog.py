@@ -1,10 +1,13 @@
 """Read the local path selected in the portable desktop file dialog."""
 import asyncio
+from contextlib import suppress
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import sys
 
 from audio_file import stop_process
 from engine_paths import WORKSPACE_ROOT
+from session_images import stage_image_preview
 
 
 def file_dialog():
@@ -44,3 +47,42 @@ async def reveal_folder(folder):
                 raise OSError("Could not reveal the Annotations folder.")
     finally:
         await stop_process(process)
+
+
+async def reveal_file(path):
+    if os.name == "nt":
+        await asyncio.to_thread(reveal_windows_file, path)
+        return
+    await reveal_folder(path.parent)
+
+
+async def open_image_preview(root, name, data):
+    path = await asyncio.to_thread(stage_image_preview, root, name, data)
+    try:
+        if os.name == "nt":
+            await asyncio.to_thread(os.startfile, path)
+        else:
+            command = ("/usr/bin/open", "-b", "com.apple.Preview") if sys.platform == "darwin" else ("gio", "open")
+            process = await asyncio.create_subprocess_exec(*command, path, stdin=asyncio.subprocess.DEVNULL,
+                                                           stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            try:
+                async with asyncio.timeout(10):
+                    if await process.wait():
+                        raise OSError("Could not open the image in the system viewer.")
+            finally:
+                await stop_process(process)
+    except (OSError, TimeoutError, asyncio.CancelledError):
+        with suppress(OSError):
+            path.unlink()
+        raise
+
+
+def reveal_windows_file(path):
+    import ctypes
+
+    system_directory = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetSystemWindowsDirectoryW(system_directory, len(system_directory))
+    root = PureWindowsPath(system_directory.value)
+    if not 0 < length < len(system_directory) or not root.is_absolute():
+        raise OSError("Could not locate Windows Explorer.")
+    os.startfile(str(root / "explorer.exe"), "open", f'/select,"{path}"')

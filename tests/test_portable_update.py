@@ -1,6 +1,6 @@
 import asyncio
 import base64
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 import hashlib
 import json
@@ -23,13 +23,16 @@ from fastapi import FastAPI, Request
 from engine_lifecycle import ClientLeases
 import linux_direct
 from portable_tray import MeetingTray
-from portable_update import (CHANGED_STAGE_ERROR, INSTALL_ERROR, REJECTED_ERROR, PortableUpdater, Release,
-                             apply_windows, installer_bytes, release_for, stage_installer)
+from portable_update import (CHANGED_STAGE_ERROR, INSTALL_ERROR, RATE_LIMIT_MESSAGE, REJECTED_ERROR,
+                             PortableUpdater, Release, ReleaseRateLimited,
+                             apply_windows, installer_bytes, latest_release, release_for, stage_installer)
 from portable_workspace import BOOTSTRAP, configure_workspace
 from server import (
     connect_browser, portable_claim_tray_restart, portable_update_action, portable_update_settings_opened,
-    portable_update_status, portable_update_view, prepare_portable_restart, restart_from_portable_tray, workspace_page,
+    portable_update_status, portable_update_view, prepare_portable_restart, restart_from_portable_tray,
+    portable_quit_response, windows_quit_command, windows_update_check_command, workspace_page,
 )
+from windows_dictation_commands import QUIT_COMMAND_ROUTE, UPDATE_CHECK_ROUTE
 
 
 INSTALLER_FIXTURES = {hashlib.sha256(data).hexdigest(): data for data in (b"a" * 64, b"b" * 64)}
@@ -45,6 +48,214 @@ async def write_installer_fixture(offer, staging):
 
 
 class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_portable_command_quit_waits_for_owned_drafts_and_rechecks_capture(self):
+        origin = "http://127.0.0.1:43721"
+        record = {"port": 43721, "token": "a" * 64}
+        app = FastAPI()
+        configure_workspace(app, record, origin)
+        response_route = "/api/portable/workspace/quit-response"
+        app.post(QUIT_COMMAND_ROUTE)(windows_quit_command)
+        app.post(response_route)(portable_quit_response)
+        state = app.state
+        state.windows_dictation_control = {"token": "b" * 64}
+        state.portable_recording = state.portable_screencast = state.portable_dictation = None
+        state.model_setup = state.submitting = state.jobs = None
+        state.draining = False
+        state.status = "ready"
+        state.insights = SimpleNamespace(active_job=False, chat_count=0, model=SimpleNamespace(audio_users=0))
+        state.leases = ClientLeases()
+        state.request_shutdown = Mock()
+        owner = uuid4()
+        headers = {"Origin": origin}
+        authorized = {**headers, "Authorization": "Bearer " + "b" * 64}
+        request = SimpleNamespace(app=app, state=SimpleNamespace(portable_desktop=True), headers=headers)
+        transport = httpx.ASGITransport(app=app)
+        with patch("server.URL", origin):
+            async with (httpx.AsyncClient(transport=transport, base_url=origin) as cli,
+                        httpx.AsyncClient(transport=transport, base_url=origin) as window):
+                await window.post(BOOTSTRAP, headers={**headers, "X-Jaro-Workspace-Key": record["workspaceDesktopKey"]})
+                self.assertEqual((await cli.post(QUIT_COMMAND_ROUTE, headers=headers)).status_code, 403)
+                state.portable_recording = object()
+                self.assertEqual((await cli.post(QUIT_COMMAND_ROUTE, headers=authorized)).status_code, 409)
+                state.portable_recording = None
+                with state.leases.browser_connection(str(uuid4())):
+                    self.assertEqual((await cli.post(QUIT_COMMAND_ROUTE, headers=authorized)).status_code, 409)
+                state.request_shutdown.assert_not_called()
+
+                stream = (await connect_browser(owner, request)).body_iterator
+                self.assertIn("Jaro connected", await anext(stream))
+                try:
+                    for saved, recording in ((False, False), (True, True), (True, False)):
+                        state.portable_recording = None
+                        command = asyncio.create_task(cli.post(QUIT_COMMAND_ROUTE, headers=authorized))
+                        event = await asyncio.wait_for(anext(stream), 2)
+                        self.assertTrue(event.startswith("event: quit\n"))
+                        token = json.loads(event.splitlines()[1].removeprefix("data: "))["token"]
+                        payload = {"token": token, "client": str(owner), "saved": saved}
+                        state.request_shutdown.assert_not_called()
+                        wrong = await window.post(response_route, headers=headers, json={**payload, "client": str(uuid4())})
+                        self.assertEqual(wrong.status_code, 409)
+                        self.assertEqual((await cli.post(response_route, headers=authorized, json=payload)).status_code, 403)
+                        state.portable_recording = object() if recording else None
+                        result = await window.post(response_route, headers=headers, json=payload)
+                        self.assertEqual(result.status_code, 409 if recording else 204)
+                        finished = await asyncio.wait_for(command, 2)
+                        if saved and not recording:
+                            self.assertEqual(finished.json(), {"status": "quitting"})
+                            self.assertTrue(state.draining)
+                        else:
+                            self.assertEqual(finished.status_code, 409)
+                            self.assertFalse(state.draining)
+                        self.assertIsNone(state.leases.quit_request)
+                finally:
+                    await stream.aclose()
+                state.request_shutdown.assert_called_once_with()
+
+    async def test_windows_cli_wakes_the_update_watcher_without_queueing_a_second_check(self):
+        origin = "http://127.0.0.1:43721"
+        app = FastAPI()
+        configure_workspace(app, {"port": 43721, "token": "a" * 64}, origin)
+        app.post(UPDATE_CHECK_ROUTE)(windows_update_check_command)
+        state = app.state
+        state.windows_dictation_control = {"token": "b" * 64}
+        state.portable_updater = updater = PortableUpdater("0.0.9", "windows")
+        state.portable_recording = object()
+        state.request_shutdown = Mock()
+        offer = windows_fixture_offer()
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def release(_):
+            entered.set()
+            await finish.wait()
+            return offer.version, offer
+
+        headers = {"Origin": origin, "Authorization": "Bearer " + "b" * 64}
+        with (patch("server.URL", origin), patch("portable_update.STARTUP_DELAY", 60),
+              patch("portable_update.updates_disabled", return_value=False),
+              patch("portable_update.latest_release", side_effect=release) as feed):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+                for rejected in ({}, {**headers, "Authorization": "Bearer " + "a" * 64},
+                                 {**headers, "Origin": "https://example.org"}):
+                    self.assertEqual((await client.post(UPDATE_CHECK_ROUTE, headers=rejected)).status_code, 403)
+                with patch("portable_update.updates_disabled", return_value=True):
+                    self.assertEqual((await client.post(UPDATE_CHECK_ROUTE, headers=headers)).status_code, 403)
+                state.draining = True
+                self.assertEqual((await client.post(UPDATE_CHECK_ROUTE, headers=headers)).status_code, 409)
+                state.draining = False
+                self.assertFalse(updater.check_requested.is_set())
+
+                worker = asyncio.create_task(updater.watch())
+                try:
+                    accepted = await client.post(UPDATE_CHECK_ROUTE, headers=headers)
+                    self.assertEqual(accepted.raise_for_status().json()["status"], "checking")
+                    await asyncio.wait_for(entered.wait(), 1)
+                    repeated = await client.post(UPDATE_CHECK_ROUTE, headers=headers)
+                    self.assertEqual(repeated.raise_for_status().json()["status"], "checking")
+                    self.assertFalse(updater.check_requested.is_set())
+                    changed = updater.changed
+                    finish.set()
+                    await asyncio.wait_for(changed.wait(), 1)
+                    self.assertEqual(updater.status()["phase"], "download")
+                    self.assertTrue(updater.status()["manualCheck"])
+                    feed.assert_awaited_once_with("windows")
+                    state.request_shutdown.assert_not_called()
+                    self.assertIsNotNone(state.portable_recording)
+                finally:
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_platform_update_uses_the_newest_compatible_stable_release(self):
+        def release(version, *, platform_asset=True, **metadata):
+            installer = windows_fixture_offer(version)
+            assets = [{"name": installer.name, "state": "uploaded", "size": installer.size,
+                       "digest": "sha256:" + installer.digest}] if platform_asset else []
+            return {"tag_name": "v" + version, "assets": assets, **metadata}
+
+        current = release("0.0.15", platform_asset=False)
+        requests = []
+        def feed(request):
+            requests.append(request.url.path)
+            data = current if request.url.path.endswith("/latest") else [
+                release("0.0.16"), release("0.0.14", prerelease=True), release("0.0.11"),
+                release("0.0.12"), release("0.0.13", draft=True), current,
+            ]
+            return httpx.Response(200, json=data)
+
+        client = httpx.AsyncClient
+        with patch("portable_update.httpx.AsyncClient", side_effect=lambda **kwargs: client(
+            transport=httpx.MockTransport(feed), **kwargs
+        )):
+            self.assertEqual(await latest_release("windows"), ("0.0.12", windows_fixture_offer("0.0.12")))
+            self.assertEqual(len(requests), 2)
+            requests.clear()
+            current = release("0.0.15")
+            self.assertEqual(await latest_release("windows"), ("0.0.15", windows_fixture_offer("0.0.15")))
+            self.assertEqual(len(requests), 1)
+
+    async def test_rate_limited_release_feed_waits_for_github_before_checking_again(self):
+        from portable_update import CHECK_INTERVAL
+
+        client = httpx.AsyncClient
+        wall_time = 1_800_000_000
+        cases = [
+            ("windows", 403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(wall_time + 120),
+                              "Retry-After": "15"}, "", 121),
+            ("ubuntu", 429, {"Retry-After": "45"}, "", 45),
+            ("ubuntu", 429, {"Retry-After": str(CHECK_INTERVAL * 10)}, "", CHECK_INTERVAL),
+            ("debian", 403, {}, "You have exceeded a secondary rate limit.", 60),
+        ]
+        for kind, code, headers, message, delay in cases:
+            with self.subTest(kind=kind):
+                clock = 10
+                requests = []
+
+                def feed(request):
+                    requests.append(request.url.path)
+                    if len(requests) == 1:
+                        return httpx.Response(code, headers=headers, json={"message": message})
+                    release = {"tag_name": "v0.0.15", "assets": []}
+                    return httpx.Response(200, json=release if request.url.path.endswith("/latest") else [])
+
+                updater = PortableUpdater("0.0.15", kind)
+                timed = SimpleNamespace(monotonic=lambda: clock, time=lambda: wall_time)
+                with (patch("portable_update.time", timed),
+                      patch("portable_update.httpx.AsyncClient", side_effect=lambda **kwargs: client(
+                          transport=httpx.MockTransport(feed), **kwargs))):
+                    self.assertEqual((await updater.check())["message"], RATE_LIMIT_MESSAGE)
+                    clock += delay - 1
+                    held = await updater.check()
+                    self.assertEqual((held["phase"], held["message"], len(requests)), ("error", RATE_LIMIT_MESSAGE, 1))
+                    clock += 1
+                    self.assertEqual((await updater.check())["phase"], "current")
+                    self.assertEqual(len(requests), 3)
+
+    async def test_rate_limit_preserves_a_verified_stage_and_retries_in_background(self):
+        with TemporaryDirectory() as directory:
+            staging = Path(directory)
+            (staging / "installer.exe").write_bytes(b"a" * 64)
+            updater = PortableUpdater("0.0.9", "windows", staging=staging)
+            updater.offer = offer = windows_fixture_offer()
+            updater.ready = True
+            updater.publish(phase="ready", staged=True, version=offer.version)
+            with patch("portable_update.latest_release", side_effect=ReleaseRateLimited(60)) as feed:
+                self.assertEqual((await updater.check())["phase"], "ready")
+                await updater.confirm_restart()
+                feed.assert_awaited_once_with("windows")
+                self.assertTrue(updater.has_verified_stage())
+
+        updater = PortableUpdater("0.0.15", "debian")
+        with (patch("portable_update.STARTUP_DELAY", 0),
+              patch("portable_update.latest_release", side_effect=[ReleaseRateLimited(.03), ("0.0.15", None)]) as source):
+            watcher = asyncio.create_task(updater.watch())
+            try:
+                async with asyncio.timeout(2):
+                    while updater.status()["phase"] != "current":
+                        await updater.changed.wait()
+                self.assertEqual(source.await_count, 2)
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+
     def test_linux_direct_does_not_fall_back_to_a_different_python_abi(self):
         with TemporaryDirectory() as directory:
             payload = Path(directory)
@@ -93,13 +304,50 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
 
+    def test_desktop_launcher_help_with_isolated_python(self):
+        launcher = Path(__file__).resolve().parents[1] / "desktop/portable/open_workspace.py"
+        result = subprocess.run([sys.executable, "-I", "-B", launcher, "--help"],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--background", result.stdout)
+
+    def test_windows_updater_escapes_the_workspace_job_and_disables_bytecode(self):
+        launcher = Path(__file__).resolve().parents[1] / "desktop/portable/open_workspace.py"
+        start = run_path(str(launcher))["start_windows_update"]
+        constants = {"DETACHED_PROCESS": 8, "CREATE_NEW_PROCESS_GROUP": 512, "CREATE_BREAKAWAY_FROM_JOB": 0x1000000}
+        with ExitStack() as stack:
+            for key, value in constants.items():
+                stack.enter_context(patch.object(subprocess, key, value, create=True))
+            spawn = stack.enter_context(patch.object(subprocess, "Popen"))
+            plain = 8 | 512
+            flags = plain | 0x1000000
+            with patch.dict(os.environ, {"JARO_UPDATE_PROBE": "1"}):
+                start(Path("jaro-update-fixture"))
+                self.assertEqual(spawn.call_args.args[0][1:4], ["-B", "-X", "utf8"])
+                self.assertEqual(spawn.call_args.kwargs["creationflags"], flags)
+                spawn.reset_mock()
+                spawn.side_effect = PermissionError
+                with self.assertRaises(PermissionError):
+                    start(Path("jaro-update-fixture"))
+                spawn.assert_called_once()
+            with patch.dict(os.environ, {"JARO_UPDATE_PROBE": "0"}):
+                spawn.reset_mock()
+                spawn.side_effect = [PermissionError, Mock()]
+                start(Path("jaro-update-fixture"))
+                self.assertEqual([call.kwargs["creationflags"] for call in spawn.call_args_list], [flags, plain])
+
     def test_desktop_relaunch_queues_activation_and_unlocks_on_exit(self):
+        from desktop_owner import wait_for_desktop_release
+
         module = Path(__file__).resolve().parents[1] / "desktop/portable/desktop_instance.py"
         claim_desktop = run_path(str(module))["claim_desktop"]
         with TemporaryDirectory() as directory:
             library = Path(directory) / "library"
+            self.assertTrue(wait_for_desktop_release(library, timeout=0))
+            self.assertFalse(library.exists())
             with claim_desktop(library) as first:
                 self.assertTrue(first.primary)
+                self.assertFalse(wait_for_desktop_release(library, timeout=0))
                 self.assertIsNone(first.take_activation())
                 with claim_desktop(library) as second:
                     self.assertFalse(second.primary)
@@ -109,6 +357,7 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(first.take_activation())
                 with claim_desktop(Path(directory) / "different-library") as other:
                     self.assertTrue(other.primary)
+            self.assertTrue(wait_for_desktop_release(library, timeout=0))
             with claim_desktop(library) as reopened:
                 self.assertTrue(reopened.primary)
                 self.assertIsNone(reopened.take_activation())
@@ -509,12 +758,12 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
         with (TemporaryDirectory() as directory,
               patch("portable_update.latest_release", return_value=(offer.version, offer)),
               patch("portable_update.windows_launcher", return_value=Path("launcher.exe")),
-              patch("portable_update.verified_signer", return_value="publisher"),
+              patch("portable_update.verified_signer", return_value="publisher") as signer,
               patch("portable_update.httpx.AsyncClient", side_effect=lambda **_: client(transport=httpx.MockTransport(response)))):
             root = Path(directory)
             cache = root / "cache"
             partial = cache / (digest + ".partial")
-            for index, phase in enumerate(("error", "ready")):
+            for index, phase in enumerate(("error", "ready", "ready")):
                 with TemporaryDirectory(dir=root) as staging:
                     stage = Path(staging)
                     updater = PortableUpdater("0.0.9", "windows", staging=stage, download_cache=cache)
@@ -526,7 +775,16 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                         self.assertFalse((stage / "installer.exe").exists())
                     else:
                         self.assertEqual((stage / "installer.exe").read_bytes(), installer)
-                        self.assertFalse(partial.exists())
+                        self.assertEqual(partial.read_bytes(), installer)
+                        # The installer used for this launch is independent of the cache.
+                        (stage / "installer.exe").write_bytes(b"changed")
+                        self.assertEqual(partial.read_bytes(), installer)
+            self.assertEqual(sum(call.args[0].name == "installer.exe" for call in signer.await_args_list), 2)
+            unrelated = cache / "keep.txt"
+            unrelated.touch()
+            installed = PortableUpdater(offer.version, "windows", staging=root, download_cache=cache)
+            self.assertEqual((await installed.check())["phase"], "current")
+            self.assertEqual(list(cache.iterdir()), [unrelated])
         self.assertEqual(requests, [(host, offset) for offset in (None, f"bytes={len(prefix)}-")
                                     for host in ("github.com", "release-assets.githubusercontent.com")])
 
@@ -535,13 +793,15 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
         digest = hashlib.sha256(installer).hexdigest()
         offer = Release("0.0.10", "test.exe", 0, len(installer), digest)
         client = httpx.AsyncClient
-        for scenario in ("wrong range", "wrong checksum", "ignored range"):
+        for scenario in ("wrong range", "wrong checksum", "wrong completed cache", "ignored range"):
             with self.subTest(scenario=scenario), TemporaryDirectory() as directory:
                 root = Path(directory)
                 cache = root / "cache"
                 cache.mkdir(mode=0o700)
                 partial = cache / (digest + ".partial")
-                partial.write_bytes(b"x" if scenario == "wrong checksum" else installer[:1])
+                cached = (b"x" * len(installer) if scenario == "wrong completed cache"
+                          else b"x" if scenario == "wrong checksum" else installer[:1])
+                partial.write_bytes(cached)
                 obsolete = cache / ("0" * 64 + ".partial")
                 obsolete.touch()
                 ranges = []
@@ -560,12 +820,13 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                         await stage_installer(offer, root, cache=cache)
                         self.assertEqual((root / "installer.exe").read_bytes(), installer)
                         self.assertEqual(ranges, ["bytes=1-", None])
+                        self.assertEqual(list(cache.iterdir()), [partial])
                     else:
                         with self.assertRaises(ValueError):
                             await stage_installer(offer, root, cache=cache)
                         self.assertFalse((root / "installer.exe").exists())
-                        self.assertEqual(ranges, ["bytes=1-"])
-                self.assertEqual(list(cache.iterdir()), [])
+                        self.assertEqual(ranges, [] if scenario == "wrong completed cache" else ["bytes=1-"])
+                        self.assertEqual(list(cache.iterdir()), [])
 
     async def test_check_reports_platform_specific_current_and_manual_installs(self):
         for kind, suffix in (("debian", ""), ("ubuntu", "_ubuntu24.04")):
@@ -1164,7 +1425,10 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
             with patch("linux_direct.subprocess.Popen", side_effect=start):
                 command = "raise SystemExit(0)"
                 self.assertFalse(linux_direct.start_updated_workspace("launcher", payload, payload, environment, legacy_timeout=1))
-                command = f"from pathlib import Path; import time; time.sleep(.1); Path({str(receipt)!r}).touch()"
+                for invalid in (b"", b"pending\n", b"ready\nextra"):
+                    command = f"from pathlib import Path; Path({str(receipt)!r}).write_bytes({invalid!r})"
+                    self.assertFalse(linux_direct.start_updated_workspace("launcher", payload, payload, environment, legacy_timeout=1))
+                command = f"from pathlib import Path; import time; time.sleep(.1); Path({str(receipt)!r}).write_bytes(b'ready\\n')"
                 self.assertTrue(linux_direct.start_updated_workspace("launcher", payload, payload, environment, legacy_timeout=1))
 
     @unittest.skipIf(sys.platform == "win32", "POSIX startup process group")
@@ -1195,7 +1459,8 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
 
     @unittest.skipIf(sys.platform == "win32", "Linux installation locks and version pointer")
     def test_normal_launcher_recovers_an_abandoned_linux_startup_trial(self):
-        for outcome in ("never switched", "unconfirmed", "missing payload", "confirmed"):
+        for outcome in ("never switched", "unconfirmed", "missing payload", "confirmed", "newer pointer",
+                        "missing pointer", "invalid pointer", "dangling pointer", "confirmed missing pointer"):
             with self.subTest(outcome=outcome), TemporaryDirectory() as directory:
                 profile = Path(directory).resolve()
                 root = profile / "install"
@@ -1221,6 +1486,17 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                     linux_direct.point_to(root, candidate)
                 if outcome == "missing payload":
                     shutil.rmtree(candidate)
+                if outcome in ("missing pointer", "invalid pointer", "dangling pointer", "confirmed missing pointer"):
+                    (root / "current").unlink()
+                if outcome == "invalid pointer":
+                    (root / "current").symlink_to("versions/unrecognized")
+                if outcome == "dangling pointer":
+                    (root / "current").symlink_to("versions/0.0.8")
+                if outcome == "newer pointer":
+                    newer = versions / "0.0.11"
+                    newer.mkdir(mode=0o700)
+                    linux_direct.point_to(root, newer)
+                    (root / "manager.py").write_text(newer.name)
 
                 with patch.dict(os.environ, clear=True), patch("linux_direct.os.execv") as execute:
                     with linux_direct.update_lock(root):
@@ -1232,14 +1508,14 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                                 linux_direct.launch(root, "jaro", [])
                             self.assertEqual(execute.call_args.args[0], str(candidate / "venv/bin/python"))
                             execute.reset_mock()
-                    confirmed = outcome == "confirmed"
+                    confirmed = outcome in ("confirmed", "confirmed missing pointer")
                     if confirmed:
                         (staging / linux_direct.STARTUP_RECEIPT).write_bytes(b"ready\n")
                     with linux_direct.installation_lock(root) if confirmed else nullcontext():
                         linux_direct.launch(root, "jaro", [])
-                    selected = candidate if confirmed else previous
+                    selected = newer if outcome == "newer pointer" else candidate if confirmed else previous
                     self.assertEqual(execute.call_args.args[0], str(selected / "venv/bin/python"))
-                    rolled_back = outcome in ("unconfirmed", "missing payload")
+                    rolled_back = not confirmed and outcome not in ("never switched", "newer pointer")
                     self.assertEqual(os.environ.get("JARO_UPDATE_ERROR"), "rejected" if rolled_back else None)
                 self.assertEqual(linux_direct.active_version(root), selected)
                 self.assertFalse((root / linux_direct.STARTUP_TRIAL).exists())
@@ -1273,12 +1549,17 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                           patch("portable_update.signed_by", return_value=b"publisher"),
                           patch("portable_update.updates_disabled", return_value=False),
                           patch("portable_update.wait_for_launcher", return_value=True) as wait,
-                          patch("portable_update.windows_installation_lock", side_effect=nullcontext),
+                          patch("portable_update.windows_file_lock", return_value=nullcontext()) as lock,
+                          patch("portable_update.windows_installation_lock", side_effect=lambda **_: nullcontext()),
                           patch("portable_update.subprocess.run", side_effect=install),
                           patch("portable_update.subprocess.Popen") as launch):
                         launch.return_value.wait.return_value = 0
                         apply_windows(directory, 100)
                     wait.assert_called_once_with(100)
+                    self.assertEqual(
+                        [(entry.args, entry.kwargs) for entry in lock.call_args_list],
+                        [((launcher.parent.parent / ".update-lock",), {}), ((directory / "installer.exe",), {"read_only": True})],
+                    )
                     self.assertFalse(directory.exists())
                     args, fields = launch.call_args
                     self.assertEqual(args, ([launcher],))
@@ -1287,7 +1568,194 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                     if exit_status:
                         self.assertEqual(PortableUpdater("0.0.9", "windows", previous_error="1").status()["message"], INSTALL_ERROR)
 
+    def test_windows_worker_refuses_installer_changed_during_launcher_shutdown(self):
+        with TemporaryDirectory() as root, TemporaryDirectory(prefix="jaro-update-") as staging:
+            install_root, directory = Path(root), Path(staging)
+            launcher = install_root / "bin/Jaro.exe"
+            pointer = install_root / "current-version"
+            pointer.write_text("0.0.9\n", encoding="ascii")
+            installer = directory / "installer.exe"
+            original = b"verified installer"
+            installer.write_bytes(original)
+            (directory / "restart.json").write_text(json.dumps({
+                "version": "0.0.10", "digest": hashlib.sha256(original).hexdigest(),
+            }))
+
+            def close_launcher(_pid):
+                installer.write_bytes(b"modified installer")
+                return True
+
+            with (patch("portable_update.windows_launcher", return_value=launcher),
+                  patch("portable_update.windows_file_lock", return_value=nullcontext()),
+                  patch("portable_update.updates_disabled", return_value=False),
+                  patch("portable_update.wait_for_launcher", side_effect=close_launcher),
+                  patch("portable_update.signed_by") as signer,
+                  patch("portable_update.install_windows_trial") as install,
+                  patch("portable_update.subprocess.Popen") as launch):
+                apply_windows(directory, 100)
+            signer.assert_not_called()
+            install.assert_not_called()
+            self.assertEqual(pointer.read_text(), "0.0.9\n")
+            self.assertFalse(directory.exists())
+            self.assertEqual(launch.call_args.args, ([launcher],))
+            self.assertEqual(launch.call_args.kwargs["env"]["JARO_UPDATE_ERROR"], "1")
+
+    def test_windows_failed_installer_restores_a_missing_or_invalid_version_pointer(self):
+        contents = b"verified installer"
+        for damaged in (None, b"\xffbroken", b"0.0.11\n"):
+            with self.subTest(damaged=damaged), TemporaryDirectory() as root, TemporaryDirectory(prefix="jaro-update-") as staging:
+                install_root = Path(root)
+                launcher = install_root / "bin/Jaro.exe"
+                pointer = install_root / "current-version"
+                pointer.write_text("0.0.9\n", encoding="ascii")
+                directory = Path(staging)
+                (directory / "installer.exe").write_bytes(contents)
+                (directory / "restart.json").write_text(json.dumps({
+                    "version": "0.0.10", "digest": hashlib.sha256(contents).hexdigest(),
+                }))
+
+                def install(*_args, **_options):
+                    if damaged is None:
+                        pointer.unlink()
+                    else:
+                        pointer.write_bytes(damaged)
+                    return SimpleNamespace(returncode=1)
+
+                with (patch("portable_update.windows_launcher", return_value=launcher),
+                      patch("portable_update.signed_by", return_value=b"publisher"),
+                      patch("portable_update.updates_disabled", return_value=False),
+                      patch("portable_update.wait_for_launcher", return_value=True),
+                      patch("portable_update.windows_file_lock", return_value=nullcontext()),
+                      patch("portable_update.windows_installation_lock", side_effect=nullcontext) as lock,
+                      patch("portable_update.subprocess.run", side_effect=install),
+                      patch("portable_update.subprocess.Popen") as reopen):
+                    apply_windows(directory, 100)
+                lock.assert_called_once()
+                expected = b"0.0.11\n" if damaged == b"0.0.11\n" else b"0.0.9\n"
+                self.assertEqual(pointer.read_bytes(), expected)
+                self.assertEqual(reopen.call_args.args, ([launcher],))
+                self.assertEqual(reopen.call_args.kwargs["env"]["JARO_UPDATE_ERROR"], "1")
+
+    def test_windows_update_keeps_its_recovery_record_until_startup_is_resolved(self):
+        from portable_update import WINDOWS_STARTUP_TRIAL, install_windows_trial
+
+        with TemporaryDirectory() as folder, TemporaryDirectory(prefix="jaro-update-") as staging:
+            root, stage = Path(folder), Path(staging)
+            trial = root / WINDOWS_STARTUP_TRIAL
+            pointer = root / "current-version"
+            pointer.write_text("0.0.9\n", encoding="ascii")
+            digest = "a" * 64
+            expected = f"0.0.9\n0.0.10\n{digest}\n{stage.resolve()}\n"
+
+            def setup(args, **_kwargs):
+                self.assertIn(f"/JAROSTARTUPTRIAL={stage.name}", args)
+                self.assertEqual(trial.read_text(encoding="utf-8"), expected)
+                pointer.write_text("0.0.10\n", encoding="ascii")
+                return SimpleNamespace(returncode=0)
+
+            with (patch("portable_update.subprocess.run", side_effect=setup),
+                  patch("portable_update.windows_installation_lock", return_value=nullcontext()),
+                  patch("portable_update.linux_direct.start_updated_workspace", return_value=None) as start):
+                outcome = install_windows_trial(root / "bin/Jaro.exe", stage, "0.0.9", "0.0.10", digest, {})
+            self.assertEqual(outcome, (True, False))
+            self.assertEqual(trial.read_text(encoding="utf-8"), expected)
+            self.assertEqual(start.call_args.args[3]["JARO_UPDATE_WORKER"], str(os.getpid()))
+
+    def test_windows_update_only_confirms_the_expected_version_under_the_installation_lock(self):
+        contents = b"verified installer"
+        for competing_install in (False, True):
+            with self.subTest(competing_install=competing_install), TemporaryDirectory() as root:
+                install_root = Path(root)
+                launcher = install_root / "bin/Jaro.exe"
+                pointer = install_root / "current-version"
+                pointer.write_text("0.0.9\n", encoding="ascii")
+                locked = False
+
+                @contextmanager
+                def lock(*, exclusive=True):
+                    nonlocal locked
+                    locked = True
+                    if not exclusive and competing_install:
+                        pointer.write_text("0.0.11\n", encoding="ascii")
+                    try:
+                        yield
+                    finally:
+                        locked = False
+
+                def install(*_args, **_options):
+                    pointer.write_text("0.0.10\n", encoding="ascii")
+                    return SimpleNamespace(returncode=0)
+
+                def confirm(*_args, **_options):
+                    self.assertTrue(locked)
+                    self.assertFalse(competing_install)
+                    self.assertEqual(pointer.read_text(encoding="ascii").strip(), "0.0.10")
+                    return True
+
+                with TemporaryDirectory(prefix="jaro-update-") as staging:
+                    directory = Path(staging)
+                    (directory / "installer.exe").write_bytes(contents)
+                    (directory / "restart.json").write_text(json.dumps({
+                        "version": "0.0.10", "digest": hashlib.sha256(contents).hexdigest(),
+                    }))
+                    with (patch("portable_update.windows_launcher", return_value=launcher),
+                          patch("portable_update.signed_by", return_value=b"publisher"),
+                          patch("portable_update.updates_disabled", return_value=False),
+                          patch("portable_update.wait_for_launcher", return_value=True),
+                          patch("portable_update.windows_file_lock", return_value=nullcontext()),
+                          patch("portable_update.windows_installation_lock", side_effect=lock) as acquire,
+                          patch("portable_update.subprocess.run", side_effect=install),
+                          patch("portable_update.linux_direct.start_updated_workspace", side_effect=confirm) as start,
+                          patch("portable_update.prune_windows_versions") as prune,
+                          patch("portable_update.subprocess.Popen") as reopen):
+                        apply_windows(directory, 100)
+                self.assertEqual(acquire.call_args_list[0].kwargs, {"exclusive": False})
+                if competing_install:
+                    start.assert_not_called()
+                    prune.assert_not_called()
+                    self.assertEqual(pointer.read_text(encoding="ascii").strip(), "0.0.11")
+                    reopen.assert_called_once()
+                    self.assertNotIn("JARO_UPDATE_PROBE", reopen.call_args.kwargs["env"])
+                else:
+                    start.assert_called_once()
+                    prune.assert_called_once_with(install_root, "0.0.10", "0.0.9")
+                    reopen.assert_not_called()
+
+    def test_windows_confirmed_update_survives_a_locked_trial_record(self):
+        from portable_update import WINDOWS_STARTUP_TRIAL, install_windows_trial
+
+        with TemporaryDirectory() as folder, TemporaryDirectory(prefix="jaro-update-") as staging:
+            root, stage = Path(folder), Path(staging)
+            pointer, trial = root / "current-version", root / WINDOWS_STARTUP_TRIAL
+            pointer.write_text("0.0.9\n", encoding="ascii")
+            environment = {}
+
+            def setup(*_, **__):
+                pointer.write_text("0.0.10\n", encoding="ascii")
+                return SimpleNamespace(returncode=0)
+
+            def confirm(*_, **__):
+                (stage / "startup.ready").write_text("ready\n", encoding="ascii")
+                return True
+
+            with (patch("portable_update.subprocess.run", side_effect=setup),
+                  patch("portable_update.windows_installation_lock", return_value=nullcontext()),
+                  patch("portable_update.linux_direct.start_updated_workspace", side_effect=confirm),
+                  patch("portable_update.linux_direct.reject_update") as reject,
+                  patch("portable_update.time.sleep"),
+                  patch.object(Path, "unlink", side_effect=PermissionError("Trial file in use.")) as unlink):
+                self.assertEqual(install_windows_trial(root / "bin/Jaro.exe", stage, "0.0.9", "0.0.10",
+                                                      "a" * 64, environment), (True, False))
+            self.assertGreater(unlink.call_count, 1)
+            self.assertTrue(trial.is_file())
+            self.assertTrue((stage / "startup.ready").is_file())
+            self.assertEqual(pointer.read_text(encoding="ascii"), "0.0.10\n")
+            self.assertNotIn("JARO_UPDATE_ERROR", environment)
+            reject.assert_not_called()
+
     def test_windows_update_rolls_back_on_failed_relaunch_and_prunes_old_versions(self):
+        from portable_update import write_version_pointer
+
         with TemporaryDirectory() as root:
             launcher = Path(root) / "Programs/Jaro/bin/Jaro.exe"
             launcher.parent.mkdir(parents=True)
@@ -1313,14 +1781,20 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                     pointer.write_text("0.0.10", encoding="ascii")
                     return SimpleNamespace(returncode=0)
 
+                def restore_pointer(path, version):
+                    self.assertEqual(linux_direct.rejected_update(install_root), digest)
+                    write_version_pointer(path, version)
+
                 first, second, third = Mock(), Mock(), Mock()
                 first.wait.return_value = 1
                 with (patch("portable_update.windows_launcher", return_value=launcher),
                       patch("portable_update.signed_by", return_value=b"CN=Jaro"),
                       patch("portable_update.updates_disabled", return_value=False),
                       patch("portable_update.wait_for_launcher", return_value=True),
-                      patch("portable_update.windows_installation_lock", side_effect=nullcontext) as lock,
+                      patch("portable_update.windows_file_lock", return_value=nullcontext()),
+                      patch("portable_update.windows_installation_lock", side_effect=lambda **_: nullcontext()) as lock,
                       patch("portable_update.subprocess.run", side_effect=install) as setup,
+                      patch("portable_update.write_version_pointer", side_effect=restore_pointer) as restore,
                       patch("portable_update.subprocess.Popen", side_effect=[first, second, third]) as launch):
                     apply_windows(directory, 100)
                     directory.mkdir()
@@ -1331,7 +1805,8 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue((install_root / "versions/0.0.9").is_dir())
                 self.assertEqual(launch.call_count, 3)
                 setup.assert_called_once()
-                lock.assert_called_once()
+                restore.assert_called_once_with(pointer, "0.0.9")
+                self.assertEqual([call.kwargs for call in lock.call_args_list], [{"exclusive": False}, {}])
                 self.assertEqual(launch.call_args_list[0].kwargs["env"].get("JARO_UPDATE_PROBE"), "1")
                 self.assertEqual(launch.call_args_list[1].kwargs["env"].get("JARO_UPDATE_ERROR"), "rejected")
                 self.assertNotIn("JARO_UPDATE_PROBE", launch.call_args_list[-1].kwargs["env"])

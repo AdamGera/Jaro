@@ -3,14 +3,14 @@ import asyncio
 from collections import deque
 from contextlib import ExitStack, aclosing, contextmanager, suppress
 import os
-import struct
 from time import monotonic
 import wave
 
 import numpy as np
 
 from native_recordings import (open_portable_recording_marker, portable_draft_frames as draft_frames,
-                               recording_marker, recording_metadata, source_tracks, write_recording_metadata)
+                               recording_marker, recording_metadata, repair_portable_draft, source_tracks,
+                               trim_portable_pcm, write_recording_metadata)
 from meeting_rolling import rolling_path
 from rumble_model import SAMPLE_RATE
 
@@ -21,6 +21,7 @@ HISTORY_BLOCKS = 30
 VOICE_FRAME = SAMPLE_RATE // 50
 RELEASE_BASE = SAMPLE_RATE // 5
 RELEASE_CAP = 3 * RELEASE_BASE
+QUIET_TAIL_MINIMUM = 2 * VOICE_FRAME
 DICTATION_STALL = 4
 
 
@@ -195,25 +196,48 @@ class PortableRecording:
             return
         frames = min(self.frames, cutoff if cutoff is not None else release + RELEASE_CAP)
         if frames < self.frames:
-            trim_pcm(self.path, frames)
+            trim_portable_pcm(self.path, frames)
             self.frames = frames
 
 
 def release_cutoff(offset, data, release):
-    """Keep 200 ms, extending up to 600 ms for a word still in progress."""
+    """Shorten confirmed quiet, or keep the normal tail with room for continuing speech."""
     captured = offset + len(data) // FRAME_BYTES
     base, cap = release + RELEASE_BASE, release + RELEASE_CAP
-    if captured < base:
+    if captured < release + QUIET_TAIL_MINIMUM:
         return None
     start = max(0, (base - offset) // VOICE_FRAME)
     count = len(data) // (VOICE_FRAME * FRAME_BYTES)
     samples = np.frombuffer(data, dtype="<i2", count=count * VOICE_FRAME).reshape(-1, VOICE_FRAME)
     levels = 20 * np.log10(np.maximum(1e-9, np.std(samples, axis=1) / 32768))
+    # Both capture transports can fill holes with digital silence. Only received signal
+    # at the noise floor can confirm quiet on these raw PCM streams.
+    signal = np.any(samples, axis=1)
     voice = []
+    quiet = []
     floor = levels[0] if len(levels) else -90
-    for level in levels:
+    for level, present in zip(levels, signal):
         floor = max(-90, min(level, floor + .06))
         voice.append(level > max(-55, floor + 12))
+        quiet.append(present and level <= max(-70, floor + 4))
+
+    released = (release - offset) // VOICE_FRAME
+    if 0 <= released < count and any(voice[:released]):
+        quiet_before = 0
+        for is_quiet in reversed(quiet[max(0, released - 10):released]):
+            if not is_quiet:
+                break
+            quiet_before += 1
+        if quiet_before >= 3:
+            cutoff = release + max(QUIET_TAIL_MINIMUM, RELEASE_BASE - quiet_before * VOICE_FRAME)
+            last = (cutoff - offset) // VOICE_FRAME
+            # The frame containing the deadline must be complete. Also preserve any later
+            # energy within the normal grace period that the recorder has already sent.
+            if last < count and all(quiet[released:min(count, start + 1)]):
+                return cutoff
+    if captured < base:
+        return None
+
     heard = gap = 0
     for speaking in reversed(voice[:start]):
         if speaking:
@@ -235,25 +259,18 @@ def release_cutoff(offset, data, release):
     return cap if captured >= cap else None
 
 
-def trim_pcm(path, frames):
-    size = frames * FRAME_BYTES
-    # private_wav writes a fixed 44-byte header for mono PCM.
-    with path.open("r+b") as file:
-        file.seek(4)
-        file.write(struct.pack("<I", size + 36))
-        file.seek(40)
-        file.write(struct.pack("<I", size))
-        file.truncate(size + 44)
-
-
-def draft_tracks(path, committed_frames):
+def draft_tracks(path, committed_frames, *, recovery=False):
     tracks = {}
     for kind, track in source_tracks(path).items():
+        if recovery:
+            if repair_portable_draft(track, expected_frames=committed_frames) == committed_frames:
+                tracks[kind] = track
+            continue
         frames = draft_frames(track)
         if frames < committed_frames:
             continue
         if frames > committed_frames:
-            trim_pcm(track, committed_frames)
+            trim_portable_pcm(track, committed_frames)
         tracks[kind] = track
     return tracks
 

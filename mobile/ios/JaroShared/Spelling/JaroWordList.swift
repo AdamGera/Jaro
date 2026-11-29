@@ -3,9 +3,9 @@ import Foundation
 
 /// One of Jaro's own sorted word lists beside a language's typing model, the same files Android
 /// ships: `<code>.valid`, the real words outside the model (`build-valid-words.py`), and
-/// `<code>.capitals`, how often the books write a word with a capital (`build-capitals.py`).
-/// One lowercase NFC spelling per line, alone or followed by a tab and a number (a cost, a
-/// percent), sorted by its UTF-8 bytes, newline-terminated. The file is memory-mapped read-only, like the `.jarotm` models,
+/// `<code>.capitals`, the share of capitalized uses, and `<code>.spellings`, preferred casing.
+/// Each line has a lowercase NFC key with an optional tab and value, sorted by UTF-8 key
+/// bytes and ending in a newline. The file is memory-mapped read-only, like the `.jarotm` models,
 /// and searched in place by bisection: no copy and no set, so a 5 MB list costs only the clean
 /// pages its lookups touch, which iOS can drop under pressure.
 nonisolated final class JaroWordList: @unchecked Sendable {
@@ -49,6 +49,12 @@ nonisolated final class JaroWordList: @unchecked Sendable {
         return value
     }
 
+    /// The spelling after the tab, if present.
+    func text(of word: String) -> String? {
+        guard let (end, next) = line(of: word), end + 1 < next else { return nil }
+        return String(decoding: UnsafeBufferPointer(start: base + end + 1, count: next - end - 1), as: UTF8.self)
+    }
+
     /// Where `word`'s line ends (its tab or newline) and where its newline is.
     private func line(of word: String) -> (end: Int, next: Int)? {
         var word = word
@@ -77,7 +83,7 @@ nonisolated final class JaroWordList: @unchecked Sendable {
         }
     }
 
-    /// A language's list in the keyboard's bundle (`kind` "valid" or "capitals"), mapped once per
+    /// A language's list in the keyboard's bundle, mapped once per
     /// process; nil when the build has none, as `TypingDecoderModel.bundled` finds the model.
     @MainActor static func bundled(_ language: String, _ kind: String = "valid") -> JaroWordList? {
         let name = language + "." + kind

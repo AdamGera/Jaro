@@ -134,6 +134,16 @@ final class KeyboardKeyPlaneView: UIView {
                     drawText(lower, in: CGRect(x: labelFrame.minX, y: labelFrame.midY - 0.2 * half, width: labelFrame.width, height: half), font: font, color: palette.textBase)
                     continue
                 }
+                let alternate = engine.keyFlicksEnabled ? key.flick : nil
+                if let alternate, engine.showsFlickAlternate(for: key) {
+                    drawText(alternate, in: labelFrame, font: LabelStyle.symbol.scaled(by: labelScale).font, color: palette.textBase)
+                    continue
+                }
+                if let alternate {
+                    let hintFrame = labelFrame.insetBy(dx: 4, dy: 2)
+                    let corner = CGRect(x: hintFrame.maxX - 16, y: hintFrame.minY, width: 16, height: 14)
+                    drawText(alternate, in: corner, font: .systemFont(ofSize: 11), color: palette.textMuted)
+                }
                 var label = Self.keycapLabel(engine.keycapLabel(for: key))
                 let isUpperLetter = layout.layer == .letters && engine.keycapsUppercase && label.first?.isUppercase == true
                 var style = isLandscape
@@ -550,8 +560,11 @@ final class KeyboardKeyPlaneView: UIView {
     }
 
     func moved(id: Int, sample: TypingLogTouchSample) {
-        // A letter touch that went a key's pitch is a swipe: it moves the trail, not the keys.
-        if let swipe, swipe.moved(id: id, to: sample.point, time: sample.timestamp) {
+        // A downward flick stays on its first key. Other long strokes can start swipe typing.
+        if engine.claimsFlick(id: id, toward: sample.point) {
+            cancelAccentTimer(for: id)
+            swipe?.forget(id)
+        } else if let swipe, swipe.moved(id: id, to: sample.point, time: sample.timestamp) {
             cancelAccentTimer(for: id)
             typingLog?.touch(.moved, id: id, sample: sample, key: nil, under: engine.layout.hitTest(sample.point))
             return

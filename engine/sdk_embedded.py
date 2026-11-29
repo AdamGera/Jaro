@@ -274,8 +274,8 @@ def verify_service(connection, record, *, identify_path=SDK_PATH + "/identify"):
     connection.auto_open = False
 
 
-def sdk_service_status(record):
-    """Return the verified service's health, or None if it stopped listening."""
+def sdk_service_health(record):
+    """Return the verified health reply, or None if the service stopped listening."""
     connection = HTTPConnection("127.0.0.1", record["port"], timeout=3)
     try:
         try:
@@ -285,14 +285,19 @@ def sdk_service_status(record):
         verify_service(connection, record)
         connection.request("GET", SDK_PATH + "/health", headers={"Authorization": "Bearer " + record["token"]})
         response = connection.getresponse()
-        status = json.loads(response.read(4096)).get("status")
+        health = json.loads(response.read(4096))
+        status = health.get("status")
         if response.status != 200 or status not in ("loading", "ready", "error", "stopping"):
             raise ValueError("Invalid service health.")
-        return status
+        return health
     except (OSError, HTTPProtocolError, ValueError, AttributeError) as error:
         raise RuntimeError("Could not check the local Jaro transcription service.") from error
     finally:
         connection.close()
+
+
+def sdk_service_status(record):
+    return (sdk_service_health(record) or {}).get("status")
 
 
 def sdk_transcription(record, audio, languages):

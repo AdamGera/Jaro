@@ -274,11 +274,24 @@ export function isSettledMeeting(session?: Pick<SavedSession, "meeting" | "statu
   return !!session?.meeting && session.status !== "processing" && !session.finalizationPending
 }
 
-export class MissingSessionError extends Error {}
+export class MissingSessionError extends Error {
+  readonly archivedMeeting: boolean
+
+  constructor(message: string, archivedMeeting = false) {
+    super(message)
+    this.archivedMeeting = archivedMeeting
+  }
+}
 
 export async function readSession(id: string, signal?: AbortSignal): Promise<SavedSession> {
   const response = await fetch(`/api/sessions/${id}`, { cache: "no-store", signal })
-  if (response.status === 404) throw new MissingSessionError("Session no longer exists.")
+  if (response.status === 404) {
+    const failure = await response.json().catch(() => null)
+    if (failure?.code === "silent-meeting-archived" && typeof failure.detail === "string") {
+      throw new MissingSessionError(failure.detail, true)
+    }
+    throw new MissingSessionError("Session no longer exists.")
+  }
   if (!response.ok) throw new Error("Could not open this session.")
   return response.json()
 }

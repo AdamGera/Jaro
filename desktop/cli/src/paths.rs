@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::FromRawFd;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
@@ -33,20 +33,34 @@ pub fn expanduser(path: &str) -> PathBuf {
 }
 
 pub fn library_path() -> PathBuf {
-    if let Ok(configured) = env::var("RUMBLE_DATA_DIR") {
-        if !configured.is_empty() {
-            return expanduser(&configured);
+    let root = if let Some(configured) = env::var("RUMBLE_DATA_DIR").ok().filter(|value| !value.is_empty()) {
+        expanduser(&configured)
+    } else if cfg!(target_os = "macos") {
+        home_dir().join("Library/Application Support/Rumble")
+    } else if let Some(xdg) = env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|path| path.is_absolute()) {
+        xdg.join("jaro")
+    } else {
+        home_dir().join(".local/share/jaro")
+    };
+    // Use the engine's canonical library path for asset paths and library identity.
+    resolve_library_path(&root)
+}
+
+fn resolve_library_path(root: &Path) -> PathBuf {
+    let Ok(absolute) = std::path::absolute(root) else { return root.to_path_buf() };
+    for ancestor in absolute.ancestors() {
+        if let Ok(mut resolved) = ancestor.canonicalize() {
+            for component in absolute.strip_prefix(ancestor).unwrap().components() {
+                match component {
+                    Component::Normal(name) => resolved.push(name),
+                    Component::ParentDir => { resolved.pop(); }
+                    _ => {}
+                }
+            }
+            return resolved;
         }
     }
-    if cfg!(target_os = "macos") {
-        return home_dir().join("Library/Application Support/Rumble");
-    }
-    if let Ok(xdg) = env::var("XDG_DATA_HOME") {
-        if !xdg.is_empty() {
-            return expanduser(&xdg).join("jaro");
-        }
-    }
-    home_dir().join(".local/share/jaro")
+    absolute
 }
 
 pub fn log_directory() -> PathBuf {
@@ -298,6 +312,18 @@ pub fn casefold(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_library_path_resolves_existing_ancestors_before_creation() {
+        let temp = env::temp_dir().canonicalize().unwrap();
+        let fixture = temp.join(format!("jaro-path-test-{}", random_hex(8).unwrap()));
+        std::fs::create_dir(&fixture).unwrap();
+        let alias = fixture.join("alias");
+        std::os::unix::fs::symlink(&temp, &alias).unwrap();
+        let resolved = resolve_library_path(&alias.join("missing/../jaro-test-library"));
+        std::fs::remove_dir_all(fixture).unwrap();
+        assert_eq!(resolved, temp.join("jaro-test-library"));
+    }
 
     #[test]
     fn test_hmac_sha256_known_vector() {

@@ -599,6 +599,30 @@ static void testMeetingAnnouncements(void) {
     puts("Meeting status announced start, audio transitions, save, and transcript readiness without repeating meter and old events.");
 }
 
+static void testSilentMeetingCompletion(void) {
+    NSString *silent = NSUUID.UUID.UUIDString.lowercaseString;
+    NSString *previous = NSUUID.UUID.UUIDString.lowercaseString;
+    NSString *notice = @"No speech was detected. The meeting moved to Trash.";
+    SpeakingMeeting *meeting = [[SpeakingMeeting alloc] initWithManaged:NO
+        start:^(NSDictionary *options, BOOL prompt, JardDictationReply reply) {
+            assert(NO);
+        } send:^(NSString *command, NSDictionary *options, JardDictationReply reply) {
+            if ([command isEqual:@"jard.meetingCompletion"]) {
+                assert([options[@"session"] isEqual:silent]);
+                reply(@{@"status": @"discarded", @"message": notice}, nil);
+            } else {
+                assert([command isEqual:@"jard.latestMeeting"]);
+                reply(@{@"session": previous}, nil);
+            }
+        } changed:nil];
+    meeting.announcements = NSMutableArray.array;
+    [meeting finish:nil session:silent];
+    assert([meeting.status[@"phase"] isEqual:@"idle"] && [meeting.status[@"message"] isEqual:notice]);
+    assert(!meeting.panel && [meeting.announcements.lastObject isEqual:notice]);
+    assert([[NSUserDefaults.standardUserDefaults stringForKey:@"JardLastMeetingSession"] isEqual:previous]);
+    [meeting shutdown];
+}
+
 static void testTitledMeeting(void) {
     NSString *title = @"A named meeting";
     NSString *session = NSUUID.UUID.UUIDString.lowercaseString;
@@ -659,8 +683,10 @@ static void testTitledMeeting(void) {
     NSRect row = stop.frame;
     [stop performClick:nil];
     assert(stops == 1 && [stop.title isEqual:@"Stopping…"] && !stop.enabled && NSEqualRects(stop.frame, row));
-    assert(meeting.recordingMeter && [[meeting status][@"phase"] isEqual:@"saving"]);
-    [meeting request:@{@"action": @"stop"} reply:^(id result, NSString *error) { assert(error); }];
+    assert(meeting.recordingMeter && [[meeting status][@"phase"] isEqual:@"stopping"]);
+    [meeting request:@{@"action": @"stop"} reply:^(id result, NSString *error) {
+        assert(!error && ![result[@"changed"] boolValue] && [result[@"phase"] isEqual:@"stopping"]);
+    }];
     assert(stops == 1);
     [meeting handleCapture:@{@"meeting": take, @"event": @"finished", @"seconds": @6.5}];
     NSTimeInterval resultAt = meeting.recordingResultAt;
@@ -792,6 +818,67 @@ static void testManagedMeetings(void) {
     [reopened shutdown];
 }
 
+static void testStopDuringStartup(BOOL denyPermission) {
+    __block NSString *take;
+    __block JardDictationReply opened;
+    __block JardDictationReply saved;
+    __block NSUInteger starts = 0, stops = 0, replies = 0;
+    JardMeetings *meeting = [[JardMeetings alloc] initWithManaged:NO
+        start:^(NSDictionary *options, BOOL prompt, JardDictationReply reply) {
+            take = options[@"meeting"];
+            opened = [reply copy];
+            starts++;
+        } send:^(NSString *command, NSDictionary *options, JardDictationReply reply) {
+            if ([command isEqual:@"jard.stopMeeting"]) {
+                assert([options[@"meeting"] isEqual:take]);
+                stops++;
+                saved = [reply copy];
+            } else {
+                assert([command isEqual:@"jard.meetingCompletion"]);
+                reply(@{@"status": @"complete", @"hasSpeech": @YES}, nil);
+            }
+        } changed:nil];
+    [meeting startWithEstablishedPermissionsTitle:@"First meeting" reply:^(id result, NSString *error) {
+        assert(denyPermission ? error != nil : [result[@"phase"] isEqual:@"stopping"]);
+    }];
+    assert([[meeting status][@"phase"] isEqual:@"starting"]);
+    [meeting request:@{@"action": @"stop"} reply:^(id result, NSString *error) {
+        assert(denyPermission ? [error containsString:@"Microphone access"] : !error && [result[@"phase"] isEqual:@"finished"]);
+        replies++;
+    }];
+    assert([[meeting status][@"phase"] isEqual:@"stopping"] && [[meeting status][@"title"] isEqual:@"First meeting"]);
+    [meeting request:@{@"action": @"stop"} reply:^(id result, NSString *error) {
+        assert(!error && [result[@"phase"] isEqual:@"stopping"] && ![result[@"changed"] boolValue]);
+    }];
+    [meeting startWithEstablishedPermissionsTitle:@"Second meeting" reply:^(id result, NSString *error) {
+        assert(!result && [error containsString:@"current meeting is stopping"]);
+    }];
+    [meeting handleCapture:@{@"meeting": NSUUID.UUID.UUIDString, @"event": @"started"}];
+    assert(meeting.busy && starts == 1 && stops == 0 && replies == 0);
+    JardDictationReply completeStart = opened;
+    opened = nil;
+    if (denyPermission) {
+        completeStart(@{@"permission": @"mic"}, @"Fixture permission refusal.");
+        assert(replies == 1 && !meeting.busy && stops == 0);
+        assert([[meeting status][@"phase"] isEqual:@"permission"]);
+    } else {
+        completeStart(@{}, nil);
+        assert(stops == 0);
+        NSDictionary *began = @{@"meeting": take, @"event": @"started"};
+        [meeting handleCapture:began];
+        [meeting handleCapture:began];
+        assert(stops == 1 && replies == 0 && [meeting.status[@"phase"] isEqual:@"stopping"]);
+        [meeting handleCapture:@{@"meeting": take, @"event": @"finished", @"seconds": @.25}];
+        assert(meeting.busy && [meeting.status[@"phase"] isEqual:@"saving"]);
+        [meeting handleCapture:@{@"meeting": take, @"event": @"accepted", @"id": NSUUID.UUID.UUIDString}];
+        JardDictationReply completeStop = saved;
+        saved = nil;
+        completeStop(nil, nil);
+        assert(replies == 1 && !meeting.busy);
+    }
+    [meeting shutdown];
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -813,7 +900,11 @@ int main(void) {
         puts("Record requested capture immediately, preserved the offer panel, and delayed Starting until a slow open.");
         testMeetingWindow();
         testMeetingAnnouncements();
+        testSilentMeetingCompletion();
         testTitledMeeting();
+        testStopDuringStartup(NO);
+        testStopDuringStartup(YES);
+        puts("Stop during startup kept the meeting ID, refused Record, and settled once on saved audio or permission denial.");
         testManagedMeetings();
         testCopyLatestMeeting();
         puts("The capsule kept an explicit title through permission retry, duplicate Start, and completion.");

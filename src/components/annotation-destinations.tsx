@@ -207,52 +207,54 @@ function AnnotationDestinationPicker({ native, id, agent, annotation, disabled, 
         onOpenAutoFocus={event => { event.preventDefault(); search.current?.focus() }}
         onCloseAutoFocus={event => { event.preventDefault(); onRestoreFocus() }}>
         <Dialog.Title>Send to {name}</Dialog.Title>
-        <Dialog.Description>{agent === "t3"
-          ? "Send the overview, transcript, My Notes, and paths to local images to an existing chat."
-          : "Send the overview, transcript, My Notes, and available images to an existing chat."}</Dialog.Description>
         <label className="annotation-destination-search">
           <Search aria-hidden="true" />
           <input ref={search} aria-label={`Search ${name} sessions`} placeholder="Search title, project, or session ID"
             maxLength={300} value={query} disabled={sending} onChange={event => { reset(); setQuery(event.target.value) }} />
         </label>
-        {failure && <p role="alert">{failure}</p>}
-        {!results && !failure && <p role="status">Looking for {name} sessions…</p>}
-        {results?.warning && <p role="status">{results.warning}</p>}
-        {results && !results.warning && !results.sessions.length && <p role="status">{query ? "No matching sessions." : "No open sessions."}</p>}
-        {!!results?.sessions.length && <div role="radiogroup" aria-label={`${name} sessions`} className="annotation-destination-list">
-          {results.sessions.map(session => <label key={session.id} className="annotation-destination-row">
-            <input type="radio" name={group} checked={target === session.id} disabled={sending}
-              onChange={() => { setFailure(""); setTarget(session.id) }} />
-            <span>
-              <strong>{session.title}</strong>
-              {session.directory && <small title={session.directory}>{session.directory}</small>}
-              {results.suggestion?.sessionId === session.id && <small className="annotation-destination-reason">{results.suggestion.reason}</small>}
-            </span>
-          </label>)}
-        </div>}
-        {scope && <div className="annotation-destination-rule">
-          {results?.rule && <div>
-            <p role="status">{results.rule.title} {results.rule.available ? "· Saved for " : "· Unavailable · Saved for "}
-              {results.rule.scope.label}{results.rule.automatic && " · Automatic"}</p>
-            <Button size="sm" variant="ghost" disabled={sending || disabled} onClick={() => void editRule("forget")}>Forget</Button>
+        <div className="annotation-destination-body">
+          <Dialog.Description>{agent === "t3"
+            ? "Send the overview, transcript, My Notes, and paths to local images to an existing chat."
+            : "Send the overview, transcript, My Notes, and available images to an existing chat."}</Dialog.Description>
+          {failure && <p role="alert">{failure}</p>}
+          {!results && !failure && <p role="status">Looking for {name} sessions…</p>}
+          {results?.warning && <p role="status">{results.warning}</p>}
+          {results && !results.warning && !results.sessions.length && <p role="status">{query ? "No matching sessions." : "No open sessions."}</p>}
+          {!!results?.sessions.length && <div role="radiogroup" aria-label={`${name} sessions`} className="annotation-destination-list">
+            {results.sessions.map(session => <label key={session.id} className="annotation-destination-row">
+              <input type="radio" name={group} checked={target === session.id} disabled={sending}
+                onChange={() => { setFailure(""); setTarget(session.id) }} />
+              <span>
+                <strong>{session.title}</strong>
+                {session.directory && <small title={session.directory}>{session.directory}</small>}
+                {results.suggestion?.sessionId === session.id && <small className="annotation-destination-reason">{results.suggestion.reason}</small>}
+              </span>
+            </label>)}
           </div>}
-          {target && <div>
-            <label>Use this destination for
-              <select aria-label="Destination scope" value={`${scope.kind}:${scope.key}`} disabled={sending}
-                onChange={event => setRuleScope(event.target.value)}>
-                {results?.scopes?.map(item => {
-                  const value = `${item.kind}:${item.key}`
-                  return <option key={value} value={value}>{item.label}</option>
-                })}
-              </select>
-            </label>
-            <Button size="sm" variant="outline" disabled={sending || disabled || !results?.service} onClick={() => void editRule("remember")}>Remember destination</Button>
+          {scope && <div className="annotation-destination-rule">
+            {results?.rule && <div>
+              <p role="status">{results.rule.title} {results.rule.available ? "· Saved for " : "· Unavailable · Saved for "}
+                {results.rule.scope.label}{results.rule.automatic && " · Automatic"}</p>
+              <Button size="sm" variant="ghost" disabled={sending || disabled} onClick={() => void editRule("forget")}>Forget</Button>
+            </div>}
+            {target && <div>
+              <label>Use this destination for
+                <select aria-label="Destination scope" value={`${scope.kind}:${scope.key}`} disabled={sending}
+                  onChange={event => setRuleScope(event.target.value)}>
+                  {results?.scopes?.map(item => {
+                    const value = `${item.kind}:${item.key}`
+                    return <option key={value} value={value}>{item.label}</option>
+                  })}
+                </select>
+              </label>
+              <Button size="sm" variant="outline" disabled={sending || disabled || !results?.service} onClick={() => void editRule("remember")}>Remember destination</Button>
+            </div>}
+            {target && <label className="annotation-auto-option">
+              <input type="checkbox" checked={automatic} disabled={sending} onChange={event => setAutomatic(event.target.checked)} />
+              Automatically send future matching annotations after a countdown
+            </label>}
           </div>}
-          {target && <label className="annotation-auto-option">
-            <input type="checkbox" checked={automatic} disabled={sending} onChange={event => setAutomatic(event.target.checked)} />
-            Automatically send future matching annotations after a countdown
-          </label>}
-        </div>}
+        </div>
         <div className="note-language-actions">
           <Button variant="ghost" size="sm" disabled={sending} onClick={() => { reset(); setAttempt(value => value + 1) }}>Refresh</Button>
           <Dialog.Close asChild><Button variant="outline" size="sm" disabled={sending}>Cancel</Button></Dialog.Close>

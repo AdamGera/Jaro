@@ -115,7 +115,28 @@ def open_portable_recording_marker(marker, *, create=False):
     return claim
 
 
-def portable_draft_frames(path):
+def portable_pcm_layout(path):
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        with path.open("rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 44 <= info.st_size <= 0xFFFFFFFF:
+                return None
+            header = stream.read(44)
+    except OSError:
+        return None
+    if (len(header) != 44 or header[:4] != b"RIFF" or header[8:16] != b"WAVEfmt "
+            or struct.unpack_from("<IHHIIHH", header, 16) != (16, 1, 1, PORTABLE_RECORDING_RATE, 2 * PORTABLE_RECORDING_RATE, 2, 16)
+            or header[36:40] != b"data"):
+        return None
+    return header, info.st_size
+
+
+def portable_draft_frames(path, *, recovery=False):
+    if recovery and (layout := portable_pcm_layout(path)):
+        # The portable recorder writes only PCM after its fixed header.
+        return (layout[1] - 44) // 2
     if path.is_symlink() or not path.is_file():
         return 0
     try:
@@ -125,6 +146,33 @@ def portable_draft_frames(path):
             return min(audio.getnframes(), max(0, path.stat().st_size - 44) // 2)
     except (EOFError, OSError, wave.Error):
         return 0
+
+
+def trim_portable_pcm(path, frames):
+    size = frames * 2
+    with path.open("r+b") as file:
+        file.seek(4)
+        file.write(struct.pack("<I", size + 36))
+        file.seek(40)
+        file.write(struct.pack("<I", size))
+        file.truncate(size + 44)
+
+
+def repair_portable_draft(path, expected_frames=None):
+    layout = portable_pcm_layout(path)
+    if layout is None:
+        return portable_draft_frames(path)
+    header, length = layout
+    frames = (length - 44) // 2
+    if not frames or (expected_frames is not None and frames < expected_frames):
+        return frames
+    if expected_frames is not None:
+        frames = expected_frames
+    size = frames * 2
+    if (length != size + 44 or struct.unpack_from("<I", header, 4)[0] != size + 36
+            or struct.unpack_from("<I", header, 40)[0] != size):
+        trim_portable_pcm(path, frames)
+    return frames
 
 
 def portable_meeting_drafts(folder):
@@ -140,7 +188,7 @@ def portable_meeting_drafts(folder):
             with open_portable_recording_marker(marker) as claim:
                 metadata = recording_metadata(claim)
                 provider = metadata.get("meetingProvider")
-                if not isinstance(provider, str) or not provider or not (frames := portable_draft_frames(path)):
+                if not isinstance(provider, str) or not provider or not (frames := portable_draft_frames(path, recovery=True)):
                     continue
                 modified = path.stat().st_mtime
         except (OSError, ValueError):
@@ -157,8 +205,10 @@ def is_meeting_stage(path, metadata=None):
             with recording_marker(path).open("rb") as claim:
                 metadata = recording_metadata(claim)
     provider = metadata.get("meetingProvider")
-    return (isinstance(provider, str) and bool(provider)
-            or any(track.is_file() for track in source_tracks(path).values()))
+    if isinstance(provider, str) and provider:
+        return True
+    # Older meeting drafts were identified by the presence of source sidecars.
+    return metadata.get("recordingMode") != "both" and any(track.is_file() for track in source_tracks(path).values())
 
 
 def list_drafts(folder):

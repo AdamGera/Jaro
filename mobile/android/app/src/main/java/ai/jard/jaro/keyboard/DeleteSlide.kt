@@ -44,21 +44,36 @@ internal class DeleteSlide(private val target: KeyboardTextTarget, private val c
         }
         /** Cumulative UTF-16 lengths of the last words of [before], nearest first. */
         fun wordLengths(before: String): IntArray {
+            val boundaries = ArrayList<Int>()
+            forEachGrapheme(before) { start, _ -> boundaries.add(start) }
             val out = ArrayList<Int>()
-            var i = before.length
-            while (i > 0) {
-                while (i > 0 && !isWordCharacter(before, i)) i = previous(before, i)
-                while (i > 0 && isWordCharacter(before, i)) i = previous(before, i)
-                out.add(before.length - i)
+            var index = boundaries.size
+            while (index > 0) {
+                while (index > 0 && !isWordCharacter(before, boundaries[index - 1])) index--
+                while (index > 0 && isWordCharacter(before, boundaries[index - 1])) index--
+                out.add(before.length - boundaries[index])
             }
             return out.toIntArray()
         }
-        private fun previous(text: String, i: Int) = if (i >= 2 && Character.isLowSurrogate(text[i - 1]) && Character.isHighSurrogate(text[i - 2])) i - 2 else i - 1
-        /** Letters, digits, emoji and the apostrophe inside "don't" belong to a word. */
-        private fun isWordCharacter(text: String, end: Int): Boolean {
-            val c = text.codePointBefore(end)
+        /** Letters, digits, emoji and apostrophes belong to a word. */
+        private fun isWordCharacter(text: String, start: Int): Boolean {
+            val c = text.codePointAt(start)
             return Character.isLetterOrDigit(c) || c == '_'.code || c == '\''.code || c == '’'.code ||
                 Character.getType(c) == Character.OTHER_SYMBOL.toInt() || Character.getType(c) == Character.NON_SPACING_MARK.toInt()
         }
     }
+}
+
+internal object HeldDeleteWords {
+    const val DEFAULT_DELAY = 500
+    const val MIN_DELAY = 200
+    const val MAX_DELAY = 1000
+    const val DELAY_STEP = 50
+    const val DEFAULT_ACCELERATION = 20
+    const val MAX_ACCELERATION = 50
+    const val ACCELERATION_STEP = 5
+    const val MIN_GAP = 90L
+
+    fun nextGap(gap: Long, acceleration: Int): Long =
+        Math.round(gap * (100 - acceleration) / 100.0).coerceAtLeast(MIN_GAP)
 }

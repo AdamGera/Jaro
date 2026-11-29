@@ -223,14 +223,15 @@ class QuickDictationActivity : ComponentActivity() {
 }
 
 @androidx.compose.runtime.Composable
-private fun QuickSheet(phase: SpeechPhase, note: String?, copied: Boolean, micNeedsSettings: Boolean,
-                       dismiss: () -> Unit, primary: () -> Unit, settings: () -> Unit) {
+internal fun QuickSheet(phase: SpeechPhase, note: String?, copied: Boolean, micNeedsSettings: Boolean,
+                        dismiss: () -> Unit, primary: () -> Unit, settings: () -> Unit, description: String? = null) {
     val none = remember { MutableInteractionSource() }
     // A tap outside the sheet closes it, as Back does.
     Box(Modifier.fillMaxSize().clickable(none, null, onClick = dismiss).safeDrawingPadding().padding(12.dp),
         contentAlignment = Alignment.BottomCenter) {
         Card(Modifier.widthIn(max = 520.dp).clickable(remember { MutableInteractionSource() }, null) {}) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (description != null) Label(description, muted = true, size = 15, lines = 3)
                 val line = when {
                     note != null -> note
                     copied -> stringResource(R.string.quick_copied)

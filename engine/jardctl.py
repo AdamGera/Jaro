@@ -1,8 +1,9 @@
 """Local status, dictation, sessions, meetings, annotations, history, and file transcription for Jaro."""
 import argparse
 import asyncio
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 import errno
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ from uuid import UUID
 import httpx
 
 from annotation_agent_skill import AGENTS, manage as manage_annotation_guide
-from diagnostics import EVENT_LOG, PROCESS_LOG, tail_log
+from diagnostics import EVENT_LOG, PROCESS_LOG, open_log, tail_log
 from dictation_settings import SETTINGS_LIMIT, validate_changes
 from engine_lifecycle import PORT, URL, desktop_control_path, library_path, read_native_token, running_engine
 from engine_paths import ENGINE_ROOT, WORKSPACE_ROOT
@@ -43,8 +44,8 @@ from session_store import MissingSession, SessionStore
 
 CONTROL_LIMIT = 4 * 1024 * 1024
 MACOS_ONLY_COMMANDS = frozenset({
-    "start", "quit", "restart", "window", "settings",
-    "launch-at-login", "check-for-updates", "update-channel",
+    "window", "settings",
+    "update-channel",
 })
 
 
@@ -294,17 +295,101 @@ def watch_meetings(token):
                     print(line.removeprefix("data: "), flush=True)
 
 
-def portable_engine_status(root):
+def portable_engine_health(root, *, require_desktop=False):
     from sdk_discovery import read_sdk_record
-    from sdk_embedded import sdk_service_status
+    from sdk_embedded import sdk_service_health
 
     try:
         record = read_sdk_record(root)
     except RuntimeError as error:
         if isinstance(error.__cause__, FileNotFoundError):
-            return "stopped"
+            return None
         raise
-    return sdk_service_status(record) or "stopped"
+    health = sdk_service_health(record)
+    if require_desktop and health and health.get("desktop") is not True:
+        raise RuntimeError("The running Jaro engine has not confirmed desktop ownership. Open Jaro directly.")
+    return health
+
+
+def portable_engine_status(root):
+    return (portable_engine_health(root) or {}).get("status", "stopped")
+
+
+def start_portable_desktop(root, *, hidden=False, launcher=None):
+    from portable_login import installed_launcher
+
+    def startup_health():
+        try:
+            return portable_engine_health(root, require_desktop=True)
+        except RuntimeError as error:
+            # The discovery record can outlive a connection interrupted during startup.
+            if not isinstance(error.__cause__, (ConnectionError, TimeoutError, IncompleteRead)):
+                raise
+            return None
+
+    health = startup_health()
+    if health and health["status"] == "stopping":
+        raise RuntimeError("Jaro is finishing shutdown. Try again after it closes.")
+    if health:
+        return {"status": "running", "engine": health["status"], "changed": False}
+    launcher = launcher or installed_launcher(WORKSPACE_ROOT)
+    if launcher is None:
+        raise RuntimeError("Install Jaro before using jardctl start.")
+
+    environment = {**os.environ, "RUMBLE_DATA_DIR": str(root)}
+    for name in ("JARO_UPDATE_STARTUP", "JARO_UPDATE_PROBE", "JARO_UPDATE_WORKER", "JARO_UPDATE_ERROR"):
+        environment.pop(name, None)
+    if sys.platform == "win32":
+        detach = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+    else:
+        detach = {"start_new_session": True}
+    command = [launcher, "--background"] if hidden else [launcher]
+    with ExitStack() as files:
+        output = subprocess.DEVNULL
+        with suppress(OSError):
+            output = files.enter_context(open_log(PROCESS_LOG, mode="a+b", create=True))
+        child = subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL, stdout=output,
+                                 stderr=subprocess.STDOUT, **detach)
+    deadline = time.monotonic() + 20
+    exited = None
+    while time.monotonic() < deadline:
+        if exited is None and (exited := child.poll()) is not None:
+            # A second launcher can exit after finding a desktop still starting.
+            deadline = min(deadline, time.monotonic() + 2)
+        health = startup_health()
+        if health and health["status"] != "stopping" and (hidden or health.get("workspaceOpen") is True):
+            return {"status": "running", "engine": health["status"], "changed": exited is None}
+        time.sleep(.2)
+    if exited is None:
+        exited = child.poll()
+    if exited is not None:
+        raise RuntimeError(f"Jaro exited before desktop startup was confirmed (exit code {exited}). "
+                           "See jardctl logs --process.")
+    return {"status": "starting", "changed": True}
+
+
+def quit_portable_desktop(root, *, force=False):
+    if force:
+        raise RuntimeError("Finish and save active recordings in Jaro before quitting on Windows or Linux.")
+    health = portable_engine_health(root, require_desktop=True)
+    if not health:
+        return {"status": "stopped", "changed": False}
+    if health["status"] == "stopping":
+        return {"status": "quitting", "changed": False}
+    return {**_portable_commands().dispatch_quit(root), "changed": True}
+
+
+def restart_portable_desktop(root, *, force=False):
+    from desktop_owner import wait_for_desktop_release
+    from portable_login import installed_launcher
+
+    launcher = installed_launcher(WORKSPACE_ROOT)
+    if launcher is None:
+        raise RuntimeError("Install Jaro before using jardctl restart.")
+    quit_portable_desktop(root, force=force)
+    if not wait_for_desktop_release(root):
+        raise RuntimeError("Jaro is still finishing shutdown. Run jardctl start after it closes.")
+    return start_portable_desktop(root, launcher=launcher)
 
 
 def running_portable_transcriber(root):
@@ -608,12 +693,12 @@ def build_parser():
     logs.add_argument("-n", "--lines", type=int, default=50, metavar="COUNT", help="Show 0 to 10,000 recent lines.")
     logs.add_argument("-f", "--follow", action="store_true", help="Print new lines until interrupted.")
 
-    start = actions.add_parser("start", parents=[json_parent], help="Open Jaro if it is closed (macOS).")
-    start.add_argument("--hidden", action="store_true", help="Start in the menu bar without opening the workspace.")
-    quit_app = actions.add_parser("quit", parents=[json_parent], help="Close the running desktop app (macOS).")
-    restart = actions.add_parser("restart", parents=[json_parent], help="Reopen the running desktop app at the same path (macOS).")
+    start = actions.add_parser("start", parents=[json_parent], help="Open Jaro if it is closed.")
+    start.add_argument("--hidden", action="store_true", help="Start in the background without opening the workspace.")
+    quit_app = actions.add_parser("quit", parents=[json_parent], help="Close the running desktop app.")
+    restart = actions.add_parser("restart", parents=[json_parent], help="Reopen the running desktop app at the same path.")
     for command in (quit_app, restart):
-        command.add_argument("--force", action="store_true", help="Stop active captures and finish saving before closing.")
+        command.add_argument("--force", action="store_true", help="Stop active captures and finish saving before closing (macOS).")
 
     window = actions.add_parser("window", help="Show or hide the running app's workspace (macOS).")
     window_actions = window.add_subparsers(dest="action", required=True)
@@ -646,9 +731,9 @@ def build_parser():
         if name == "add":
             command.add_argument("--sounds-like", metavar="SPELLINGS", help="Comma-separated alternate spellings.")
 
-    login = actions.add_parser("launch-at-login", parents=[json_parent], help="Read or change macOS Launch at Login.")
+    login = actions.add_parser("launch-at-login", parents=[json_parent], help="Read or change Launch at Login.")
     login.add_argument("enabled", nargs="?", choices=("on", "off"))
-    actions.add_parser("check-for-updates", parents=[json_parent], help="Ask the desktop updater to check now (macOS).")
+    actions.add_parser("check-for-updates", parents=[json_parent], help="Ask the running desktop updater to check now.")
     update_channel = actions.add_parser("update-channel", parents=[json_parent], help="Read or select a configured desktop update channel (macOS).")
     update_channel.add_argument("channel", nargs="?", choices=("stable", "dev"))
     update_channel.add_argument("--confirm", metavar="OFFER", help="Confirm the displayed release digest before downloading a channel switch.")
@@ -1031,6 +1116,25 @@ def main():
         if args.command == "status":
             run_status(root)
             return
+        if args.command == "start":
+            if sys.platform in ("win32", "linux"):
+                value = start_portable_desktop(root, hidden=args.hidden)
+            elif sys.platform == "darwin":
+                value = desktop_lifecycle(root, args.command, hidden=args.hidden)
+            else:
+                raise RuntimeError("Jaro desktop startup is unavailable on this platform.")
+            print(json.dumps(value, ensure_ascii=False, sort_keys=True))
+            return
+        if args.command in ("quit", "restart"):
+            if sys.platform in ("win32", "linux"):
+                command = quit_portable_desktop if args.command == "quit" else restart_portable_desktop
+                value = command(root, force=args.force)
+            elif sys.platform == "darwin":
+                value = desktop_lifecycle(root, args.command, force=args.force)
+            else:
+                raise RuntimeError("Jaro desktop shutdown is unavailable on this platform.")
+            print(json.dumps(value, ensure_ascii=False, sort_keys=True))
+            return
         if args.command in ("setup", "onboarding"):
             result = _portable_commands().dispatch_onboarding(root) if sys.platform in ("win32", "linux") else desktop(root, "setup")
             print(json.dumps(result, ensure_ascii=False))
@@ -1054,18 +1158,33 @@ def main():
         if args.command == "vocabulary":
             run_vocabulary(root, args)
             return
-        if args.command in ("start", "quit", "restart", "settings", "launch-at-login", "check-for-updates", "update-channel"):
-            if args.command in ("start", "quit", "restart"):
-                value = desktop_lifecycle(root, args.command, force=getattr(args, "force", False), hidden=getattr(args, "hidden", False))
-            elif args.command == "settings":
+        if args.command == "check-for-updates":
+            if sys.platform in ("win32", "linux"):
+                value = _portable_commands().dispatch_update_check(root)
+            elif sys.platform == "darwin":
+                value = desktop(root, args.command)
+            else:
+                raise RuntimeError("Desktop updates are unavailable on this platform.")
+            print(json.dumps(value, ensure_ascii=False, sort_keys=True))
+            return
+        if args.command == "launch-at-login":
+            enabled = None if args.enabled is None else args.enabled == "on"
+            if sys.platform in ("win32", "linux"):
+                value = _portable_commands().dispatch_login(root, enabled)
+            elif sys.platform == "darwin":
+                options = {} if enabled is None else {"enabled": enabled}
+                value = desktop(root, args.command, **options)
+            else:
+                raise RuntimeError("Launch at login is unavailable on this platform.")
+            print(json.dumps(value, ensure_ascii=False, sort_keys=True))
+            return
+        if args.command in ("settings", "update-channel"):
+            if args.command == "settings":
                 value = desktop_settings(root, args)
-            elif args.command == "update-channel":
+            else:
                 if args.channel and args.confirm:
                     raise ValueError("Select a channel first, then confirm its release offer.")
                 options = {"channel": args.channel} if args.channel else {"offer": args.confirm} if args.confirm else {}
-                value = desktop(root, args.command, **options)
-            else:
-                options = {"enabled": args.enabled == "on"} if args.command == "launch-at-login" and args.enabled else {}
                 value = desktop(root, args.command, **options)
             print(json.dumps(value, ensure_ascii=False, sort_keys=True))
             return

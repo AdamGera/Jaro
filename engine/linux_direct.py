@@ -4,6 +4,7 @@
 import argparse
 import base64
 from contextlib import contextmanager, suppress
+import errno
 import hashlib
 import json
 import os
@@ -290,9 +291,20 @@ def clear_startup_trial(root):
 def finish_startup_trial(root, previous, installed, digest, *, confirmed):
     restored = False
     with installation_lock(root, exclusive=not confirmed, timeout=4):
-        if os.readlink(root / "current") == str(installed.relative_to(root)):
+        require_private_directory(root / "versions")
+        try:
+            selected = active_version(root)
+        except ValueError:
+            selected = None
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.EINVAL):
+                raise
+            selected = None
+        if selected is None or selected == installed:
             if confirmed:
                 require_private_directory(installed)
+                if selected is None:
+                    point_to(root, installed)
                 try:
                     install_manager(root, installed / "engine/linux_direct.py")
                 except OSError as error:
@@ -318,11 +330,7 @@ def settle_interrupted_update(root):
     try:
         require_private_directory(staging)
         require_private_directory(root / "versions" / trial["version"])
-        # The existing startup handoff confirms only the authenticated workspace.
-        receipt = staging / STARTUP_RECEIPT
-        if stat.S_ISREG(receipt.lstat().st_mode):
-            with receipt.open("rb") as file:
-                confirmed = file.read(7) == b"ready\n"
+        confirmed = startup_confirmed(staging)
     except (OSError, ValueError):
         pass
     versions = root / "versions"
@@ -338,6 +346,16 @@ def settle_interrupted_update(root):
     return restored
 
 
+def startup_confirmed(staging):
+    # Only the authenticated workspace publishes this complete receipt.
+    receipt = staging / STARTUP_RECEIPT
+    with suppress(OSError):
+        if stat.S_ISREG(receipt.lstat().st_mode):
+            with receipt.open("rb") as file:
+                return file.read(7) == b"ready\n"
+    return False
+
+
 def start_updated_workspace(launcher, payload, staging, environment, *, legacy_timeout):
     if not (payload / STARTUP_CAPABILITY).is_file():
         try:
@@ -351,10 +369,10 @@ def start_updated_workspace(launcher, payload, staging, environment, *, legacy_t
                                start_new_session=sys.platform != "win32")
     until = time.monotonic() + UPDATE_STARTUP_SECONDS
     while True:
-        if receipt.is_file():
+        if startup_confirmed(staging):
             return True
         if process.poll() is not None:
-            return receipt.is_file()
+            return startup_confirmed(staging)
         if time.monotonic() >= until:
             if sys.platform == "win32" and not (payload / WINDOWS_OWNED_STARTUP).is_file():
                 return None  # An older launcher can leave its children running.

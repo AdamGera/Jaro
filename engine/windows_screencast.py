@@ -136,10 +136,28 @@ async def snapshot(source, target):
     return Snapshot(jpeg, (width, height), (native_width, native_height))
 
 
-def encoder_command(movie, width, height, encoder=None):
-    selected = encoder or windows_h264_encoder()
-    pix_fmt = "nv12" if selected == "h264_mf" else "yuv420p"
-    video_args = windows_video_args(selected)
+def capture_encoder():
+    preferred = windows_h264_encoder()
+    if preferred != "h264_mf" or not (fallback := windows_h264_encoder(prefer_software=True)):
+        return preferred
+    # FFmpeg can list Media Foundation even when Windows cannot open an H.264 transform.
+    width, height = 1280, 720
+    try:
+        subprocess.run([
+            codec_binary("ffmpeg"), "-v", "error", "-nostdin",
+            "-f", "rawvideo", "-pixel_format", "nv12", "-video_size", f"{width}x{height}",
+            "-framerate", str(CAPTURE_FPS), "-i", "pipe:0", "-frames:v", "1",
+            *windows_video_args(preferred), "-f", "mp4", "-movflags", "+frag_keyframe+empty_moov", "pipe:1",
+        ], input=bytes(width * height * 3 // 2), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW, timeout=5, check=True)
+    except (OSError, subprocess.SubprocessError):
+        logger.info("Windows H.264 preflight failed for Media Foundation. Using %s.", fallback)
+        return fallback
+    return preferred
+
+
+def encoder_command(movie, width, height, encoder):
+    pix_fmt = "nv12" if encoder == "h264_mf" else "yuv420p"
     return [
         codec_binary("ffmpeg"), "-loglevel", "error", "-nostdin", "-y",
         "-f", "rawvideo", "-pixel_format", "bgra", "-video_size", f"{width}x{height}",
@@ -147,7 +165,7 @@ def encoder_command(movie, width, height, encoder=None):
         "-filter_complex_threads", "2", "-filter_complex",
         f"[0:v]split[record][preview];[record]format={pix_fmt}[main];"
         "[preview]fps=8,scale=w='min(iw,960)':h='min(ih,540)':force_original_aspect_ratio=decrease,format=yuvj420p[thumb]",
-        "-map", "[main]", "-an", *video_args, "-g", "24",
+        "-map", "[main]", "-an", *windows_video_args(encoder), "-g", "24",
         "-movflags", "+frag_keyframe+empty_moov+default_base_moof", "-flush_packets", "1", str(movie),
         "-map", "[thumb]", "-an", "-c:v", "mjpeg", "-q:v", "6", "-f", "mpjpeg",
         "-boundary_tag", FRAME_BOUNDARY, "-flush_packets", "1", "pipe:1",
@@ -161,6 +179,7 @@ class WindowsPen(PenProcess):
         self.target = target
         self.recording_time = recording_time
         self.video_clock = None
+        self.control_process = None
 
     @property
     def available(self):
@@ -171,6 +190,8 @@ class WindowsPen(PenProcess):
             raise CaptureError("Use the recording preview to draw on this desktop.")
         handle, pid = self.target.split(":")
         args = (self.binary, "pen", "display", handle, pid, *map(str, region))
+        if self.control_process:
+            args += ("--control", str(self.control_process))
         if not await self.start(args, self.keep_stroke, creationflags=subprocess.CREATE_NO_WINDOW):
             self.binary = None
             raise CaptureError("Could not draw on this display. You can still draw in the preview.")
@@ -352,18 +373,34 @@ class WindowsScreenRecording:
             if self.draft.source == "area":
                 self.region = await self.choose_region()
             if self.notice is not None:
-                await self.notice.show(self)
-                if self.stopped or self.notice.lost:
+                try:
+                    await self.notice.show(self)
+                except (CaptureError, OSError):
+                    if self.notice.required:
+                        raise
+                    # A workspace-started recording still has its own controls.
+                    await self.notice.close()
+                    self.notice = None
+                if self.stopped or (self.notice and self.notice.required and self.notice.lost):
                     self.phase = "cancelled"
                     return
             self.draft.create()
             with writer_lock(self.draft.folder, create=True), self.draft.movie.with_suffix(".log").open("xb") as diagnostics:
                 await self.run_encoder(helper, diagnostics)
         except (CaptureError, OSError, TimeoutError, ValueError, asyncio.IncompleteReadError, BrokenPipeError) as error:
-            self.phase = "cancelled" if self.stopped and not self.started else "error"
-            if self.phase == "error":
-                self.error = str(error) if isinstance(error, CaptureError) else "Could not start or finish the Windows recording."
-                logger.warning("Windows screen recording stopped: %s", type(error).__name__)
+            if self.stopped and self.started is None:
+                self.phase = "cancelled"
+            else:
+                reason = str(error) if isinstance(error, CaptureError) else "Could not start or finish the Windows recording."
+                duration = await self.draft.interrupted_duration() if self.encoder is not None else None
+                if duration is not None:
+                    self.started, self.elapsed = None, duration
+                    self.phase = "recorded"
+                    self.error = f"{reason} You can save the captured portion."
+                else:
+                    self.phase = "error"
+                    self.error = reason
+                logger.warning("Windows screen recording interrupted (%s): %s", type(error).__name__, reason)
         finally:
             if self.notice is not None:
                 await self.notice.close()
@@ -377,6 +414,10 @@ class WindowsScreenRecording:
     async def run_encoder(self, helper, diagnostics):
         handle, pid = self.target.split(":")
         source = "display" if self.region else self.draft.source
+        encoder = await asyncio.to_thread(capture_encoder)
+        if self.stopped:
+            self.phase = "cancelled"
+            return
         writer = preview = None
         try:
             self.recorder = await asyncio.create_subprocess_exec(
@@ -396,7 +437,7 @@ class WindowsScreenRecording:
             self.pen.video_clock = video_ticks / 10_000_000
             self.started = time.monotonic()
             self.encoder = await asyncio.create_subprocess_exec(
-                *encoder_command(self.draft.movie, width, height),
+                *encoder_command(self.draft.movie, width, height, encoder),
                 creationflags=subprocess.CREATE_NO_WINDOW, stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=diagnostics,
             )
@@ -415,12 +456,17 @@ class WindowsScreenRecording:
                 self.request_stop()
                 async with asyncio.timeout(10):
                     await writer
+            ended_early = not self.stopped
             self.request_stop()
             await self.pen.close()
             async with asyncio.timeout(10):
-                result, _ = await asyncio.gather(self.encoder.wait(), self.recorder.wait())
-            if result or not self.movie_ready():
+                result, capture_result = await asyncio.gather(self.encoder.wait(), self.recorder.wait())
+            if result:
                 raise CaptureError("Windows could not encode this screen recording. Install the Windows Media Feature Pack if H.264 encoding is unavailable.")
+            if ended_early or capture_result:
+                raise CaptureError("The Windows screen source stopped before the recording finished.")
+            if not self.movie_ready():
+                raise CaptureError("The screen recording contains no saved video.")
             self.phase = "recorded"
         finally:
             if self.audio:

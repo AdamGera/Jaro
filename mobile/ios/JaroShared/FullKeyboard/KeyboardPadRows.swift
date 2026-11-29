@@ -88,18 +88,44 @@ extension KeyboardLayout {
         let left = inset + m.side, right = width - inset - m.side
 
         func rowY(_ row: Int) -> CGFloat { m.stripArea + m.keysTop + CGFloat(row) * (m.keyHeight + m.rowGap) }
-        var drawn: [(kind: KeyKind, row: Int, frame: CGRect, label: String, shifted: String?)] = []
-        func add(_ kind: KeyKind, _ row: Int, _ x: CGFloat, _ w: CGFloat, _ label: String, shifted: String? = nil) {
-            drawn.append((kind, row, CGRect(x: x, y: rowY(row), width: w, height: m.keyHeight), label, shifted))
+        var drawn: [(kind: KeyKind, row: Int, frame: CGRect, label: String, shifted: String?, flick: String?)] = []
+        func add(_ kind: KeyKind, _ row: Int, _ x: CGFloat, _ w: CGFloat, _ label: String, shifted: String? = nil, flick: String? = nil) {
+            drawn.append((kind, row, CGRect(x: x, y: rowY(row), width: w, height: m.keyHeight), label, shifted, flick))
+        }
+
+        // On the numbers page, a flick types the corresponding key from the symbols page.
+        let alternates: ([String], [String], [String])
+        switch layer {
+        case .letters:
+            let french = language.isFrench && language.offered(letters) == .azerty
+            let englishOrGerman = language == .english || language == .german
+            // German's own layout has extra umlaut keys after the usual letters.
+            let digits = rows.top.count == 10 || (language == .german && rows.top.count > 10) ? "1234567890" : ""
+            let middle = french ? #"@#&"$(!)-*"# : englishOrGerman && rows.middle.count >= 9 ? #"@#$&*()'""# : ""
+            let bottom = french ? "%_+=/;" : englishOrGerman && rows.bottom.count == 9 ? "%-+=/;:" : ""
+            alternates = (digits.map(String.init), middle.map(String.init), bottom.map(String.init))
+        case .numbers:
+            let symbols = padRows(layer: .symbols, language: language, letters: letters)
+            alternates = ([], symbols.middle, symbols.bottom.map { $0.0 })
+        case .symbols:
+            alternates = ([], [], [])
         }
 
         // Row 1: the top row, then delete to the edge.
         var x = left
-        for ch in rows.top { add(.character(ch), 0, x, lw, ch); x += pitch }
+        for (index, ch) in rows.top.enumerated() {
+            let flick = ch.first?.isLetter == true && alternates.0.indices.contains(index) ? alternates.0[index] : nil
+            add(.character(ch), 0, x, lw, ch, flick: flick)
+            x += pitch
+        }
         add(.delete, 0, x, right - x, "delete")
         // Row 2: set in, then return to the edge.
         x = left + (rows.middle.count < rows.top.count ? 0.4 : 0.2) * pitch
-        for ch in rows.middle { add(.character(ch), 1, x, lw, ch); x += pitch }
+        for (index, ch) in rows.middle.enumerated() {
+            let flick = alternates.1.indices.contains(index) ? alternates.1[index] : nil
+            add(.character(ch), 1, x, lw, ch, flick: flick)
+            x += pitch
+        }
         add(.returnKey, 1, x, right - x, "return")
         // Row 3: shift (or the page switch), the letters and two-symbol keys, the other shift.
         let shiftW = padShiftRatio(language: language, letters: letters, layer: layer) * lw
@@ -110,7 +136,12 @@ extension KeyboardLayout {
         }
         add(page.0, 2, left, shiftW, page.1)
         x = left + shiftW + g
-        for (ch, upper) in rows.bottom { add(.character(ch), 2, x, lw, ch, shifted: upper); x += pitch }
+        for (index, pair) in rows.bottom.enumerated() {
+            let (ch, upper) = pair
+            let flick = alternates.2.indices.contains(index) && upper == nil ? alternates.2[index] : nil
+            add(.character(ch), 2, x, lw, ch, shifted: upper, flick: flick)
+            x += pitch
+        }
         add(page.0, 2, x, right - x, page.1)
 
         // Row 4: globe, 123 or ABC, the Jaro key (Apple's dictation key), space, the field's
@@ -152,7 +183,7 @@ extension KeyboardLayout {
                 if item.kind == .emoji {
                     hit = CGRect(x: item.frame.minX + 6, y: item.frame.minY + 7.5, width: item.frame.width - 12, height: y1 - item.frame.minY - 7.5)
                 }
-                keys.append(KeyboardKey(kind: item.kind, row: row, frame: item.frame, hitFrame: hit, label: item.label, shifted: item.shifted))
+                keys.append(KeyboardKey(kind: item.kind, row: row, frame: item.frame, hitFrame: hit, label: item.label, shifted: item.shifted, flick: item.flick))
             }
         }
         return keys

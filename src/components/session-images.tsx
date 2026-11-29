@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
-import { AppWindow, ChevronDown, Crop, ImagePlus, Images, ScreenShare, X } from "lucide-react"
+import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
+import { AppWindow, ChevronDown, Copy, Crop, Download, ExternalLink, ImagePlus, Images, Layers, ScreenShare, X } from "lucide-react"
 import { Dialog, DropdownMenu } from "radix-ui"
 import { desktopBridge, type DesktopScreenshotSource } from "@/desktop"
+import { writeClipboardItem } from "@/clipboard"
+import { galleryJpeg } from "@/gallery-jpeg"
 import { useInterfaceLanguage } from "@/interface-language"
 import { portableScreenTargets, type CaptureTarget, type ScreenArea } from "@/portable-capture"
 import { clock } from "@/speaker-activity"
@@ -12,8 +14,14 @@ import { ActionTooltip } from "./ui/tooltip"
 import { ScreenAreaDialog } from "./screen-area-dialog"
 
 type ImageAsset = { id: string; url: string }
-type Tile = ImageAsset & { label: string; crop?: CSSProperties; removable?: boolean }
+type Tile = ImageAsset & {
+  label: string
+  frame?: string
+  crop?: { row: number; column: number; rows: number; columns: number }
+  removable?: boolean
+}
 type ScreenshotSource = DesktopScreenshotSource | "picker"
+type ImageAction = "copy" | "save" | "open"
 type ScreenshotPreview = { target: CaptureTarget; file: File; url: string; width: number; height: number }
 const screenshotOptions = [
   { source: "area", icon: Crop, label: "Capture area…" },
@@ -24,35 +32,61 @@ const screenshotOptions = [
 const hasPortableScreenshots = document.documentElement.hasAttribute("data-jaro-screen-recording")
   || document.documentElement.hasAttribute("data-jaro-linux-audio")
 const portableOpenCode = document.documentElement.getAttribute("data-jaro-opencode-handoff")
+const portableDesktop = document.documentElement.hasAttribute("data-jaro-portable-workspace")
+  && document.documentElement.hasAttribute("data-jaro-desktop-client")
+const ImageComposer = lazy(() => import("./image-composer"))
 
 async function jpeg(file: File, crop?: ScreenArea) {
   if (file.size > 30 * 1024 * 1024) throw new Error("Choose an image smaller than 30 MB.")
   const image = await createImageBitmap(file)
   try {
-    const { x, y, width, height } = crop ?? { x: 0, y: 0, width: image.width, height: image.height }
-    const scale = Math.min(1, 1600 / Math.max(width, height))
-    const canvas = document.createElement("canvas")
-    canvas.width = Math.max(1, Math.round(width * scale))
-    canvas.height = Math.max(1, Math.round(height * scale))
-    const context = canvas.getContext("2d", { alpha: false })
-    if (!context) throw new Error("Could not prepare the image.")
-    context.fillStyle = "#fff"
-    context.fillRect(0, 0, canvas.width, canvas.height)
-    context.drawImage(image, x, y, width, height, 0, 0, canvas.width, canvas.height)
-    for (const quality of [.9, .68, .46, .28]) {
-      const blob = await new Promise<Blob | null>(resolve => canvas.toBlob(resolve, "image/jpeg", quality))
-      if (blob && blob.size <= 512 * 1024) return blob
-    }
-    throw new Error("This image is too large after compression.")
+    return await galleryJpeg(image, crop)
   } finally {
     image.close()
   }
 }
 
 function TileImage({ tile }: { tile: Tile }) {
-  return tile.crop
-    ? <span aria-hidden="true" className="session-image-crop" style={tile.crop} />
-    : <img src={tile.url} alt={tile.label} draggable={false} loading="lazy" decoding="async" />
+  if (!tile.crop) return <img src={tile.url} alt={tile.label} draggable={false} loading="lazy" decoding="async" />
+  const { columns, rows, column, row } = tile.crop
+  const style: CSSProperties = {
+    backgroundImage: `url("${tile.url}")`, backgroundSize: `${100 * columns}% ${100 * rows}%`,
+    backgroundPosition: `${columns === 1 ? 0 : column * 100 / (columns - 1)}% ${rows === 1 ? 0 : row * 100 / (rows - 1)}%`,
+  }
+  return <span aria-hidden="true" className="session-image-crop" style={style} />
+}
+
+async function imageBlob(tile: Tile, png: boolean) {
+  const response = await fetch(tile.url, { cache: "no-store", signal: AbortSignal.timeout(15_000) })
+  if (!response.ok) throw new Error("This image is no longer available.")
+  const source = await response.blob()
+  if (source.type !== "image/png" && source.type !== "image/jpeg") throw new Error("Could not open this image.")
+  if (!tile.crop && (!png || source.type === "image/png")) return source
+  const bitmap = await createImageBitmap(source)
+  try {
+    const { column, row, columns, rows } = tile.crop ?? { column: 0, row: 0, columns: 1, rows: 1 }
+    const width = Math.floor(bitmap.width / columns), height = Math.floor(bitmap.height / rows)
+    if (!width || !height) throw new Error("Could not open this image.")
+    const canvas = document.createElement("canvas")
+    canvas.width = width
+    canvas.height = height
+    const context = canvas.getContext("2d", { alpha: false })
+    if (!context) throw new Error("Could not prepare the image.")
+    context.drawImage(bitmap, column * width, row * height, width, height, 0, 0, width, height)
+    return await new Promise<Blob>((resolve, reject) => canvas.toBlob(
+      blob => blob ? resolve(blob) : reject(new Error("Could not prepare the image.")), "image/png"))
+  } finally {
+    bitmap.close()
+  }
+}
+
+function encodedImage(blob: Blob) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onerror = () => reject(new Error("Could not prepare the image."))
+    reader.onload = () => resolve(String(reader.result).split(",", 2)[1] ?? "")
+    reader.readAsDataURL(blob)
+  })
 }
 
 export function SessionImages({ session, children }: { session: SavedSession; children?: ReactNode }) {
@@ -61,11 +95,18 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
   const endpoint = `/api/sessions/${session.id}/images`
   const input = useRef<HTMLInputElement>(null)
   const previousTile = useRef<HTMLElement | null>(null)
+  const composeButton = useRef<HTMLButtonElement>(null)
+  const compositionEscape = useRef<() => boolean>(null)
   const [assets, setAssets] = useState<ImageAsset[]>([])
   const [loading, setLoading] = useState(true)
   const [expanded, setExpanded] = useState(false)
   const [imageMenuOpen, setImageMenuOpen] = useState(false)
   const [viewer, setViewer] = useState<Tile>()
+  const [viewerAction, setViewerAction] = useState<ImageAction | "compose" | "attach">()
+  const [compositionBase, setCompositionBase] = useState<Blob>()
+  const [compositionVersion, setCompositionVersion] = useState(0)
+  const [viewerStatus, setViewerStatus] = useState("")
+  const [viewerError, setViewerError] = useState("")
   const [error, setError] = useState("")
   const [status, setStatus] = useState("")
   const [mutating, setMutating] = useState(false)
@@ -122,22 +163,19 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
   const columns = Math.min(2, frames.length)
   const rows = columns ? Math.ceil(frames.length / columns) : 0
   const tiles: Tile[] = [
-    ...frames.flatMap((seconds, index) => {
+    ...frames.flatMap<Tile>((seconds, index) => {
       const id = `frame-${index}`
       const label = `Screen capture at ${clock(seconds)}`
       if (savedFrames.has(index + 1)) {
-        const slot = String(index + 1).padStart(2, "0")
-        return [{ id, label, url: `/api/sessions/${session.id}/annotation/frame-${slot}` }]
+        const frame = `frame-${String(index + 1).padStart(2, "0")}`
+        return [{ id, label, frame, url: `/api/sessions/${session.id}/annotation/${frame}` }]
       }
       if (!sheet) return []
       const column = index % columns
       const row = Math.floor(index / columns)
       return [{
         id, url: sheet, label,
-        crop: {
-          backgroundImage: `url("${sheet}")`, backgroundSize: `${100 * columns}% ${100 * rows}%`,
-          backgroundPosition: `${columns === 1 ? 0 : column * 100 / (columns - 1)}% ${rows === 1 ? 0 : row * 100 / (rows - 1)}%`,
-        },
+        crop: { column, row, columns, rows },
       }]
     }),
     ...assets.map((asset, index) => ({ ...asset, label: `Image ${index + 1}`, removable: true })),
@@ -263,9 +301,98 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
       setAssets(current => current.filter(asset => asset.id !== tile.id))
       setViewer(undefined)
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "Could not remove the image.")
+      setViewerError(failure instanceof Error ? failure.message : t("Could not remove the image."))
     } finally {
       setMutating(false)
+    }
+  }
+
+  function closeComposition() {
+    setCompositionBase(undefined)
+    setViewerError("")
+    setViewerStatus("")
+  }
+
+  async function composeImage(tile: Tile) {
+    setViewerAction("compose")
+    setViewerError("")
+    setViewerStatus("")
+    try {
+      setCompositionBase(await imageBlob(tile, false))
+      setCompositionVersion(version => version + 1)
+    } catch (failure) {
+      setViewerError(t(failure instanceof Error ? failure.message : "Could not open this image."))
+    } finally {
+      setViewerAction(undefined)
+    }
+  }
+
+  async function attachComposition(render: () => Promise<Blob>) {
+    if (!complete || loading || viewerAction || mutating) return
+    setViewerAction("attach")
+    setViewerError("")
+    setViewerStatus("")
+    try {
+      const image = await render()
+      await attach(await image.arrayBuffer())
+      closeComposition()
+      setViewer(undefined)
+      setExpanded(true)
+      setStatus(t("Composition added to Images."))
+    } catch (failure) {
+      setViewerError(t(failure instanceof Error && failure.message ? failure.message : "Could not add the composition."))
+    } finally {
+      setViewerAction(undefined)
+    }
+  }
+
+  async function exportImage(tile: Tile, action: ImageAction, render?: () => Promise<Blob>) {
+    setViewerAction(action)
+    setViewerStatus("")
+    setViewerError("")
+    try {
+      if (action === "copy") {
+        if (typeof ClipboardItem === "undefined" || !navigator.clipboard?.write)
+          throw new Error(t("Image copying is unavailable. You can save the image instead."))
+        // Start the clipboard write in the click handler. WebKit checks user activation here.
+        const png = render ? render() : imageBlob(tile, true)
+        await writeClipboardItem("image/png", png)
+        setViewerStatus(t("Copied image."))
+      } else if (native || portableDesktop) {
+        const image = render ? { composition: await encodedImage(await render()) }
+          : tile.crop ? { crop: await encodedImage(await imageBlob(tile, true)) }
+            : tile.frame ? { frame: tile.frame } : { imageId: tile.id }
+        const parameters = action === "open" ? { ...image, action } : image
+        let result: { saved?: boolean; opened?: boolean; detail?: string } | null
+        if (native) {
+          result = await native.request("export", { id: session.id, kind: "session-image", ...parameters })
+        } else {
+          const response = await fetch(`/api/portable/sessions/${session.id}/image-export`, {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(parameters),
+          })
+          result = await response.json().catch(() => null)
+          if (!response.ok) throw new Error(typeof result?.detail === "string" ? result.detail : "")
+        }
+        if (result?.opened) setViewerStatus(t("Opened image."))
+        else if (result?.saved) setViewerStatus(t("Saved image."))
+      } else if (action === "save") {
+        const blob = render ? await render() : await imageBlob(tile, false)
+        const link = document.createElement("a")
+        const url = URL.createObjectURL(blob)
+        link.href = url
+        link.download = render ? "Jaro composition.png" : blob.type === "image/png" ? "Jaro image.png" : "Jaro image.jpg"
+        document.body.append(link)
+        link.click()
+        link.remove()
+        // The browser may consume the URL asynchronously after dispatching the download.
+        window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+      }
+    } catch (failure) {
+      const messages = { copy: "Could not copy the image.", save: "Could not save the image.", open: "Could not open the image in the system viewer." }
+      const message = t(failure instanceof Error && failure.message ? failure.message : messages[action])
+      setViewerError(message)
+    } finally {
+      setViewerAction(undefined)
     }
   }
 
@@ -319,7 +446,12 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
     <div id={`images-${session.id}`} hidden={!expanded}>
       {!!tiles.length && expanded && <div className="session-images-grid">
         {tiles.map(tile => <button key={tile.id} className="session-image-tile" type="button"
-          aria-label={tile.label} onClick={event => { previousTile.current = event.currentTarget; setViewer(tile) }}>
+          aria-label={tile.label} onClick={event => {
+            previousTile.current = event.currentTarget
+            setViewerError("")
+            setViewerStatus("")
+            setViewer(tile)
+          }}>
           <TileImage tile={tile} />
         </button>)}
       </div>}
@@ -354,23 +486,58 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
     {capturePreview && <ScreenAreaDialog key={capturePreview.url} size={capturePreview} imageUrl={capturePreview.url} action="capture"
       pending={mutating} error={error} onCancel={() => { setCapturePreview(undefined); setError("") }}
       onRefresh={() => void captureFromWindows("area", capturePreview.target)} onConfirm={area => void attachScreenshotArea(area)} />}
-    <Dialog.Root open={!!viewer} onOpenChange={open => { if (!open) setViewer(undefined) }}>
+    <Dialog.Root open={!!viewer} onOpenChange={open => {
+      if (!open && !viewerAction && !mutating) { closeComposition(); setViewer(undefined) }
+    }}>
       <Dialog.Portal>
         <Dialog.Overlay className="note-language-scrim" />
-        <Dialog.Content className="note-language-confirm session-image-viewer" onCloseAutoFocus={event => {
+        <Dialog.Content className="note-language-confirm session-image-viewer" onEscapeKeyDown={event => {
+          if (event.isComposing || compositionEscape.current?.()) event.preventDefault()
+        }} onCloseAutoFocus={event => {
           event.preventDefault()
           if (previousTile.current?.isConnected) previousTile.current.focus()
         }}>
           <div className="session-image-viewer-header">
-            <Dialog.Title>{viewer?.label}</Dialog.Title>
+            <Dialog.Title>{compositionBase ? t("Compose image") : viewer?.label}</Dialog.Title>
             <Dialog.Close asChild>
-              <Button variant="ghost" size="icon-sm" aria-label={t("Close image")}><X aria-hidden="true" /></Button>
+              <Button variant="ghost" size="icon-sm" aria-label={t(compositionBase ? "Close composition" : "Close image")}
+                disabled={!!viewerAction || mutating}><X aria-hidden="true" /></Button>
             </Dialog.Close>
           </div>
           <Dialog.Description className="sr-only">{t("Image from this session")}</Dialog.Description>
-          {viewer && <TileImage tile={viewer} />}
-          {viewer?.removable && <Button size="sm" variant="outline" disabled={mutating}
-            onClick={() => void remove(viewer)}>{t("Remove image")}</Button>}
+          {viewer && (compositionBase ? <Suspense fallback={<p role="status">{t("Opening image…")}</p>}>
+            <ImageComposer key={compositionVersion} base={compositionBase} busy={!!viewerAction} escapeRef={compositionEscape} onBack={() => {
+              closeComposition()
+              window.requestAnimationFrame(() => composeButton.current?.focus())
+            }}
+              sources={tiles.filter(tile => tile.id !== viewer.id).map(tile => ({
+                id: tile.id, label: tile.label, read: () => imageBlob(tile, false),
+              }))}
+              openLabel={native || portableDesktop ? t(native ? "Open in Preview" : "Open in system viewer") : undefined}
+              onAttach={complete && !loading ? attachComposition : undefined}
+              onExport={(action, render) => void exportImage(viewer, action, render)} />
+          </Suspense> : <>
+            <TileImage tile={viewer} />
+            <div className="session-image-viewer-actions" aria-busy={!!viewerAction || mutating}>
+              <Button ref={composeButton} size="sm" variant="outline" disabled={!!viewerAction || mutating} onClick={() => void composeImage(viewer)}>
+                <Layers aria-hidden="true" />{t("Compose image…")}
+              </Button>
+              <Button size="sm" variant="outline" disabled={!!viewerAction || mutating} onClick={() => void exportImage(viewer, "copy")}>
+                <Copy aria-hidden="true" />{t("Copy image")}
+              </Button>
+              <Button size="sm" variant="outline" disabled={!!viewerAction || mutating} onClick={() => void exportImage(viewer, "save")}>
+                <Download aria-hidden="true" />{t("Save image…")}
+              </Button>
+              {(native || portableDesktop) && <Button size="sm" variant="outline" disabled={!!viewerAction || mutating}
+                onClick={() => void exportImage(viewer, "open")}>
+                <ExternalLink aria-hidden="true" />{t(native ? "Open in Preview" : "Open in system viewer")}
+              </Button>}
+              {viewer.removable && <Button size="sm" variant="ghost" className="session-image-remove" disabled={!!viewerAction || mutating}
+                onClick={() => void remove(viewer)}>{t("Remove image")}</Button>}
+            </div>
+          </>)}
+          {viewerStatus && <p className="session-image-message" role="status">{viewerStatus}</p>}
+          {viewerError && <p className="session-image-message" role="alert">{viewerError}</p>}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

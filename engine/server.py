@@ -30,6 +30,7 @@ import session_images
 import annotation_retention
 import annotation_storage
 import meeting_exports
+import meeting_output
 from session_store import SHUTDOWN_INTERRUPTION, MissingSession, SessionStore, open_library
 from annotation_assets import MAX_TIMELINE_SECONDS, annotation_movie_info, read_staged_annotation, staged_annotation_paths
 from diagnostics import PROCESS_LOG, log_directory, maintain_logs, open_log
@@ -696,23 +697,29 @@ async def lifespan(app: FastAPI):
     windows_screen = False
     recorder = None
     meeting_recorder = None
+    meeting_outputs = None
+    meeting_apps = None
     browser_pages = None
     if linux_audio:
         from linux_capture import microphone_users, playback_users
         from linux_call_pages import browser_call_pages
-        from linux_meeting_audio import LinuxMeetingRecording, linux_recording
+        from linux_meeting_audio import LinuxMeetingRecording, linux_recording, playback_apps, playback_outputs
 
         recorder = linux_recording
         meeting_recorder = LinuxMeetingRecording
+        meeting_outputs = playback_outputs
+        meeting_apps = playback_apps
         browser_pages = browser_call_pages
     elif windows_audio:
         from windows_capture import WindowsMeetingRecording, WindowsRecording, browser_call_pages
-        from windows_capture import helper_path, microphone_users, playback_users
+        from windows_capture import helper_path, microphone_users, playback_apps, playback_outputs, playback_users
         from windows_screencast import helper_path as windows_screen_helper
 
         if helper_path() is not None:
             recorder = WindowsRecording
             meeting_recorder = WindowsMeetingRecording
+            meeting_outputs = playback_outputs
+            meeting_apps = playback_apps
             browser_pages = browser_call_pages
             windows_screen = windows_screen_helper() is not None
     with open_library(root) as library:
@@ -720,6 +727,8 @@ async def lifespan(app: FastAPI):
         app.state.screen_draft_dir = None
         app.state.portable_recorder = recorder
         app.state.portable_meeting_recorder = meeting_recorder
+        app.state.portable_meeting_outputs = meeting_outputs
+        app.state.portable_meeting_apps = meeting_apps
         app.state.portable_recording = None
         app.state.portable_dictation = None
         app.state.portable_onboarding = None
@@ -895,7 +904,10 @@ async def lifespan(app: FastAPI):
                                                     trash_meeting=lambda key: trash_meeting_from_linux_command(state, key),
                                                     meeting_command=lambda payload: run_linux_meeting_command(state, payload),
                                                     annotation_command=lambda payload: run_linux_annotation_command(state, payload),
-                                                    onboarding=lambda: run_linux_onboarding_command(state))
+                                                    onboarding=lambda: run_linux_onboarding_command(state),
+                                                    update_check=lambda: run_linux_update_check(state),
+                                                    login=lambda enabled: run_linux_login_command(state, enabled),
+                                                    quit_workspace=lambda: run_linux_quit_command(state))
                     if dictation and dictation.platform == "wayland":
                         await dictation.restore_command_preference(command_prefix(root), root)
                 except OSError:
@@ -999,6 +1011,7 @@ async def watch_retention(app):
         if now >= next_expiry and not state.draining:
             next_expiry = now + 3600
             start_job(state, sweep_meeting_retention(state))
+            start_job(state, run_in_threadpool(session_images.expire_image_previews, state.library.root))
         if (now >= state.annotation_expiry_due and not state.draining and not annotate_managed()
                 and (state.annotation_expiry is None or state.annotation_expiry.done())):
             state.annotation_expiry_due = now + 3600
@@ -1234,15 +1247,22 @@ async def connect_browser(key: UUID, request: Request):
         desktop = getattr(getattr(request, "state", None), "portable_desktop", False)
         onboarding = getattr(state, "portable_onboarding", None) if desktop else None
         last_onboarding = object()
-        with state.leases.browser_connection(str(key), desktop=desktop):
+        sent_quit = None
+        with state.leases.browser_connection(str(key), desktop=desktop) as connection:
             while not state.draining:
                 updated = updater.changed if updater else state.leases.closing
+                quit_changed = state.leases.quit_changed if desktop else None
                 status = portable_update_view(state, updater, str(key), desktop=desktop) if updater else None
                 if desktop and (receipt := getattr(state, "workspace_startup_receipt", None)):
                     with suppress(OSError):
                         receipt.touch(mode=0o600)
                         state.workspace_startup_receipt = None
                 onboarding_changed = onboarding.changed if onboarding else None
+                if desktop and (pending := state.leases.quit_request):
+                    token, owner, _ = pending
+                    if owner == connection and token != sent_quit:
+                        sent_quit = token
+                        yield f"event: quit\ndata: {json.dumps({'token': token})}\n\n"
                 if onboarding and onboarding.id != last_onboarding:
                     last_onboarding = onboarding.id
                     yield f"event: onboarding\ndata: {json.dumps({'id': last_onboarding})}\n\n"
@@ -1257,11 +1277,12 @@ async def connect_browser(key: UUID, request: Request):
                 # While an update is ready, refresh the restart guard as the
                 # recording, model, and library jobs finish independently.
                 delay = min(.5 if status and status.get("staged") else 20, max(.01, next_ping - time.monotonic()))
-                if onboarding_changed is None:
+                notifications = [event for event in (updated, onboarding_changed, quit_changed) if event is not None]
+                if len(notifications) == 1:
                     with suppress(TimeoutError):
                         await asyncio.wait_for(updated.wait(), timeout=delay)
                 else:
-                    events = [asyncio.create_task(event.wait()) for event in (updated, onboarding_changed)]
+                    events = [asyncio.create_task(event.wait()) for event in notifications]
                     try:
                         await asyncio.wait(events, timeout=delay, return_when=asyncio.FIRST_COMPLETED)
                     finally:
@@ -1322,6 +1343,92 @@ async def quit_app(request: Request):
     return Response(status_code=202, background=BackgroundTask(shutdown))
 
 
+def check_portable_quit(state, client=None):
+    updater = getattr(state, "portable_updater", None)
+    if updater and updater.status().get("restartInProgress"):
+        raise HTTPException(409, "Jaro is already preparing to restart.")
+    require_update_idle(state, client, allow_browser=True, desktop=True, action="quitting")
+    if portable_work_in_progress(state):
+        raise HTTPException(409, "Finish the current recording or local work before quitting Jaro.")
+    shutdown = getattr(state, "request_shutdown", None)
+    if shutdown is None:
+        raise HTTPException(503, "The local engine could not be stopped.")
+    return shutdown
+
+
+async def request_portable_quit(state):
+    if not getattr(state, "portable_workspace", False):
+        raise HTTPException(404, "Open Jaro’s desktop app to use this command.")
+    leases = state.leases
+    if leases.quit_request:
+        raise HTTPException(409, "Jaro is already preparing to quit.")
+    shutdown = check_portable_quit(state)
+    if not leases.desktop_streams:
+        if (directory := os.environ.get("JARO_DESKTOP_TRAY")) and (Path(directory) / "window-pid").is_file():
+            raise HTTPException(409, "Wait for Jaro’s desktop workspace to finish opening before quitting.")
+        begin_draining(state)
+        shutdown()
+    else:
+        reply = asyncio.get_running_loop().create_future()
+        leases.request_quit((token_hex(12), next(iter(leases.desktop_streams)), reply))
+        try:
+            failure = await asyncio.wait_for(reply, 8)
+            if failure:
+                raise HTTPException(409, failure)
+        except TimeoutError as error:
+            raise HTTPException(409, "Jaro’s workspace did not confirm that its drafts were saved. Quit from the workspace or try again.") from error
+        finally:
+            leases.request_quit(None)
+    return {"status": "quitting"}
+
+
+class PortableQuitReply(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: Annotated[str, Field(pattern=r"^[a-f0-9]{24}$")]
+    client: UUID
+    saved: StrictBool
+
+
+@app.post("/api/portable/workspace/quit-response", status_code=204)
+async def portable_quit_response(request: Request, result: PortableQuitReply):
+    if request.headers.get("origin") != URL or not getattr(request.state, "portable_desktop", False):
+        raise HTTPException(403, "Open the Jaro desktop workspace to finish quitting.")
+    state = request.app.state
+    pending = state.leases.quit_request
+    if pending is None:
+        raise HTTPException(409, "This quit request is no longer active.")
+    token, owner, reply = pending
+    if (result.token != token or str(result.client) != owner[0]
+            or reply.done() or owner not in state.leases.desktop_streams):
+        raise HTTPException(409, "This quit request is no longer active.")
+    if not result.saved:
+        reply.set_result("Jaro could not save the workspace drafts. Try again.")
+        return Response(status_code=204)
+    try:
+        shutdown = check_portable_quit(state, str(result.client))
+    except HTTPException as error:
+        reply.set_result(str(error.detail))
+        raise
+    begin_draining(state)
+    reply.set_result(None)
+    return Response(status_code=204, background=BackgroundTask(shutdown))
+
+
+@app.post(windows_dictation_commands.QUIT_COMMAND_ROUTE)
+async def windows_quit_command(request: Request):
+    return await request_portable_quit(windows_desktop_command_state(request))
+
+
+async def run_linux_quit_command(state):
+    from portable_capture import CaptureError
+
+    try:
+        return await request_portable_quit(state)
+    except HTTPException as error:
+        raise CaptureError(error.detail) from error
+
+
 @app.exception_handler(ManagedFeatureError)
 async def managed_feature(request: Request, error: ManagedFeatureError):
     return JSONResponse({"detail": str(error), "code": "managed"}, status_code=403)
@@ -1359,7 +1466,14 @@ async def session_revision(request: Request):
 
 @app.get("/api/sessions/{key}")
 async def get_session(request: Request, key: UUID):
-    session = await run_in_threadpool(request.app.state.library.get, str(key), include_turns=True)
+    library = request.app.state.library
+    try:
+        session = await run_in_threadpool(library.get, str(key), include_turns=True)
+    except MissingSession:
+        if notice := await run_in_threadpool(library.silent_meeting_notice, str(key)):
+            return JSONResponse({"detail": notice, "code": "silent-meeting-archived"}, status_code=404,
+                                headers={"Cache-Control": "no-store"})
+        raise
     if not session.get("meetingsManaged") and session["overview"] and session["overview"]["status"] == "queued":
         request.app.state.insights.wake.set()
     return JSONResponse(session, headers={"Cache-Control": "no-store"})
@@ -1678,6 +1792,13 @@ async def start_screen_take(state, source, microphone, computer_audio, target, *
             from windows_screencast import WindowsScreenRecording
 
             await require_windows_target("display" if source == "area" else source, target)
+            if notice is None:
+                from portable_annotation_shortcut import ScreenRecordingNotice, notice_helper
+
+                if (shortcut := getattr(state, "portable_annotation_shortcut", None)) and notice_helper():
+                    notice = ScreenRecordingNotice(
+                        shortcut, target=target, allow_pen=source in ("display", "area"), required=False,
+                    )
             take = WindowsScreenRecording(state.screen_draft_dir, source, target, microphone, computer_audio,
                                           microphone_device=microphone_device, notice=notice, annotation_location=location)
         else:
@@ -1741,7 +1862,10 @@ async def start_desktop_annotation(state, source, target="", *, require_shortcut
             raise HTTPException(422, "Choose the source in your desktop’s screen capture picker.")
     except CaptureError as error:
         raise HTTPException(503, str(error)) from error
-    notice = None if platform == "wayland" else ScreenRecordingNotice(shortcut, monitor=target.split(":")[0] if target else None)
+    notice = None if platform == "wayland" else ScreenRecordingNotice(
+        shortcut, target=target,
+        allow_pen=platform == "windows" and source in ("display", "area"),
+    )
 
     def open_area_picker():
         try:
@@ -2280,6 +2404,8 @@ async def finish_screencast(request: Request, key: UUID | None = None):
 async def finish_screen_take(state, key, languages, *, origin_override=None):
     async with state.portable_recording_lock:
         take = screen_take_for_action(state, key)
+        if take and take.phase == "error":
+            raise HTTPException(422, take.error or "Could not finish the screen recording.")
         if not take or take.phase not in ("recording", "recorded") or take.saving:
             raise HTTPException(409, "There is no screen recording ready to save.")
         take.saving = True
@@ -2296,6 +2422,8 @@ async def finish_screen_take(state, key, languages, *, origin_override=None):
                 )
             else:
                 await take.stop()
+            if take.phase == "error":
+                raise HTTPException(422, take.error or "Could not finish the screen recording.")
             take.annotation_origin = origin
             override = getattr(take, "annotation_languages", None)
             result = await save_screen_draft(state, take.draft, languages if override is None else override, origin=origin)
@@ -2350,6 +2478,32 @@ def session_annotation_asset(request: Request, key: UUID, kind: str):
     return FileResponse(path, media_type=mime, headers=PRIVATE_MEDIA_HEADERS)
 
 
+@app.get("/api/sessions/{key}/annotation-context")
+def annotation_clipboard(request: Request, key: UUID):
+    from saved_annotations import annotation_context, annotation_detail
+
+    library = request.app.state.library
+    context = annotation_context(annotation_detail(library, str(key)))
+    return PlainTextResponse(context["markdown"], headers=PRIVATE_MEDIA_HEADERS)
+
+
+@app.post("/api/portable/annotations/{key}/reveal", status_code=204)
+async def reveal_portable_annotation(request: Request, key: UUID):
+    if request.headers.get("origin") != URL or not getattr(request.state, "portable_desktop", False):
+        raise HTTPException(403, "Show the annotation from Jaro’s desktop workspace.")
+    from desktop_file_dialog import reveal_file
+    from saved_annotations import revealable_annotation
+
+    try:
+        path = await run_in_threadpool(revealable_annotation, request.app.state.library, str(key))
+        await reveal_file(path)
+    except annotation_storage.Unavailable:
+        raise
+    except OSError as error:
+        raise HTTPException(503, "Could not show the annotation in its folder.") from error
+    return Response(status_code=204)
+
+
 class AnnotationVideoRange(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     startMs: Annotated[int, Field(ge=0, le=MAX_TIMELINE_SECONDS * 1000)]
@@ -2394,6 +2548,67 @@ async def export_portable_annotation(request: Request, key: UUID,
         raise HTTPException(422, str(error)) from error
     except OSError as error:
         raise HTTPException(409, "Jaro could not save to the selected folder.") from error
+
+
+class SessionImageExport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["save", "open"] = "save"
+    imageId: UUID | None = None
+    frame: str | None = None
+    crop: str | None = None
+    composition: str | None = None
+
+
+@app.post("/api/portable/sessions/{key}/image-export")
+async def export_portable_session_image(request: Request, key: UUID):
+    if request.headers.get("origin") != URL or not getattr(request.state, "portable_desktop", False):
+        raise HTTPException(403, "Use Jaro’s desktop workspace to open or save the image.")
+    from desktop_file_dialog import choose_file, file_dialog, open_image_preview
+
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > session_images.MAX_COMPOSITION_BASE64 + 4096:
+            raise HTTPException(413, "The image exceeds the export size limit.")
+        data.extend(chunk)
+    try:
+        image = SessionImageExport.model_validate_json(bytes(data))
+    except ValueError as error:
+        raise HTTPException(422, "Choose a saved image.") from error
+    state = request.app.state
+    pending = getattr(state, "portable_annotation_export", None)
+    if state.draining or (pending and not pending.done()):
+        raise HTTPException(409, "Finish the current annotation export before saving another.")
+    library = state.library
+    identifier = str(key)
+
+    async def deliver():
+        dialog = file_dialog() if image.action == "save" else None
+        if image.action == "save" and not dialog:
+            raise HTTPException(404, "The desktop export dialog is unavailable.")
+        name, contents = await asyncio.to_thread(session_images.image_for_export, library, identifier,
+            image_id=str(image.imageId) if image.imageId else None, frame=image.frame, crop=image.crop,
+            composition=image.composition)
+        if image.action == "open":
+            await open_image_preview(library.root, name, contents)
+            return {"opened": True}
+        protected = list(await asyncio.to_thread(session_images.image_export_roots, library))
+        with suppress(MissingSession, annotation_storage.Unavailable):
+            manifest, _ = await asyncio.to_thread(library.annotation_asset, identifier, "manifest")
+            protected.append(manifest.parent)
+        destination = await choose_file(dialog, "--save-image", name)
+        if destination is None:
+            return {"saved": False}
+        await asyncio.to_thread(session_images.save_image_copy, destination, contents, *protected)
+        return {"saved": True}
+
+    state.portable_annotation_export = start_job(state, deliver())
+    try:
+        return await asyncio.shield(state.portable_annotation_export)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from error
+    except (OSError, TimeoutError) as error:
+        message = "Could not open the image in the system viewer." if image.action == "open" else "Jaro could not save to the selected folder."
+        raise HTTPException(409, message) from error
 
 
 @app.get("/api/sessions/{key}/export")
@@ -2581,7 +2796,8 @@ def native_meeting_excerpt(request: Request, key: UUID):
 @app.get("/api/native/meetings/{key}/completion")
 def native_meeting_completion(request: Request, key: UUID):
     check_native(request)
-    with request.app.state.library.connection() as db:
+    library = request.app.state.library
+    with library.connection() as db:
         row = db.execute(f"""SELECT s.name,s.options,s.status,s.duration,s.processed,s.error,
             length(trim(s.search_text)) AS speech,
             EXISTS(SELECT 1 FROM meeting_finalization f WHERE f.session_id=s.id) AS finalizing
@@ -2589,6 +2805,8 @@ def native_meeting_completion(request: Request, key: UUID):
             coalesce(json_extract(s.options,'$.meeting'),json_extract(s.options,'$.sourceSpeakerTurns'),0)""",
                          (str(key),)).fetchone()
         if not row:
+            if notice := library.silent_meeting_notice(str(key)):
+                return {"status": "discarded", "message": notice}
             raise MissingSession(key)
         brief = meeting_brief.read(db, str(key)) or {}
         exported = meeting_exports.read(db, str(key)) or {}
@@ -2877,27 +3095,37 @@ async def delete_session(request: Request, key: UUID):
     return await trash_session(request, key)
 
 
+@app.delete("/api/sessions/{key}/annotation")
+async def delete_annotation(request: Request, key: UUID):
+    return await trash_session(request, key, annotation_only=True)
+
+
 @app.delete("/api/native/meetings/{key}")
 async def delete_meeting(request: Request, key: UUID):
     check_native(request)
     return await trash_session(request, key, meeting_only=True)
 
 
-async def trash_session(request: Request, key: UUID, *, meeting_only=False):
+async def trash_session(request: Request, key: UUID, *, meeting_only=False, annotation_only=False):
     if request.headers.get("origin") != URL:
         raise HTTPException(403, "Open Jaro from its local launcher.")
-    waiting = await remove_saved_session(request.app.state, str(key), meeting_only=meeting_only)
+    waiting = await remove_saved_session(request.app.state, str(key), meeting_only=meeting_only,
+                                         annotation_only=annotation_only)
     if waiting:
         return JSONResponse({"trashPending": True}, status_code=202)
     return Response(status_code=204)
 
 
-async def remove_saved_session(state, key, *, meeting_only):
+async def remove_saved_session(state, key, *, meeting_only, annotation_only=False):
     if state.draining:
         raise HTTPException(409, "Jaro is preparing to restart.")
 
     async def remove():
-        waiting = await run_in_threadpool(state.library.delete, key, meeting_only=meeting_only)
+        if annotation_only:
+            await run_in_threadpool(state.library.trash_annotation, key)
+            waiting = False
+        else:
+            waiting = await run_in_threadpool(state.library.delete, key, meeting_only=meeting_only)
         state.sessions_revision = token_hex(16)
         return waiting
 
@@ -3372,6 +3600,8 @@ async def accept_audio(state, source, name, mime, languages, recording, diarizat
         if meeting:
             options.update(meeting=True, meetingProvider=meeting_provider, retentionApplies=int(applies_retention),
                            audioChunking=PAUSE_AWARE_CHUNKING, meetingSpeakerMode=MIXED_SPEAKERS)
+            if recording and stage_id is not None:
+                options["archiveSilentMeeting"] = True
             if provisional_title:
                 options["provisionalTitle"] = provisional_title
             if meeting_title:
@@ -3386,7 +3616,7 @@ async def accept_audio(state, source, name, mime, languages, recording, diarizat
                 options["meetingEndedAt"] = (meeting_started + timedelta(seconds=duration)).isoformat()
         if meeting_calendar:
             options["meetingCalendar"] = meeting_calendar
-            name = meeting_calendar["title"].translate(str.maketrans({"/": "／", "\\": "＼", ":": "꞉"}))
+            name = (meeting_title or meeting_calendar["title"]).translate(str.maketrans({"/": "／", "\\": "＼", ":": "꞉"}))
         key, source = await run_in_threadpool(library.create, source, name, mime, options, duration,
                                               key=stage_id, notes_draft=notes_draft, tracks=tracks, rolling=rolling,
                                               annotation=annotation, annotation_location=annotation_location,
@@ -3448,7 +3678,8 @@ def portable_capture_state(request):
 
 
 def portable_recording_busy(state):
-    return (state.draining or state.portable_recording or getattr(state, "portable_screencast", None)
+    return (state.draining or state.portable_recording or getattr(state, "portable_meeting_starting", None)
+            or getattr(state, "portable_meeting_stopping", None) or getattr(state, "portable_screencast", None)
             or getattr(getattr(state, "portable_sdk_capture", None), "busy", False))
 
 
@@ -3461,6 +3692,8 @@ def portable_capture_busy(state):
 async def start_portable_recording(request: Request, mode: Literal["mic", "system", "both"] = "mic", meeting: bool = False,
                                    live: bool = False, diarization: bool = False):
     state = portable_capture_state(request)
+    if getattr(state, "portable_meeting_stopping", None):
+        raise HTTPException(409, "Wait for the current meeting to save before recording again.")
     languages = transcription_languages(request)
     watcher = getattr(state, "portable_calls", None)
     if meeting and mode == "both" and watcher and watcher.preferences["stopRequestedCalls"]:
@@ -3481,6 +3714,8 @@ async def begin_portable_recording(state, mode, meeting, languages, *, provider=
         require_meetings()
         if mode != "both":
             raise HTTPException(400, "Meeting recording uses the microphone and computer audio.")
+    if getattr(state, "portable_meeting_stopping", None):
+        raise HTTPException(409, "Wait for the current meeting to save before recording again.")
     async with state.portable_recording_lock:
         if portable_recording_busy(state):
             raise HTTPException(409, "Finish or recover the current recording first.")
@@ -3490,14 +3725,20 @@ async def begin_portable_recording(state, mode, meeting, languages, *, provider=
         capture = recorder(key, path, mode, call_binaries=call_binaries) if call_binaries else recorder(key, path, mode)
         capture.meeting = meeting
         claim = None
+        if meeting:
+            if getattr(state, "portable_meeting_outputs", None):
+                capture.meeting_output_settings = meeting_output.settings_path(state.library.root)
+            metadata = {"meetingProvider": provider, "meetingStartedAt": datetime.now(timezone.utc).isoformat(),
+                        "languageHints": list(languages)}
+            if title:
+                metadata["meetingTitle"] = title
+            capture.meeting_metadata = metadata
+            state.portable_meeting_starting = capture
         state.portable_system_audio_starting = mode in ("system", "both")
         try:
             if meeting:
                 voice = await run_in_threadpool(read_meeting_voice_input, state)
-                metadata = {"meetingProvider": provider, "meetingStartedAt": datetime.now(timezone.utc).isoformat(),
-                            "languageHints": list(languages), "meetingVoiceInput": voice}
-                if title:
-                    metadata["meetingTitle"] = title
+                metadata["meetingVoiceInput"] = voice
                 try:
                     claim = claim_meeting_draft(path, metadata)
                 except OSError as error:
@@ -3520,9 +3761,10 @@ async def begin_portable_recording(state, mode, meeting, languages, *, provider=
             state.portable_recording = capture
         finally:
             state.portable_system_audio_starting = False
+            if meeting:
+                state.portable_meeting_starting = None
         if meeting:
             capture.meeting_claim = claim
-            capture.meeting_metadata = metadata
         capture.preview_live = live
         capture.preview_enabled = meeting or live
         capture.preview_chunks = deque(maxlen=160)
@@ -3843,6 +4085,65 @@ async def change_portable_meeting_voice_input(request: Request, change: MeetingV
     return {**voice, "cleanupStatus": cleanup.status()}
 
 
+def portable_output_state(request):
+    require_meetings()
+    state = portable_capture_state(request)
+    if not getattr(state, "portable_meeting_outputs", None):
+        raise HTTPException(404, "Meeting playback selection is unavailable on this desktop.")
+    return state, meeting_output.settings_path(state.library.root)
+
+
+async def meeting_output_inventory(state):
+    from portable_capture import CaptureError
+
+    async def read_inventory(reader):
+        try:
+            return await reader() if reader else None
+        except (CaptureError, OSError, ValueError):
+            return None
+
+    return await asyncio.gather(read_inventory(state.portable_meeting_outputs),
+                                read_inventory(getattr(state, "portable_meeting_apps", None)))
+
+
+def portable_output_settings(path):
+    try:
+        return meeting_output.read(path)
+    except (OSError, ValueError) as error:
+        raise HTTPException(503, "Could not read the meeting audio selection.") from error
+
+
+@app.get("/api/portable/meeting-output")
+async def get_portable_meeting_output(request: Request):
+    state, path = portable_output_state(request)
+    devices, apps = await meeting_output_inventory(state)
+    return meeting_output.status(portable_output_settings(path), devices, apps=apps)
+
+
+class MeetingOutputChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: StrictBool
+    outputId: str | None = Field(default=None, max_length=4096)
+
+
+@app.put("/api/portable/meeting-output")
+async def change_portable_meeting_output(request: Request, change: MeetingOutputChange):
+    state, path = portable_output_state(request)
+    devices, apps = await meeting_output_inventory(state)
+    async with state.portable_recording_lock:
+        if state.draining:
+            raise HTTPException(409, "Jaro is preparing to restart.")
+        current = portable_output_settings(path)
+        try:
+            settings = meeting_output.update(path, current, change.enabled, change.outputId,
+                                             (devices or []) + (apps or []))
+        except meeting_output.OutputUnavailable as error:
+            raise HTTPException(409, str(error)) from error
+        except (OSError, ValueError) as error:
+            raise HTTPException(503, "Could not save the meeting audio selection.") from error
+    return meeting_output.status(settings, devices, apps=apps)
+
+
 @app.get("/api/portable/dictation")
 def portable_dictation_status(request: Request):
     status = portable_dictation(request).snapshot()
@@ -3970,6 +4271,20 @@ async def windows_onboarding_command(request: Request):
     return restart_portable_onboarding(windows_desktop_command_state(request), foreground=True)
 
 
+@app.post(windows_dictation_commands.UPDATE_CHECK_ROUTE)
+async def windows_update_check_command(request: Request):
+    return request_portable_update_check(windows_desktop_command_state(request))
+
+
+async def run_linux_update_check(state):
+    from portable_capture import CaptureError
+
+    try:
+        return request_portable_update_check(state)
+    except HTTPException as error:
+        raise CaptureError(error.detail) from error
+
+
 async def run_linux_onboarding_command(state):
     from portable_capture import CaptureError
 
@@ -4059,6 +4374,7 @@ def latest_portable_meeting(library):
 
 async def run_portable_meeting_command(state, command):
     from portable_call_pages import Call
+    from portable_calls import meeting_capture_phase
 
     require_meetings()
     watcher = getattr(state, "portable_calls", None)
@@ -4073,20 +4389,37 @@ async def run_portable_meeting_command(state, command):
     if command.action == "copy-last":
         return await copy_latest_portable_meeting(state)
     if command.action == "stop":
+        phase, capture = meeting_capture_phase(state)
+        if phase == "stopping":
+            return {"phase": "stopping", "id": str(capture.key), "changed": False}
         try:
             key = await watcher.stop_requested()
         except OSError as error:
             raise HTTPException(503, "Could not save the meeting. Open Home to recover the audio.") from error
         return {"phase": "saving", "id": str(key), "changed": True} if key else {"phase": "idle", "changed": False}
-    async with watcher.transition:
-        capture = state.portable_recording
-        if capture and capture.meeting:
-            result = {"phase": "recording", "id": str(capture.key), "changed": False}
+    def current():
+        phase, capture = meeting_capture_phase(state)
+        if phase == "stopping" and command.action == "record":
+            raise HTTPException(409, "The current meeting is stopping. Wait for it to save before recording again.")
+        if capture:
+            result = {"phase": phase, "id": str(capture.key), "changed": False}
             if watcher.active and watcher.active.id == capture.key:
                 result["title"] = watcher.active.name
+                result["elapsed"] = max(0, int(watcher.clock() - watcher.active.started))
+            else:
+                metadata = getattr(capture, "meeting_metadata", {})
+                provider = metadata.get("meetingProvider") or "Meeting"
+                result["title"] = metadata.get("meetingTitle") or (f"{provider} meeting" if provider != "Meeting" else provider)
             return result
-        if command.action == "status":
-            return {"phase": "idle" if state.status == "ready" and not portable_recording_busy(state) else "unavailable"}
+        return None
+
+    if current_meeting := current():
+        return current_meeting
+    if command.action == "status":
+        return {"phase": "idle" if state.status == "ready" and not portable_recording_busy(state) else "unavailable"}
+    async with watcher.transition:
+        if current_meeting := current():
+            return current_meeting
         if state.status != "ready":
             raise HTTPException(503, "The local speech model is unavailable.")
         try:
@@ -4499,6 +4832,40 @@ class PortableShortcutChange(BaseModel):
     shortcut: str = Field(min_length=1, max_length=64)
 
 
+def mouse_shortcut_recorder(request: Request):
+    dictation = portable_dictation(request)
+    if dictation.platform not in ("x11", "windows"):
+        raise HTTPException(404, "Mouse shortcut recording is unavailable on this desktop.")
+    if not getattr(request.state, "portable_desktop", False):
+        raise HTTPException(403, "Record a mouse shortcut from Jaro’s desktop workspace.")
+    return dictation
+
+
+@app.post("/api/portable/dictation/record-mouse-shortcut/{capture}")
+async def portable_record_mouse_shortcut(request: Request, capture: UUID):
+    from portable_capture import CaptureError
+
+    dictation = mouse_shortcut_recorder(request)
+    if dictation.state.draining:
+        raise HTTPException(409, "Jaro is preparing to restart.")
+    try:
+        tray = os.environ["JARO_DESKTOP_TRAY"]
+        pid = int((Path(tray) / "window-pid").read_text(encoding="ascii"))
+    except (KeyError, OSError, ValueError) as failure:
+        raise HTTPException(409, "Focus Jaro to record a mouse shortcut.") from failure
+    try:
+        shortcut = await dictation.record_mouse_shortcut(capture, pid, request.is_disconnected)
+    except CaptureError as failure:
+        raise HTTPException(409, str(failure)) from failure
+    return {"shortcut": shortcut}
+
+
+@app.delete("/api/portable/dictation/record-mouse-shortcut/{capture}")
+async def cancel_portable_mouse_shortcut(request: Request, capture: UUID):
+    mouse_shortcut_recorder(request).cancel_mouse_shortcut(capture)
+    return {}
+
+
 @app.post("/api/portable/dictation/shortcut")
 async def change_portable_shortcut(request: Request, change: PortableShortcutChange):
     from portable_capture import CaptureError
@@ -4773,7 +5140,7 @@ def audio_recording_drafts(state):
             continue
         if path.stem != key or key in saved or (capture and str(capture.key) == key):
             continue
-        if frames := draft_frames(path):
+        if frames := draft_frames(path, recovery=True):
             meeting = bool(draft_metadata(path).get("meetingProvider"))
             recordings.append({"id": key, "seconds": frames / SAMPLE_RATE, "meeting": meeting})
     return saved, recordings
@@ -4801,6 +5168,8 @@ async def portable_recording_frames(request: Request, key: UUID, offset: int = Q
         "X-Audio-Offset": str(start),
         "X-Audio-Finished": str(int(capture.worker.done())),
     }
+    if unavailable := getattr(capture, "unavailable", None):
+        headers["X-Audio-Missing"] = ",".join(sorted(unavailable))
     if capture.levels is not None:
         microphone, computer_audio = capture.levels
         headers.update({"X-Microphone-Level": f"{microphone:.4f}", "X-Computer-Audio-Level": f"{computer_audio:.4f}"})
@@ -4809,24 +5178,27 @@ async def portable_recording_frames(request: Request, key: UUID, offset: int = Q
 
 @asynccontextmanager
 async def stopped_portable_recording(state, key):
+    from portable_calls import stopping_meeting
+
     capture = state.portable_recording
     if not capture or capture.key != key:
         yield None
         return
-    try:
+    with stopping_meeting(state, capture):
         try:
-            with suppress(OSError):
-                await capture.stop()
-        finally:
-            state.portable_recording = None
-            _pop_live_speakers(state, key)
+            try:
+                with suppress(OSError):
+                    await capture.stop()
+            finally:
+                state.portable_recording = None
+                _pop_live_speakers(state, key)
 
-        if preview := getattr(capture, "preview_task", None):
-            await finish_live_preview(preview, 0.35, logger, key)
-        yield capture
-    finally:
-        if claim := getattr(capture, "meeting_claim", None):
-            claim.close()
+            if preview := getattr(capture, "preview_task", None):
+                await finish_live_preview(preview, 0.35, logger, key)
+            yield capture
+        finally:
+            if claim := getattr(capture, "meeting_claim", None):
+                claim.close()
 
 
 @app.post("/api/portable/recording/{key}/finish")
@@ -4840,6 +5212,7 @@ async def save_portable_recording(request: Request, key: UUID, name: str = "", d
 async def finish_portable_capture(state, key, languages, *, name="", diarization=False, live=False, session=None,
                                   recovering=False, notes_draft=None):
     from portable_capture import clear_draft, draft_frames, draft_metadata, draft_tracks
+    from native_recordings import repair_portable_draft
 
     async with state.portable_recording_lock:
         if recovering and portable_capture_busy(state):
@@ -4855,10 +5228,10 @@ async def finish_portable_capture(state, key, languages, *, name="", diarization
             if state.library.exists(str(key)):
                 accepted = JSONResponse({"id": str(key)}, status_code=202)
             else:
-                frames = draft_frames(path)
+                frames = await run_in_threadpool(repair_portable_draft, path) if capture is None else draft_frames(path)
                 if not frames:
                     raise HTTPException(404, "No captured audio is available to save.")
-                tracks = await run_in_threadpool(draft_tracks, path, frames)
+                tracks = await run_in_threadpool(draft_tracks, path, frames, recovery=capture is None)
                 metadata = getattr(capture, "meeting_metadata", None)
                 if metadata is None:
                     metadata = await run_in_threadpool(draft_metadata, path)
@@ -4955,7 +5328,16 @@ async def process_saved_audio(state, key, source, options, duration, *, tracks=N
                 samples = await process_mixed_audio(state, key, source, options, duration,
                                                     checkpoint=checkpoint, progress_only=progress_only,
                                                     emit=emit, vocabulary=vocabulary)
-        await run_in_threadpool(library.finish, key)
+        if not tracks and options.get("meetingSpeakerMode") == MIXED_SPEAKERS and options["diarization"]:
+            await run_in_threadpool(library.refine_meeting_speakers, key, source)
+        if options.get("archiveSilentMeeting"):
+            archived = await run_in_threadpool(library.finish, key, archive_silent=True)
+            if archived:
+                state.sessions_revision = token_hex(16)
+                emit(done=True, duration=samples / SAMPLE_RATE)
+                return
+        else:
+            await run_in_threadpool(library.finish, key)
         if meeting:
             await publish_meeting_exports(state, key=key)
         state.insights.wake.set()
@@ -5112,7 +5494,7 @@ async def quiesce_update(request: Request, client: UUID):
     return Response(status_code=202, background=BackgroundTask(shutdown))
 
 
-def require_update_idle(state, client, *, allow_browser=False, desktop=False):
+def require_update_idle(state, client, *, allow_browser=False, desktop=False, action="restarting"):
     now = time.monotonic()
     streams = state.leases.streams
     owned = set()
@@ -5123,7 +5505,7 @@ def require_update_idle(state, client, *, allow_browser=False, desktop=False):
             client = next(iter(owned))[0]
     other_stream = len(owned) > 1 or bool(streams - owned)
     if other_stream or any(key != client and expiry > now for key, expiry in state.leases.deadlines.items()):
-        raise HTTPException(409, "Close other Jaro windows or browser tabs before restarting.")
+        raise HTTPException(409, f"Close other Jaro windows or browser tabs before {action}.")
     if engine_work_in_progress(state):
         raise HTTPException(409, "Wait for the local engine to finish its current work.")
 
@@ -5134,24 +5516,38 @@ def engine_work_in_progress(state):
                 or state.insights.model.audio_users or state.status == "loading" or getattr(state, "sdk_pending", 0))
 
 
-def workspace_updater(request):
-    state = request.app.state
+def workspace_updater(state):
     updater = getattr(state, "portable_updater", None)
     if not getattr(state, "portable_workspace", False) or updater is None:
         raise HTTPException(404, "Updates are unavailable for this build.")
     return updater
 
 
+def request_portable_update_check(state):
+    updater = workspace_updater(state)
+    status = updater.status()
+    if status.get("updatesDisabled"):
+        raise HTTPException(403, "Updates are managed by your organization.")
+    if getattr(state, "draining", False) or status.get("restartInProgress"):
+        raise HTTPException(409, "Jaro is already preparing to restart.")
+    updater.request_check()
+    return {"status": "checking", "message": "Jaro will show the result in Settings → General."}
+
+
 class LaunchAtLoginChange(BaseModel):
     enabled: StrictBool
 
 
-def portable_login_state(request, enabled=None, *, open_settings=False):
-    login = getattr(request.app.state, "portable_login", None)
-    if not getattr(request.app.state, "portable_workspace", False) or login is None:
+class LaunchAtLoginCommand(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: StrictBool | None = None
+
+
+def portable_login_state(state, enabled=None, *, open_settings=False):
+    login = getattr(state, "portable_login", None)
+    if not getattr(state, "portable_workspace", False) or login is None:
         raise HTTPException(404, "Launch at login is unavailable for this build.")
-    if (open_settings or enabled is not None) and request.headers.get("origin") != URL:
-        raise HTTPException(403, "Open Jaro’s desktop workspace to change Launch at Login.")
     try:
         return login.open_settings() if open_settings else login.set_state(enabled)
     except OSError as error:
@@ -5163,20 +5559,53 @@ def portable_login_state(request, enabled=None, *, open_settings=False):
 
 @app.get("/api/portable/login-item")
 def get_portable_login(request: Request):
-    return portable_login_state(request)
+    return portable_login_state(request.app.state)
+
+
+def require_login_workspace_origin(request):
+    if request.headers.get("origin") != URL:
+        raise HTTPException(403, "Open Jaro’s desktop workspace to change Launch at Login.")
 
 
 @app.post("/api/portable/login-item")
 def change_portable_login(request: Request, change: LaunchAtLoginChange):
-    return portable_login_state(request, change.enabled)
+    require_login_workspace_origin(request)
+    return portable_login_state(request.app.state, change.enabled)
 
 
 @app.post("/api/portable/login-item/open-settings")
 def open_portable_login_settings(request: Request):
-    return portable_login_state(request, open_settings=True)
+    require_login_workspace_origin(request)
+    return portable_login_state(request.app.state, open_settings=True)
+
+
+def run_portable_login_command(state, enabled):
+    if enabled is not None and getattr(state, "draining", False):
+        raise HTTPException(409, "Jaro is preparing to restart.")
+    status = portable_login_state(state, enabled)
+    name = status["state"]
+    if name == "approval":
+        status["message"] = "Turn on Jaro in Windows Settings → Apps → Startup."
+    return {**status, "enabled": None if name == "unknown" else name == "enabled"}
+
+
+@app.post(windows_dictation_commands.LOGIN_COMMAND_ROUTE)
+def windows_login_command(request: Request, command: LaunchAtLoginCommand):
+    return run_portable_login_command(windows_desktop_command_state(request), command.enabled)
+
+
+async def run_linux_login_command(state, enabled):
+    from portable_capture import CaptureError
+
+    try:
+        return await asyncio.to_thread(run_portable_login_command, state, enabled)
+    except HTTPException as error:
+        raise CaptureError(error.detail) from error
 
 
 def require_portable_update_idle(state, client, *, desktop=False):
+    if state.leases.quit_request:
+        raise HTTPException(409, "Jaro is already preparing to quit.")
     require_update_idle(state, client, allow_browser=True, desktop=desktop)
     if portable_work_in_progress(state):
         raise HTTPException(409, "Finish the current recording, dictation, or model setup before restarting.")
@@ -5192,6 +5621,7 @@ def portable_work_in_progress(state):
         if screencast.task is None or screencast.task.done():
             screencast = None
     return bool(state.portable_recording or screencast
+                or getattr(state, "portable_meeting_starting", None) or getattr(state, "portable_meeting_stopping", None)
                 or getattr(dictation, "busy", False)
                 or getattr(getattr(state, "portable_sdk_capture", None), "busy", False)
                 or getattr(dictation, "authorizing", False)
@@ -5217,14 +5647,14 @@ def portable_update_view(state, updater, client, *, desktop=False):
 
 @app.get("/api/portable/updates")
 async def portable_update_status(request: Request, client: UUID | None = None):
-    status = portable_update_view(request.app.state, workspace_updater(request), str(client) if client else None,
+    status = portable_update_view(request.app.state, workspace_updater(request.app.state), str(client) if client else None,
                                   desktop=getattr(request.state, "portable_desktop", False))
     return JSONResponse(status, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/portable/updates/settings-opened", status_code=204)
 async def portable_update_settings_opened(request: Request, token: Annotated[str, Query(pattern=r"^[a-f0-9]{24}$")]):
-    updater = workspace_updater(request)
+    updater = workspace_updater(request.app.state)
     if request.headers.get("origin") != URL or not getattr(request.state, "portable_desktop", False):
         raise HTTPException(403, "Open Jaro’s desktop workspace to handle the update request.")
     updater.acknowledge_settings(token)
@@ -5233,7 +5663,7 @@ async def portable_update_settings_opened(request: Request, token: Annotated[str
 
 @app.post("/api/portable/updates/claim-tray-restart", status_code=204)
 async def portable_claim_tray_restart(request: Request, token: Annotated[str, Query(pattern=r"^[a-f0-9]{24}$")]):
-    updater = workspace_updater(request)
+    updater = workspace_updater(request.app.state)
     if request.headers.get("origin") != URL or not getattr(request.state, "portable_desktop", False):
         raise HTTPException(403, "Open Jaro’s desktop workspace to handle the update request.")
     if not clear_tray_restart(updater, token):
@@ -5243,7 +5673,7 @@ async def portable_claim_tray_restart(request: Request, token: Annotated[str, Qu
 
 @app.post("/api/portable/updates/{action}")
 async def portable_update_action(request: Request, action: Literal["check", "download", "restart"], client: UUID):
-    updater = workspace_updater(request)
+    updater = workspace_updater(request.app.state)
     if request.headers.get("origin") != URL:
         raise HTTPException(403, "Check for updates from Jaro’s desktop workspace.")
     if updater.status().get("updatesDisabled"):
@@ -5332,7 +5762,8 @@ def calendar_details(value):
 @app.post("/api/native/staging", status_code=201)
 async def new_stage(request: Request, recording: bool = False, dictation: bool = False, meeting: bool = False,
                     provider: str = Query("Meeting", min_length=1, max_length=80), calendar: dict | None = Body(None),
-                    annotation_id: UUID | None = None, noise_cleanup: bool = False, boost_microphone_input: bool = False):
+                    annotation_id: UUID | None = None, noise_cleanup: bool = False, boost_microphone_input: bool = False,
+                    separate_tracks: bool = False):
     check_native(request)
     if annotation_id is not None:
         require_annotation()
@@ -5342,7 +5773,9 @@ async def new_stage(request: Request, recording: bool = False, dictation: bool =
         raise HTTPException(409, "Jaro is preparing to restart.")
     if meeting and (not recording or dictation):
         raise HTTPException(400, "A meeting must use a two-source recording stage.")
-    metadata = {"meetingProvider": provider, "retentionApplies": True}
+    if separate_tracks and (not recording or dictation):
+        raise HTTPException(400, "Source tracks require a recording stage.")
+    metadata = {"meetingProvider": provider, "retentionApplies": True} if meeting else {"recordingMode": "both"}
     if meeting and (noise_cleanup or boost_microphone_input):
         metadata["meetingVoiceInput"] = {"noiseCleanup": noise_cleanup, "boostMicrophone": boost_microphone_input}
     if calendar is not None:
@@ -5362,14 +5795,14 @@ async def new_stage(request: Request, recording: bool = False, dictation: bool =
     if dictation:
         files.append(path.with_suffix(".dictation"))
     elif recording:
-        files.extend(source_tracks(path).values() if meeting else ())
+        files.extend(source_tracks(path).values() if meeting or separate_tracks else ())
         files.append(recording_marker(path))
     created = []
     try:
         for file in files:
             file.touch(mode=0o600, exist_ok=False)
             created.append(file)
-        if meeting:
+        if meeting or separate_tracks:
             recording_marker(path).write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf8")
     except OSError as error:
         for file in created:
@@ -5475,6 +5908,7 @@ async def submit_staged_audio(state, key, languages, *, recording, diarization, 
         meeting_provider = meeting_calendar = meeting_started = meeting_title = meeting_microphone_warning = None
         meeting_voice_input = None
         applies_retention = False
+        metadata = {}
         if recover and recording_marker(source).is_file():
             with recording_marker(source).open("rb") as marker:
                 metadata = recording_metadata(marker)
@@ -5509,7 +5943,7 @@ async def submit_staged_audio(state, key, languages, *, recording, diarization, 
             if not recording:
                 raise HTTPException(400, "Only a recording can be recovered.")
             try:
-                if not meeting_provider and any(path.is_file() for path in source_tracks(source).values()):
+                if not meeting_provider and is_meeting_stage(source, metadata):
                     meeting_provider = "Meeting"
                 frames = await run_in_threadpool(recover_wav, source)
                 tracks = await run_in_threadpool(recover_tracks, source, frames)
@@ -5733,7 +6167,9 @@ async def sdk_identify(request: Request, challenge: str = Query(pattern=r"^[0-9a
 async def sdk_health(request: Request):
     sdk_record(request)
     state = request.app.state
-    return {"status": "stopping" if state.draining else state.status, "model": MODEL_ID}
+    desktop = bool(getattr(state, "portable_workspace", False))
+    return {"status": "stopping" if state.draining else state.status, "model": MODEL_ID, "desktop": desktop,
+            "workspaceOpen": desktop and bool(getattr(getattr(state, "leases", None), "desktop_streams", 0))}
 
 
 @sdk_router.get("/capabilities")

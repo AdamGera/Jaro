@@ -409,7 +409,7 @@ static bool parse_region(char *const *args, CaptureRegion *region) {
     return valid_size(frame) && valid_region(region, frame);
 }
 
-int draw_desktop(HMONITOR monitor, RECT crop, SIZE capture_size);
+int draw_desktop(HMONITOR monitor, RECT crop, SIZE capture_size, DWORD control_process);
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "cursor-display")) {
@@ -429,6 +429,15 @@ int main(int argc, char **argv) {
     bool probe = argc == 2 && !strcmp(argv[1], "probe");
     bool still = argc == 5 && !strcmp(argv[1], "snapshot");
     bool pen = argc > 1 && !strcmp(argv[1], "pen");
+    DWORD control_process = 0;
+    if (pen && argc >= 7 && !strcmp(argv[argc - 2], "--control")) {
+        char *end = NULL;
+        errno = 0;
+        unsigned long process = strtoul(argv[argc - 1], &end, 10);
+        if (errno || *end || !process || argv[argc - 1][0] == '-') return 2;
+        control_process = (DWORD)process;
+        argc -= 2;
+    }
     CaptureRegion crop;
     const CaptureRegion *region = NULL;
     Target target = {0};
@@ -456,7 +465,7 @@ int main(int argc, char **argv) {
             bounds = (RECT){crop.x, crop.y, crop.x + crop.width, crop.y + crop.height};
             canvas = (SIZE){crop.frame.width, crop.frame.height};
         }
-        return draw_desktop((HMONITOR)target.handle, bounds, canvas);
+        return draw_desktop((HMONITOR)target.handle, bounds, canvas, control_process);
     }
 
     HMODULE combase = LoadLibraryExW(L"combase.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);

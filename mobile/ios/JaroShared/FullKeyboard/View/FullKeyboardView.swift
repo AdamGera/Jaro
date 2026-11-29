@@ -293,6 +293,7 @@ final class FullKeyboardView: UIView {
         hidesWordSuggestions = FullKeyboardSettings().hideWordSuggestions
         syncHexPlacement()
         syncNumberRow()
+        syncKeyFlicks()
         syncJoinsUnfoldedKeyboard()
         syncDvorakPunctuation()
         syncCommaPeriodKeys()
@@ -600,6 +601,7 @@ final class FullKeyboardView: UIView {
         hapticStrength = FullKeyboardSettings().hapticStrength
         syncHexPlacement()
         syncNumberRow()
+        syncKeyFlicks()
         syncJoinsUnfoldedKeyboard()
         syncDvorakPunctuation()
         syncCommaPeriodKeys()

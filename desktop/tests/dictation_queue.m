@@ -69,13 +69,14 @@ CFDictionaryRef CGSessionCopyCurrentDictionary(void) {
     return ((typeof(&CGSessionCopyCurrentDictionary))dlsym(RTLD_NEXT, "CGSessionCopyCurrentDictionary"))();
 }
 
+enum { fixtureAnnotationTap = 3, fixtureTapCount };
 static struct {
     CFMachPortRef port;
     CGEventTapCallBack callback;
     void *context;
     unsigned creations;
     bool enabled, blockCreation, blockEnable;
-} fixtureTaps[3];
+} fixtureTaps[fixtureTapCount];
 
 bool CGPreflightListenEventAccess(void) {
     if (fixtureEventTaps) return NSThread.isMainThread;
@@ -94,7 +95,9 @@ CFMachPortRef CGEventTapCreate(CGEventTapLocation location, CGEventTapPlacement 
     if (!fixtureEventTaps) return ((typeof(&CGEventTapCreate))dlsym(RTLD_NEXT, "CGEventTapCreate"))(
         location, placement, options, mask, callback, context);
     assert(location <= kCGAnnotatedSessionEventTap);
-    typeof(fixtureTaps[0]) *tap = &fixtureTaps[location];
+    NSUInteger slot = (location == kCGSessionEventTap && options == kCGEventTapOptionListenOnly)
+        ? fixtureAnnotationTap : location;
+    typeof(fixtureTaps[0]) *tap = &fixtureTaps[slot];
     tap->creations++;
     if (tap->blockCreation) return NULL;
     CFMachPortRef port = CFMachPortCreate(NULL, fixturePortMessage, NULL, NULL);
@@ -109,7 +112,7 @@ CFMachPortRef CGEventTapCreate(CGEventTapLocation location, CGEventTapPlacement 
 
 bool CGEventTapIsEnabled(CFMachPortRef port) {
     if (!fixtureEventTaps) return ((typeof(&CGEventTapIsEnabled))dlsym(RTLD_NEXT, "CGEventTapIsEnabled"))(port);
-    for (NSUInteger i = 0; i < 3; i++) if (fixtureTaps[i].port == port) return fixtureTaps[i].enabled;
+    for (NSUInteger i = 0; i < fixtureTapCount; i++) if (fixtureTaps[i].port == port) return fixtureTaps[i].enabled;
     assert(false);
     return false;
 }
@@ -119,7 +122,7 @@ void CGEventTapEnable(CFMachPortRef port, bool enabled) {
         ((typeof(&CGEventTapEnable))dlsym(RTLD_NEXT, "CGEventTapEnable"))(port, enabled);
         return;
     }
-    for (NSUInteger i = 0; i < 3; i++) {
+    for (NSUInteger i = 0; i < fixtureTapCount; i++) {
         if (fixtureTaps[i].port != port) continue;
         if (!fixtureTaps[i].blockEnable) fixtureTaps[i].enabled = enabled;
         return;
@@ -586,16 +589,19 @@ static void testDictationDelivery(void) {
     paster.board = [NSPasteboard pasteboardWithUniqueName];
     AnnotationTargetFixture *target = AnnotationTargetFixture.new;
     target.processIdentifier = 414;
-    NSURL *bundle = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSURL *fixtureRoot = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSURL *bundle = [fixtureRoot URLByAppendingPathComponent:@"Affected.app"];
     NSURL *versions = [bundle URLByAppendingPathComponent:@"Contents/Frameworks/Chromium Framework.framework/Versions"];
+    NSURL *unaffected = [fixtureRoot URLByAppendingPathComponent:@"Unaffected.app"];
     NSFileManager *manager = NSFileManager.defaultManager;
     for (NSString *name in @[@"A", @"157.0.1.2", @"155.1", @"156.0.9.21"]) {
         assert([manager createDirectoryAtURL:[versions URLByAppendingPathComponent:name] withIntermediateDirectories:YES
             attributes:nil error:nil]);
     }
     assert(JardInsertionForApp(@"paste", @"example-browser", bundle) == JardInsertBurst);
-    assert([manager removeItemAtURL:[versions URLByAppendingPathComponent:@"156.0.9.21"] error:nil]);
-    assert(JardInsertionForApp(@"paste", @"example-browser", bundle) == JardInsertPaste);
+    NSURL *unaffectedVersion = [unaffected URLByAppendingPathComponent:@"Contents/Frameworks/Chromium Framework.framework/Versions/157.0.1.2"];
+    assert([manager createDirectoryAtURL:unaffectedVersion withIntermediateDirectories:YES attributes:nil error:nil]);
+    assert(JardInsertionForApp(@"paste", @"example-browser", unaffected) == JardInsertPaste);
     assert(JardInsertionForApp(@"paste", @"COM.MICROSOFT.WINDOWSAPP", nil) == JardInsertPaced);
     assert(JardInsertionForApp(@"type", @"com.microsoft.rdc.macos", nil) == JardInsertPaced);
 
@@ -608,9 +614,7 @@ static void testDictationDelivery(void) {
     assert(CGEventGetFlags((__bridge CGEventRef)stroke.lastObject) == 0);
     assert(CGEventGetIntegerValueField((__bridge CGEventRef)stroke[1], kCGKeyboardEventKeycode) == kVK_ANSI_A);
 
-    NSURL *affected = [versions URLByAppendingPathComponent:@"155.0.3.19"];
-    assert([manager createDirectoryAtURL:affected withIntermediateDirectories:NO attributes:nil error:nil]);
-    for (NSUInteger scenario = 0; scenario < 9; scenario++) {
+    for (NSUInteger scenario = 0; scenario < 10; scenario++) {
         fixtureSecureInput = false;
         BOOL remote = scenario == 1 || scenario == 2 || scenario >= 6;
         target.bundleIdentifier = remote ? @"com.microsoft.windowsapp" : @"example-editor";
@@ -634,7 +638,15 @@ static void testDictationDelivery(void) {
         NSString *text = scenario == 0 ? @"1234567890123456789😀\r\nNext" :
             scenario == 6 ? @"\nNext" : remote ? @"a😀\r\nnext" : @"Regular paste";
         paster.lastText = text;
+        NSTimeInterval started = NSProcessInfo.processInfo.systemUptime;
         [paster deliver:text mode:@"paste" warning:nil];
+        if (remote) assert(!paster.events.count);
+        if (scenario == 0) assert(paster.events.count == 2);
+        if (scenario == 9) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                paster.moved = YES;
+            });
+        }
         waitForDelivery(paster);
         assert([paster.lastText isEqual:text]);
         if (scenario < 2) {
@@ -647,7 +659,13 @@ static void testDictationDelivery(void) {
             assert([keys[1][@"text"] isEqual:@"😀"]);
             assert([keys[2][@"key"] unsignedIntValue] == kVK_Return &&
                    [keys[2][@"flags"] unsignedLongLongValue] == kCGEventFlagMaskShift);
-            if (scenario == 1) assert([paster.events[1][@"time"] doubleValue] - [paster.events[0][@"time"] doubleValue] >= .003);
+            if (scenario == 1) {
+                NSTimeInterval first = [paster.events[0][@"time"] doubleValue];
+                assert(first - started >= .049 && [paster.events[1][@"time"] doubleValue] - first >= .003);
+            }
+        } else if (scenario == 9) {
+            assert(!paster.events.count && [paster.phase isEqual:@"saved"] && [paster.message containsString:@"Paste Last"]);
+            assert(paster.board.changeCount == revision);
         } else if (scenario == 2 || scenario >= 7) {
             assert([paster.phase isEqual:@"saved"] && [paster.message containsString:@"part of the text"]);
             assert(paster.events.count == 2 && [paster.events.firstObject[@"text"] isEqual:@"a"] &&
@@ -669,7 +687,7 @@ static void testDictationDelivery(void) {
     }
     [paster.board releaseGlobally];
     fixtureSecureInput = false;
-    [manager removeItemAtURL:bundle error:nil];
+    [manager removeItemAtURL:fixtureRoot error:nil];
     puts("Native typing validated app fallbacks, scancodes and Shift edges, multiline Unicode, focus changes, cancellation, and clipboard ownership.");
 }
 @implementation AnnotationTargetFixture
@@ -2389,7 +2407,7 @@ static void testWarmMicrophoneWhenAway(void) {
     }
     fixtureSession = nil;
     fixturePresence = fixtureEventTaps = false;
-    for (NSUInteger i = 0; i < 3; i++) {
+    for (NSUInteger i = 0; i < fixtureTapCount; i++) {
         if (fixtureTaps[i].port) CFRelease(fixtureTaps[i].port);
         memset(&fixtureTaps[i], 0, sizeof fixtureTaps[i]);
     }
@@ -3564,7 +3582,6 @@ static void testEventTapRecovery(void) {
     CFMachPortInvalidate(session->port);
     session->blockCreation = true;
     [dictation maintainEventTapsForDictation:YES];
-    session->blockCreation = false;
     [dictation maintainEventTapsForDictation:YES];
     settle();
     assert(inputGaps == 2 && session->creations == 2 && ![dictation.status[@"listener"] boolValue] &&
@@ -3575,7 +3592,15 @@ static void testEventTapRecovery(void) {
 
     [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:5]];
     [dictation maintainEventTapsForDictation:YES];
-    assert(inputGaps == 2 && session->creations == 3 && [dictation.status[@"listener"] boolValue]);
+    assert(inputGaps == 2 && session->creations == 3 && ![dictation.status[@"listener"] boolValue]);
+    session->blockCreation = false;
+    // A second failure must skip the usual five-second retry.
+    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:5]];
+    [dictation maintainEventTapsForDictation:YES];
+    assert(session->creations == 3 && ![dictation.status[@"listener"] boolValue]);
+    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:5]];
+    [dictation maintainEventTapsForDictation:YES];
+    assert(inputGaps == 2 && session->creations == 4 && [dictation.status[@"listener"] boolValue]);
     assert(shortcutEvent(dictation, kVK_F9, kCGEventKeyDown, 0, NSProcessInfo.processInfo.systemUptime, NO));
     settle();
     assert(dictation.captureID);
@@ -3969,7 +3994,7 @@ static void testExternalPreferencesReload(void) {
 
 @interface HUDPanelFixture : NSPanel
 @property(nonatomic) BOOL shown, activeSpace;
-@property(nonatomic) NSUInteger orderedIn, orderedOut, clearedBehavior;
+@property(nonatomic) NSUInteger orderedIn, orderedOut, spaceMoves;
 @end
 
 @implementation HUDPanelFixture
@@ -3978,7 +4003,10 @@ static void testExternalPreferencesReload(void) {
 - (void)orderOut:(id)sender { self.orderedOut++; self.shown = NO; }
 - (void)orderFrontRegardless { self.orderedIn++; self.shown = YES; }
 - (void)setCollectionBehavior:(NSWindowCollectionBehavior)behavior {
-    if (behavior == NSWindowCollectionBehaviorDefault) self.clearedBehavior++;
+    if (behavior & NSWindowCollectionBehaviorMoveToActiveSpace) {
+        assert(behavior & NSWindowCollectionBehaviorFullScreenAuxiliary);
+        self.spaceMoves++;
+    }
     [super setCollectionBehavior:behavior];
 }
 @end
@@ -4002,10 +4030,9 @@ static void testHUDSpaces(void) {
     JardDictationMeter *meter = [[JardDictationMeter alloc] initWithFrame:panel.contentView.bounds];
     fixture.hud = panel;
     fixture.meter = meter;
-    NSUInteger clears = panel.clearedBehavior;
     fixture.phase = @"starting";
     [fixture showHUD:@"Starting…" stage:JardIndicatorRecording];
-    assert(panel.orderedIn == 1 && panel.clearedBehavior == clears + 1);
+    assert(panel.orderedIn == 1 && panel.spaceMoves == 0);
     assert(!meter.isAccessibilityElement);
     fixture.phase = @"listening";
     [fixture showHUD:@"Listening · locked" stage:JardIndicatorRecording];
@@ -4020,7 +4047,7 @@ static void testHUDSpaces(void) {
     for (NSUInteger attempt = 0; attempt < sizeof(waits) / sizeof(waits[0]); attempt++) {
         [fixture checkHUDSpaceAt:now];
         assert(panel.orderedIn == 2 + attempt && panel.orderedOut == 1 + attempt);
-        assert(panel.clearedBehavior == clears + panel.orderedIn);
+        assert(panel.spaceMoves == 1 + attempt);
         [fixture checkHUDSpaceAt:now + waits[attempt] - 0.01];
         assert(panel.orderedIn == 2 + attempt);
         now += waits[attempt] + 0.01;
@@ -4051,9 +4078,9 @@ static void testHUDSpaces(void) {
     assert(panel.orderedIn == 11 && panel.visible);
     [fixture applicationActivationPolicyChanged];
     [fixture hideHUD];
-    clears = panel.clearedBehavior;
+    NSUInteger moves = panel.spaceMoves;
     [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.05]];
-    assert(!panel.visible && panel.clearedBehavior == clears + 1 && panel.orderedIn == 11);
+    assert(!panel.visible && panel.spaceMoves == moves && panel.orderedIn == 11);
 
     [fixture showHUD:@"Listening" stage:JardIndicatorRecording];
     panel.activeSpace = NO;

@@ -204,11 +204,19 @@ struct KeyboardSettingsPage: View {
 
                     SettingsDivider()
 
-                    SettingsToggleRow(
-                        title: String(localized: "Number row"),
-                        detail: String(localized: "Shows 1 to 0 above the letters"),
-                        isOn: binding(\.numberRow)
-                    )
+                    if UIDevice.current.userInterfaceIdiom == .pad {
+                        SettingsToggleRow(
+                            title: String(localized: "Key flicks"),
+                            detail: String(localized: "Flick down on a key to type its small number or symbol"),
+                            isOn: binding(\.keyFlicks)
+                        )
+                    } else {
+                        SettingsToggleRow(
+                            title: String(localized: "Number row"),
+                            detail: String(localized: "Shows 1 to 0 above the letters"),
+                            isOn: binding(\.numberRow)
+                        )
+                    }
                 }
             }
 

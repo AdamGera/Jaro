@@ -1,10 +1,11 @@
 import asyncio
+import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -12,6 +13,7 @@ from fastapi.testclient import TestClient
 import meeting_brief
 from insights import Insights
 from local_qwen import LocalQwen
+from portable_dictation_history import PortableDictationHistory
 from saved_meetings import get_meeting, meeting_detail, meetings, render_export, search_meetings
 from session_store import SessionStore
 from writing_api import router
@@ -43,6 +45,47 @@ class MeetingBriefTests(unittest.TestCase):
         self.assertRegex(result, r"Turn 0[345][0-9]")
         self.assertIn("[…]", result)
         self.assertIn("[87:31]", result)
+
+    def test_brief_publishes_abbreviations_without_repeating_generation(self):
+        sentences = [
+            "The U.S. Treasury will meet on Tuesday at 9 a.m. Pacific Time.",
+            "The report is due on Monday at 2 p.m. Eastern Time.",
+        ]
+        title = "U.S. Treasury review"
+        model = object.__new__(LocalQwen)
+        model.tokens = AsyncMock(return_value=84)
+        requests = []
+        async def generate(_messages, *, schema, limit):
+            requests.append(limit)
+            field = schema["properties"]["summary"]
+            summary = sentences if field["type"] == "array" else " ".join(sentences)
+            yield json.dumps({"title": title, "summary": summary})
+
+        model.generate = generate
+        rows = [{"start": start, "text": text} for start, text in enumerate(sentences)]
+        with (patch("meeting_brief.editorial_context", return_value={}),
+              patch("writing_cache.recall", return_value=None), patch("writing_cache.remember")):
+            brief = asyncio.run(meeting_brief.generate(model, rows, None, language="English"))
+        self.assertEqual(brief, {"title": title, "summary": " ".join(sentences)})
+        self.assertEqual(requests, [300])
+
+    def test_brief_requires_one_or_two_short_sentences(self):
+        self.assertEqual(meeting_brief.format_brief({"title": "Meeting", "summary": ["  One    fact.  "]}),
+                         {"title": "Meeting", "summary": "One fact."})
+        for sentences in ([], ["One.", "Two.", "Three."], ["x" * 401]):
+            with self.subTest(sentences=sentences), self.assertRaisesRegex(ValueError, "two short sentences"):
+                meeting_brief.format_brief({"title": "Meeting", "summary": sentences})
+
+    def test_portable_meeting_brief_uses_saved_vocabulary_and_calendar(self):
+        history = PortableDictationHistory(self.store.root)
+        history.initialize()
+        self.assertTrue(history.save_vocabulary([], [{"term": "Jaro", "soundsLike": ["jar oh"]}]))
+        calendar = {"title": "Release review", "attendees": ["Taylor"]}
+
+        with (patch.dict(os.environ, {"RUMBLE_DATA_DIR": str(self.store.root)}),
+              patch("saved_dictations.sys.platform", "win32"),
+              patch("saved_dictations.read_private_history_plist", side_effect=AssertionError("unexpected plist read"))):
+            self.assertEqual(meeting_brief.editorial_context(calendar), {"vocabulary": ["Jaro"], "calendar": calendar})
 
     def test_finish_queues_and_regeneration_fences_old_results(self):
         key = self.create()
@@ -157,7 +200,7 @@ class MeetingBriefTests(unittest.TestCase):
                     ])
                 self.assertIn("Monday", brief["summary"])
                 self.assertNotRegex(brief["summary"], r"(?i)following week|new collection|\[\d")
-                meeting_brief.validate(brief)
+                self.assertLessEqual(len(brief["summary"]), 400)
                 self.assertRegex(hebrew["title"], r"[א-ת]")
                 self.assertIn("שני", hebrew["summary"])
                 self.assertRegex(arabic["title"], r"[\u0600-\u06ff]")

@@ -40,7 +40,7 @@ export function AnnotationRules({ native, disabled = false }: { native?: Desktop
       </SettingRow>
       <Dialog.Portal>
         <Dialog.Overlay className="note-language-scrim" />
-        <Dialog.Content className="note-language-confirm meeting-calls-dialog dictation-preferences">
+        <Dialog.Content className="note-language-confirm meeting-calls-dialog dictation-preferences annotation-settings annotation-rules-dialog">
           <header className="meeting-calls-header">
             <div>
               <Dialog.Title>{title}</Dialog.Title>
@@ -163,21 +163,25 @@ function EditAnnotationRule({ native, rule, disabled, onCancel, onSave }: {
     {results?.warning && <p role="status">{results.warning}</p>}
     {results && !results.warning && !results.sessions.length && <p role="status">{t("No matching sessions.")}</p>}
     {project && <>
-      {folders.length > 0 && <select aria-label={t("Known OpenCode projects")} value={folders.includes(folder) ? folder : ""}
-        disabled={disabled} onChange={event => setFolder(event.target.value)}>
-        <option value="">{t("Choose a project folder")}</option>
-        {folders.map(path => <option key={path} value={path}>{path}</option>)}
-      </select>}
+      {folders.length > 0 && <div className="annotation-rule-select">
+        <select aria-label={t("Known OpenCode projects")} value={folders.includes(folder) ? folder : ""}
+          disabled={disabled} onChange={event => setFolder(event.target.value)}>
+          <option value="">{t("Choose a project folder")}</option>
+          {folders.map(path => <option key={path} value={path}>{path}</option>)}
+        </select>
+      </div>}
       <label className="annotation-destination-search">
         <input aria-label={t("OpenCode project folder")} placeholder={t("Absolute folder path")} maxLength={4096}
           value={folder} disabled={disabled} spellCheck={false} onChange={event => setFolder(event.target.value)} />
       </label>
     </>}
-    {!project && results?.sessions.length ? <select aria-label={t("OpenCode chat")} value={target} disabled={disabled}
-      onChange={event => setTarget(event.target.value)}>
-      <option value="">{t("Choose a chat")}</option>
-      {results.sessions.map(chat => <option key={chat.id} value={chat.id}>{chat.directory ? `${chat.title} · ${chat.directory}` : chat.title}</option>)}
-    </select> : null}
+    {!project && results?.sessions.length ? <div className="annotation-rule-select">
+      <select aria-label={t("OpenCode chat")} value={target} disabled={disabled}
+        onChange={event => setTarget(event.target.value)}>
+        <option value="">{t("Choose a chat")}</option>
+        {results.sessions.map(chat => <option key={chat.id} value={chat.id}>{chat.directory ? `${chat.title} · ${chat.directory}` : chat.title}</option>)}
+      </select>
+    </div> : null}
     {failure && <p role="alert">{t(failure)}</p>}
     <div className="note-language-actions">
       <Button size="sm" variant="outline" disabled={disabled} onClick={onCancel}>{t("Cancel")}</Button>

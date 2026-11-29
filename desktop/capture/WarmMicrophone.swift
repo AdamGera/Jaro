@@ -560,14 +560,16 @@ private final class WarmMicrophone {
         let captureMode: CaptureMode = request.mode == "mic" ? .mic : .both
         let keepSources = request.retainSources ?? true
         let recorder = Recorder(mode: captureMode, path: path, stopReason: stop, externalMicrophone: true, retainSources: keepSources,
+                                saveSourceTracks: request.saveSourceTracks ?? false, skipSystemAudio: request.skipSystemAudio ?? false,
                                 callApplication: request.callApplication, meetingSystemMode: request.systemMode,
-                                hostPID: request.hostPID, sharedMeetingID: request.meeting, meetingInputsChanged: { [events] inputs in
+                                hostPID: request.hostPID, meetingOutputSettings: request.outputSettings,
+                                sharedMeetingID: request.meeting, meetingInputsChanged: { [events] inputs in
                                     events.yield(.meetingInputs(request.meeting, inputs))
                                 })
         #if JARD_CAPTURE_FIXTURE
         try startSyntheticInput(recorder, input: device, includeMicrophone: false)
         if ProcessInfo.processInfo.environment["JARD_TEST_STALLED_MEETING_SYSTEM_AUDIO"] == "1" {
-            recorder.startMeetingSystemAudio(open: { _, _, _ in
+            recorder.startSupervisedSystemAudio(open: { _, _, _, _ in
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     DispatchQueue.global().asyncAfter(deadline: .now() + 6) { continuation.resume() }
                 }
@@ -586,7 +588,12 @@ private final class WarmMicrophone {
         }
         #endif
         locked {
-            recorder.sharedMeetingInput(streamGeneration == nil ? .unavailable : device, generation: streamGeneration)
+            #if JARD_CAPTURE_FIXTURE
+            let available = streamGeneration
+            #else
+            let available = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized ? streamGeneration : nil
+            #endif
+            recorder.sharedMeetingInput(available == nil ? .unavailable : device, generation: available)
             sharedMeeting = recorder
         }
     }
@@ -778,7 +785,10 @@ private struct WarmMeeting: Decodable {
     let start: String?
     let mode: String?
     let retainSources: Bool?
+    let saveSourceTracks: Bool?
+    let skipSystemAudio: Bool?
     let systemAudio: String?
+    let outputSettings: String?
     let hostPID: Int32?
     let callApplication: String?
     let inputDevice: String?

@@ -456,6 +456,37 @@ class ChatPersistenceTests(unittest.IsolatedAsyncioTestCase):
                 await c.post(path, json=turn)
                 self.assertEqual((await c.get(path)).json()[-1]["metadata"], {"status": "complete"})
 
+    async def test_expired_meeting_notes_are_not_available_through_draft_routes(self):
+        from server import missing_session
+        from session_store import MissingSession
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionStore(Path(directory) / "library")
+            audio = Path(directory) / "meeting.wav"
+            audio.write_bytes(b"audio")
+            key, _ = store.create(audio, "Meeting.wav", "audio/wav", {
+                "recording": True, "diarization": False, "meeting": True, "retentionApplies": 1,
+            }, 12)
+            store.finish(key)
+            with store.connection() as db:
+                personal_notes.save(db, key, personal_notes.NoteEdit(revision=0, document={
+                    "type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Private note"}]}],
+                }))
+                db.execute("UPDATE sessions SET created='2020-01-01T00:00:00Z' WHERE id=?", (key,))
+                db.execute("DELETE FROM overviews WHERE id=?", (key,))
+            app = FastAPI()
+            app.include_router(router)
+            app.add_exception_handler(MissingSession, missing_session)
+            app.state.library = store
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+                path = f"/api/personal-note-drafts/{key}"
+                self.assertEqual((await client.get(path)).status_code, 404)
+                self.assertEqual((await client.post(path + "/reserve")).status_code, 404)
+                self.assertEqual((await client.put(path, json={"revision": 1, "document": personal_notes.EMPTY})).status_code, 404)
+            with store.connection() as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM personal_note_drafts WHERE id=?", (key,)).fetchone())
+                self.assertEqual(personal_notes.as_context(db, key), "Private note")
+
     async def test_live_note_draft_upsert_promotion_and_overview_handoff(self):
         from uuid import uuid4
         from insights import GUIDE

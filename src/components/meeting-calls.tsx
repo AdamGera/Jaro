@@ -13,6 +13,26 @@ const policyTitles = {
 } as const
 
 type CallSettings = Pick<DesktopMeeting, "detection" | "defaultPolicy" | "autoStop" | "providerPolicies">
+
+export function MeetingCallStart({ detection, policy = "ask", pending, onChange }: {
+  detection: boolean; policy?: MeetingRecordingPolicy; pending: boolean; onChange: (request: MeetingCallAction) => void
+}) {
+  const { t } = useInterfaceLanguage()
+  return <>
+    <SettingRow icon={Phone} title={t("Detect calls")} find={false}>
+      {labels => <input {...labels} type="checkbox" role="switch" checked={detection} disabled={pending}
+        onChange={event => onChange({ action: "detection", enabled: event.target.checked })} />}
+    </SettingRow>
+    <SettingRow icon={SlidersHorizontal} title={t("Default call behavior")} find={false}
+      detail={policy === "auto" ? t("Jaro asks before recording when it can’t identify the website.") : undefined}>
+      {labels => <select {...labels} value={policy} disabled={pending}
+        onChange={event => onChange({ action: "setDefaultPolicy", policy: event.target.value as MeetingRecordingPolicy })}>
+        {Object.entries(policyTitles).map(([value, title]) => <option key={value} value={value}>{t(title)}</option>)}
+      </select>}
+    </SettingRow>
+  </>
+}
+
 export function MeetingCalls({ meeting, pending, act, feedback, stopDetail, requestedStop, warning }: {
   meeting: CallSettings; pending: boolean; act: (request: MeetingCallAction) => Promise<void>; feedback: string; stopDetail: string; warning?: string
   requestedStop?: { enabled: boolean; change: (enabled: boolean) => Promise<void> }
@@ -48,17 +68,7 @@ export function MeetingCalls({ meeting, pending, act, feedback, stopDetail, requ
           </header>
           <div className="meeting-calls-body">
             <SettingGroup id="meeting-calls-defaults" title={t("When a call starts")}>
-              <SettingRow icon={Phone} title={t("Detect calls")} find={false}>
-                {labels => <input {...labels} type="checkbox" role="switch" checked={meeting.detection} disabled={pending}
-                  onChange={event => change({ action: "detection", enabled: event.target.checked })} />}
-              </SettingRow>
-              <SettingRow icon={SlidersHorizontal} title={t("Default call behavior")} find={false}
-                detail={defaultPolicy === "auto" ? t("Jaro asks before recording when it can’t identify the website.") : undefined}>
-                {labels => <select {...labels} value={defaultPolicy} disabled={pending}
-                  onChange={event => change({ action: "setDefaultPolicy", policy: event.target.value as MeetingRecordingPolicy })}>
-                  {Object.entries(policyTitles).map(([value, title]) => <option key={value} value={value}>{t(title)}</option>)}
-                </select>}
-              </SettingRow>
+              <MeetingCallStart detection={meeting.detection} policy={defaultPolicy} pending={pending} onChange={change} />
               <SettingRow icon={Clock} title={t("Stop automatically when a call ends")} find={false}
                 detail={t(stopDetail)}>
                 {labels => <input {...labels} type="checkbox" role="switch" checked={meeting.autoStop ?? false} disabled={pending}

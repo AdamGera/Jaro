@@ -30,6 +30,14 @@ extension FullKeyboardView {
         onPreferredHeightChange?()
     }
 
+    func syncKeyFlicks() {
+        let enabled = FullKeyboardSettings().keyFlicks
+        guard engine.keyFlicksEnabled != enabled else { return }
+        plane.cancelAllTouches()
+        engine.keyFlicksEnabled = enabled
+        plane.setNeedsDisplay()
+    }
+
     /// Settings › Experiments › Join the keyboard when unfolded: the Duo unfolded upright draws
     /// one keyboard rather than the split one. The rows keep their heights, so the host is asked
     /// for nothing.

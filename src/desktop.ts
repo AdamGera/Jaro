@@ -140,7 +140,7 @@ export type DesktopMeetingAudioAccess = {
 export type MeetingRecordingPolicy = "ask" | "auto" | "never"
 
 export type DesktopMeeting = {
-  phase: "idle" | "offered" | "reminder" | "starting" | "recording" | "callEnded" | "saving" | "finished" | "error" | "permission" | "interrupted"
+  phase: "idle" | "offered" | "reminder" | "starting" | "recording" | "callEnded" | "stopping" | "saving" | "finished" | "error" | "permission" | "interrupted"
   message: string
   detection: boolean
   managed?: boolean
@@ -206,8 +206,17 @@ function applyWindowChrome(chrome: WindowChrome) {
 }
 
 type CaptureOptions = { diarization: boolean; languages: string[] }
+export type DesktopMeetingOutput = {
+  enabled: boolean
+  outputId: string
+  outputLabel: string
+  outputs: { id: string; label: string; default: boolean }[]
+  apps?: { id: string; label: string }[]
+  outputsAvailable: boolean
+}
 export type RecordingDraft = { id: string; seconds: number; meeting?: boolean; screen?: boolean; videoOnly?: boolean }
-type ActiveCapture = { session?: string; dictation?: string; meeting?: string; warm?: boolean; mode: RecordingMode; live: boolean; seconds?: number; text?: string; tentative?: string; segments?: SpeakerSegment[] }
+type CaptureSourceStatus = { missing: string; systemPermissionDenied: boolean; microphonePermissionDenied?: boolean }
+type ActiveCapture = { sourceStatus?: CaptureSourceStatus; session?: string; dictation?: string; meeting?: string; warm?: boolean; mode: RecordingMode; live: boolean; seconds?: number; text?: string; tentative?: string; segments?: SpeakerSegment[] }
 export type DictationDestination = "dictation" | "history" | "output"
 export type WindowNavigation = {
   id: string
@@ -250,6 +259,7 @@ type Requests = {
   meetings: DesktopMeetingAction
   copyMeetingTranscript: { id: string }
   meetingAudioAccess: { action: "status" | "allow" | "repair" }
+  meetingOutput: { action: "status" } | { action: "set"; enabled: boolean; outputId?: string }
   dockIcon: { action: "status" } | { action: "set"; enabled: boolean }
   agentSetup: undefined
   loginItem: DesktopLoginAction
@@ -262,16 +272,18 @@ type Requests = {
   revealApp: undefined
   devices: undefined
   inputDevices: undefined
-  record: CaptureOptions & { mode: RecordingMode; live: boolean; dictation?: string }
+  record: CaptureOptions & { mode: RecordingMode; live: boolean; dictation?: string; skipSystemAudio?: true }
   stop: undefined
   dictation: { action: "stop" | "cancel" | "discard" | "transcribe"; id: string; languages?: string[] }
   live: { enabled: boolean }
   openAudio: CaptureOptions
-  revealSessionMedia: { id: string }
+  revealSessionMedia: { id: string; annotation?: boolean }
   recover: CaptureOptions & { id: string }
   discard: { id: string }
   export: { id: string; kind: "audio" | "json" | "md" | "notes" | "srt" | "vtt" | "annotation-manifest" | "annotation-contact-sheet" | "annotation-package" }
     | { id: string; kind: "annotation-clip"; startMs: number; endMs: number }
+    | ({ id: string; kind: "session-image"; action?: "save" | "open" }
+        & ({ imageId: string } | { frame: string } | { crop: string } | { composition: string }))
   meetingExports: { action: "status" | "choose" | "disable" } | { action: "reveal"; id?: string }
     | { action: "revealFiles"; id: string }
     | { action: "separateNotes" | "descriptiveNames"; enabled: boolean }
@@ -304,6 +316,7 @@ type Responses = {
   meetings: DesktopMeeting
   copyMeetingTranscript: { copied: boolean }
   meetingAudioAccess: DesktopMeetingAudioAccess
+  meetingOutput: DesktopMeetingOutput
   dockIcon: DesktopDockIcon
   agentSetup: { cli: string }
   loginItem: DesktopLoginItem
@@ -324,7 +337,7 @@ type Responses = {
   revealSessionMedia: null
   recover: { id: string }
   discard: unknown
-  export: { saved: boolean; name?: string } | null
+  export: { saved?: boolean; opened?: boolean; name?: string } | null
   meetingExports: { folder: string | null; separateNotes?: boolean; descriptiveNames?: boolean }
 }
 export type DesktopInputDevices = {
@@ -344,8 +357,10 @@ export type DesktopCaptureEvent = { dictation?: string; meeting?: string } & (
   | { event: "started"; mode: RecordingMode; microphone: string; live?: boolean; warm?: boolean; session?: string }
   | { event: "levels"; seconds: number; mic: number; system: number; microphone?: string }
   | { event: "sourceChanged"; microphone: string; message: string }
+  | ({ event: "sourceStatus" } & CaptureSourceStatus)
   | { event: "preview"; text: string; tentative?: string; segments?: SpeakerSegment[] }
   | { event: "finished"; reason?: string }
+  | { event: "cancelled" }
   | { event: "accepted" | "dictationReady"; id: string; interruption?: string }
   | { event: "warning"; message: string }
   | { event: "error"; message: string; permission?: CaptureSource; draft?: string }

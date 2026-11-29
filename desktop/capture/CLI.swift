@@ -32,7 +32,14 @@ import Darwin
                   "inputs": listedInputs])
             return
         }
-        let usage = "Use devices, warm [--on-demand], or record --mode both|mic|system --output /absolute/file.wav [--separate-tracks [--call-application bundle-id] | --meter [--cold-recovery]] [--input device-uid] [--avoid-bluetooth]"
+        if args == ["outputs"] {
+            let defaultID = defaultMeetingOutput()
+            let devices = meetingOutputDevices()
+            emit(["outputs": (devices ?? []).map { ["id": $0.uid, "label": $0.name, "default": $0.device == defaultID] },
+                  "apps": playingMeetingApplications(), "available": devices != nil])
+            return
+        }
+        let usage = "Use devices, warm [--on-demand], or record --mode both|mic|system --output /absolute/file.wav [--separate-tracks [--call-application bundle-id] | --source-tracks [--skip-system-audio] | --meter [--cold-recovery]] [--input device-uid] [--avoid-bluetooth]"
         let warm = args.first == "warm"
         guard warm || (args.count >= 5 && args[0] == "record" && args[1] == "--mode" &&
               CaptureMode(rawValue: args[2]) != nil && args[3] == "--output" && args[4].hasPrefix("/")) else {
@@ -43,8 +50,11 @@ import Darwin
         let onDemand = warm && options.first == "--on-demand"
         if onDemand { options.removeFirst() }
         let retainSources = !warm && args[2] == "both" && options.first == "--separate-tracks"
+        let saveSourceTracks = !warm && args[2] == "both" && options.first == "--source-tracks"
         let detailedMeter = !warm && args[2] == "mic" && options.first == "--meter"
-        if retainSources || detailedMeter { options.removeFirst() }
+        if retainSources || saveSourceTracks || detailedMeter { options.removeFirst() }
+        let skipSystemAudio = saveSourceTracks && options.first == "--skip-system-audio"
+        if skipSystemAudio { options.removeFirst() }
         var callApplication: String?
         if retainSources, options.first == "--call-application", options.count >= 2, !options[1].isEmpty {
             callApplication = options[1]
@@ -58,6 +68,11 @@ import Darwin
             meetingSystemMode = backend
             hostPID = pid
             options.removeFirst(4)
+        }
+        var outputSettings: String?
+        if retainSources, options.first == "--output-settings", options.count >= 2, options[1].hasPrefix("/") {
+            outputSettings = options[1]
+            options.removeFirst(2)
         }
         let recoverCold = detailedMeter && options.first == "--cold-recovery"
         if recoverCold { options.removeFirst() }
@@ -81,8 +96,8 @@ import Darwin
         let (events, stop) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingOldest(1))
         let recorder = Recorder(mode: mode, path: args[4], stopReason: stop, inputUID: inputUID,
                                 avoidBluetooth: avoidBluetooth, retainSources: retainSources,
-                                detailedMeter: detailedMeter, recoverColdOpen: recoverCold, callApplication: callApplication,
-                                meetingSystemMode: meetingSystemMode, hostPID: hostPID)
+                                saveSourceTracks: saveSourceTracks, skipSystemAudio: skipSystemAudio, detailedMeter: detailedMeter, recoverColdOpen: recoverCold, callApplication: callApplication,
+                                meetingSystemMode: meetingSystemMode, hostPID: hostPID, meetingOutputSettings: outputSettings)
         // Recorder commands use the mix queue.
         nonisolated(unsafe) let commands = recorder
         let signals = [SIGTERM, SIGINT].map { number -> DispatchSourceSignal in

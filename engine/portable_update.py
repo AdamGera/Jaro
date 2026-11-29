@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.parse import urlsplit
 import webbrowser
 
@@ -28,10 +29,12 @@ MAX_INSTALLER = linux_direct.MAX_ARCHIVE
 INSTALL_ERROR = "Jaro could not finish the update. Check for new versions to try again."
 REJECTED_ERROR = "This update failed to start. Jaro will check again for a different build."
 CHANGED_STAGE_ERROR = "The prepared update changed. Check for new versions to download it again."
+RATE_LIMIT_MESSAGE = "GitHub is limiting update checks. Jaro will check again when the limit resets."
 STARTUP_DELAY = 10
 CHECK_INTERVAL = 60 * 60
 # The engine has up to 60 seconds to complete its startup handshake.
 WINDOWS_STARTUP_WAIT = 75
+WINDOWS_STARTUP_TRIAL = "windows-startup-trial"
 RELEASE_FAILURES = (OSError, ValueError, KeyError, TypeError, AttributeError, httpx.HTTPError, subprocess.SubprocessError)
 
 
@@ -91,17 +94,55 @@ def release_for(data, kind):
     return version, max(result, key=lambda release: release.revision, default=None)
 
 
-async def latest_release(kind):
+class ReleaseRateLimited(OSError):
+    def __init__(self, delay):
+        super().__init__(RATE_LIMIT_MESSAGE)
+        self.delay = min(delay, CHECK_INTERVAL)
+
+
+async def release_json(client, url):
     content = bytearray()
-    async with asyncio.timeout(15), httpx.AsyncClient(timeout=10, trust_env=False) as client:
-        async with client.stream("GET", FEED, headers={"Accept": "application/vnd.github+json",
-                                                     "User-Agent": "Jaro", "Cache-Control": "no-cache"}) as response:
+    async with client.stream("GET", url, headers={"Accept": "application/vnd.github+json",
+                                                 "User-Agent": "Jaro", "Cache-Control": "no-cache"}) as response:
+        retry_after = response.headers.get("Retry-After")
+        exhausted = response.headers.get("X-RateLimit-Remaining") == "0"
+        if response.status_code == 429 or (response.status_code == 403 and (exhausted or retry_after is not None)):
+            delay = 0
+            with suppress(TypeError, ValueError, OverflowError):
+                delay = float(int(retry_after))
+            if exhausted:
+                with suppress(TypeError, ValueError, OverflowError):
+                    # GitHub reports the reset as a whole UTC second. Wait until it has passed.
+                    delay = max(delay, int(response.headers.get("X-RateLimit-Reset")) + 1 - time.time())
+            raise ReleaseRateLimited(delay if delay > 0 else 60)
+        if response.status_code != 403:
             response.raise_for_status()
-            async for chunk in response.aiter_bytes(65_536):
-                content.extend(chunk)
-                if len(content) > 1024 * 1024:
-                    raise ValueError("Release information is too large.")
-    return release_for(json.loads(content), kind)
+        async for chunk in response.aiter_bytes(65_536):
+            content.extend(chunk)
+            if len(content) > 1024 * 1024:
+                raise ValueError("Release information is too large.")
+        if response.status_code == 403:
+            if b"secondary rate limit" in content.lower():
+                raise ReleaseRateLimited(60)
+            response.raise_for_status()
+    return json.loads(content)
+
+
+async def latest_release(kind):
+    async with asyncio.timeout(15), httpx.AsyncClient(timeout=10, trust_env=False) as client:
+        version, offer = release_for(await release_json(client, FEED), kind)
+        if offer:
+            return version, offer
+        # A release can ship on another OS while this platform is on an earlier version.
+        releases = await release_json(client, FEED.removesuffix("/latest") + "?per_page=20")
+        best = None
+        for item in releases:
+            with suppress(ValueError, KeyError, TypeError, AttributeError):
+                candidate_version, candidate = release_for(item, kind)
+                if (candidate and version_key(candidate_version) <= version_key(version)
+                        and (best is None or version_key(candidate_version) > version_key(best.version))):
+                    best = candidate
+        return (best.version, best) if best else (version, None)
 
 
 class RestartTransfer(Exception):
@@ -157,20 +198,24 @@ async def signed_linux_release(release, publisher):
     return replace(release, digest=proof["sha256"]), bytes(content)
 
 
-def download_partial(cache, digest):
-    if not re.fullmatch(r"[a-f0-9]{64}", digest):
-        raise ValueError("The update does not have a valid checksum.")
-    cache.mkdir(mode=0o700, exist_ok=True)
+def prune_download_cache(cache, keep=None):
     if os.name == "nt":
         if cache.is_symlink() or cache.is_junction() or not cache.is_dir():
             raise ValueError("Invalid Jaro update cache directory.")
     else:
         linux_direct.require_private_directory(cache)
-    partial = cache / (digest + ".partial")
     for entry in cache.iterdir():
-        if entry != partial and re.fullmatch(r"[a-f0-9]{64}\.partial", entry.name):
+        if entry != keep and re.fullmatch(r"[a-f0-9]{64}\.partial", entry.name):
             if not entry.is_dir() or entry.is_symlink():
                 entry.unlink(missing_ok=True)
+
+
+def download_partial(cache, digest):
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("The update does not have a valid checksum.")
+    cache.mkdir(mode=0o700, exist_ok=True)
+    partial = cache / (digest + ".partial")
+    prune_download_cache(cache, keep=partial)
     return partial
 
 
@@ -188,6 +233,20 @@ async def receive_installer(client, release, partial, offset):
                 raise ValueError("The installer transfer exceeded its limits.")
             output.write(chunk)
     return offset
+
+
+def prepare_download_payload(partial, destination, digest, keep_cached):
+    # Startup and rollback use a per-launch stage. Keep the downloaded bytes
+    # separate so leaving Jaro before applying the update can reuse the cache.
+    if keep_cached:
+        shutil.copyfile(partial, destination)
+    if update_checksum(destination if keep_cached else partial) != digest:
+        if keep_cached:
+            destination.unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
+        raise ValueError("The installer does not match the published download.")
+    if not keep_cached:
+        shutil.move(partial, destination)
 
 
 async def stage_installer(release, directory, filename="installer.exe", *, cache=None):
@@ -210,14 +269,13 @@ async def stage_installer(release, directory, filename="installer.exe", *, cache
                     offset = await receive_installer(client, release, partial, 0)
         if offset != release.size:
             raise IncompleteTransfer("The installer download ended before all bytes arrived.")
-        if await asyncio.to_thread(update_checksum, partial) != release.digest:
-            raise ValueError("The installer does not match the published download.")
-        promote = asyncio.create_task(asyncio.to_thread(shutil.move, partial, directory / filename))
+        promote = asyncio.create_task(asyncio.to_thread(
+            prepare_download_payload, partial, directory / filename, release.digest, cache is not None))
         try:
             await asyncio.shield(promote)
         except asyncio.CancelledError:
-            # A cross-volume copy may still be running. Keep its staging directory until it finishes.
-            with suppress(OSError):
+            # Verification or a copy may still be using the temporary directory.
+            with suppress(OSError, ValueError):
                 await promote
             raise
     except ValueError:
@@ -250,13 +308,14 @@ def windows_launcher():
 def signature_command(path):
     # Pin the verified Authenticode publisher subject (rather than raw leaf cert bytes)
     # so certificate renewal with the same publisher keeps in-app updates working.
+    # Send UTF-8 as ASCII base64 so the console code page cannot change the subject.
     system = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     environment = dict(os.environ, JARO_SIGNATURE_TARGET=str(path))
     environment["PSModulePath"] = str(system.parent / "Modules")
     return [system, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
         "$s = Microsoft.PowerShell.Security\\Get-AuthenticodeSignature -LiteralPath $env:JARO_SIGNATURE_TARGET; "
         "if ($s.Status -ne 'Valid' -or -not $s.SignerCertificate -or -not $s.SignerCertificate.Subject) { exit 1 }; "
-        "[Console]::Out.Write($s.SignerCertificate.Subject)"], environment
+        "[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s.SignerCertificate.Subject)))"], environment
 
 
 def signed_by(path):
@@ -310,7 +369,9 @@ class PortableUpdater:
         self.download_cache = download_cache
         self.offer = None
         self.ready = False
+        self.release_retry_at = 0
         self.operation = asyncio.Lock()
+        self.check_requested = asyncio.Event()
         self.changed = asyncio.Event()
         self.state = {"phase": "idle", "currentVersion": f"{version}-{revision}" if revision else version}
         if previous_error:
@@ -332,12 +393,26 @@ class PortableUpdater:
             del self.state["openUpdateSettings"]
             self.publish()
 
+    def request_check(self):
+        if self.operation.locked():
+            self.publish(manualCheck=True, restartError="")
+        else:
+            self.check_requested.set()
+
     async def watch(self):
-        await asyncio.sleep(STARTUP_DELAY)
+        delay = STARTUP_DELAY
         while True:
+            try:
+                async with asyncio.timeout(delay):
+                    await self.check_requested.wait()
+            except TimeoutError:
+                pass
+            manual = self.check_requested.is_set()
+            self.check_requested.clear()
             if not updates_disabled(self.kind):
-                await self.check(manual=False)
-            await asyncio.sleep(CHECK_INTERVAL)
+                await self.check(manual=manual)
+            remaining = self.release_retry_at - time.monotonic()
+            delay = remaining if remaining > 0 else CHECK_INTERVAL
 
     def clear_installer(self):
         self.ready = False
@@ -359,7 +434,15 @@ class PortableUpdater:
         return self.ready and self.has_staged_files() and not self.was_rejected(self.offer)
 
     async def checked_release(self):
-        version, offer = await latest_release(self.kind)
+        remaining = self.release_retry_at - time.monotonic()
+        if remaining > 0:
+            raise ReleaseRateLimited(remaining)
+        self.release_retry_at = 0
+        try:
+            version, offer = await latest_release(self.kind)
+        except ReleaseRateLimited as error:
+            self.release_retry_at = time.monotonic() + error.delay
+            raise
         manifest = None
         if (self.kind == linux_direct.KIND and self.staging and self.publisher and offer
                 and version_key(version) > version_key(self.version)):
@@ -391,14 +474,15 @@ class PortableUpdater:
                 staged = self.has_verified_stage()
                 self.publish(phase="ready" if staged else "idle", staged=staged)
                 raise
-            except RELEASE_FAILURES:
+            except RELEASE_FAILURES as error:
                 if self.has_verified_stage():
                     self.publish(phase="ready", staged=True, message="")
                 else:
                     if not manual and previous_message == REJECTED_ERROR:
                         self.publish(phase="error", staged=False, message=REJECTED_ERROR, manualCheck=True)
                     else:
-                        self.publish(phase="error", staged=False, message="Could not check for updates.")
+                        message = RATE_LIMIT_MESSAGE if isinstance(error, ReleaseRateLimited) else "Could not check for updates."
+                        self.publish(phase="error", staged=False, message=message)
                 return self.status()
         return self.status()
 
@@ -420,6 +504,9 @@ class PortableUpdater:
         if rejected:
             self.discard_rejected_offer()
         elif not eligible:
+            if self.download_cache:
+                with suppress(OSError, ValueError):
+                    prune_download_cache(self.download_cache)
             self.publish(phase="current", version=None, staged=False, message="Jaro is up to date.")
         elif offer is None:
             message = "The latest Jaro release has no download for this platform."
@@ -624,31 +711,80 @@ def wait_for_launcher(pid):
 
 def write_version_pointer(pointer, version):
     partial = pointer.with_name(pointer.name + ".partial")
-    partial.write_text(version + "\n", encoding="ascii")
-    partial.replace(pointer)
+    try:
+        with partial.open("wb") as file:
+            file.write((version + "\n").encode("ascii"))
+            file.flush()
+            os.fsync(file.fileno())
+        partial.replace(pointer)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def read_version_pointer(pointer):
+    try:
+        with pointer.open("rb") as file:
+            value = file.read(48)
+        if len(value) < 48:
+            version = value.rstrip(b"\r\n").decode("ascii")
+            if re.fullmatch(VERSION, version):
+                return version
+    except (FileNotFoundError, UnicodeDecodeError):
+        pass
+    return None
 
 
 @contextmanager
-def windows_installation_lock(*, exclusive=True):
+def windows_file_lock(path, *, exclusive=True, read_only=False):
     import ctypes
     from ctypes import wintypes
 
-    path = windows_local_app_data() / "Jaro/.installer-lock"
     windows = ctypes.WinDLL("kernel32", use_last_error=True)
     windows.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
     windows.CreateFileW.restype = wintypes.HANDLE
     windows.CloseHandle.argtypes = (wintypes.HANDLE,)
-    # Setup opens the same file exclusively before replacing the version pointer.
-    path.parent.mkdir(parents=True, exist_ok=True)
-    sharing = 0 if exclusive else 3  # FILE_SHARE_READ | FILE_SHARE_WRITE
-    handle = windows.CreateFileW(str(path), 0xC0000000, sharing, None, 4, 0x80, None)
+    if read_only:
+        # Setup and Authenticode can read the installer. Deny writes and replacement until Setup exits.
+        access, sharing, creation = 0x80000000, 1, 3  # GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING
+    else:
+        # Setup opens the same lock exclusively before replacing the version pointer.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        access, sharing, creation = 0xC0000000, 0 if exclusive else 3, 4
+    handle = windows.CreateFileW(str(path), access, sharing, None, creation, 0x80, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         yield
     finally:
         windows.CloseHandle(handle)
+
+
+def windows_installation_lock(*, exclusive=True):
+    return windows_file_lock(windows_local_app_data() / "Jaro/.installer-lock", exclusive=exclusive)
+
+
+def record_windows_trial(trial, installed, version, digest, directory):
+    if not re.fullmatch(r"jaro-update-[a-z0-9_-]{1,48}", directory.name):
+        raise ValueError("Invalid Windows update startup folder.")
+    with tempfile.TemporaryDirectory(prefix=".startup-trial-", dir=trial.parent) as folder:
+        record = Path(folder) / trial.name
+        with record.open("wb") as file:
+            file.write(f"{installed}\n{version}\n{digest}\n{directory.resolve()}\n".encode("utf-8"))
+            file.flush()
+            os.fsync(file.fileno())
+        record.replace(trial)
+
+
+def retire_windows_trial(trial):
+    for attempt in range(4):
+        try:
+            trial.unlink(missing_ok=True)
+            return True
+        except OSError:
+            if attempt < 3:
+                time.sleep(.05)
+    return False
 
 
 def prune_windows_versions(root, *keep):
@@ -680,12 +816,10 @@ def apply_windows_update(directory, pid):
     environment = dict(os.environ)
     environment.pop("JARO_UPDATE_ERROR", None)
     environment.pop("JARO_UPDATE_PROBE", None)
+    environment.pop("JARO_UPDATE_WORKER", None)
     environment.pop(linux_direct.STARTUP_ENV, None)
-    installed = None
-    version = None
     launcher = None
-    attempted_install = False
-    updated = False
+    pending = False
     try:
         launcher = windows_launcher()
         install_root = launcher.parent.parent
@@ -694,54 +828,80 @@ def apply_windows_update(directory, pid):
         version, digest = intent["version"], intent["digest"]
         if not re.fullmatch(VERSION, version) or not re.fullmatch(r"[a-f0-9]{64}", digest):
             raise ValueError("Invalid update handoff.")
-        installed = pointer.read_text(encoding="ascii").strip()
-        if (not re.fullmatch(VERSION, installed) or version_key(version) <= version_key(installed)
-                or updates_disabled("windows")):
+        installed = read_version_pointer(pointer)
+        if installed is None or version_key(version) <= version_key(installed):
             raise ValueError("This update is no longer applicable.")
-        with installer.open("rb") as file:
-            if hashlib.file_digest(file, "sha256").hexdigest() != digest:
-                raise ValueError("The prepared installer changed.")
-        signed = signed_by(launcher)
-        if not signed or signed != signed_by(installer) or not wait_for_launcher(pid):
-            raise ValueError("Could not verify the installer or close Jaro.")
-        if digest == linux_direct.rejected_update(install_root):
-            environment["JARO_UPDATE_ERROR"] = "rejected"
-            raise ValueError("This update already failed to start.")
-        attempted_install = True
-        result = subprocess.run([installer, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/SP-", "/NORESTART",
-                                 f"/DIR={install_root}", f"/JAROUPDATE={installed}"], stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
-        if result.returncode or pointer.read_text(encoding="ascii").strip() != version:
-            raise ValueError("The installer did not activate the expected version.")
-        updated = True
+        if not wait_for_launcher(pid):
+            raise ValueError("Could not close Jaro.")
+        with windows_file_lock(install_root / ".update-lock"):
+            if updates_disabled("windows"):
+                raise ValueError("Updates are managed by your organization.")
+            if digest == linux_direct.rejected_update(install_root):
+                environment["JARO_UPDATE_ERROR"] = "rejected"
+                raise ValueError("This update already failed to start.")
+            with windows_file_lock(installer, read_only=True):
+                if update_checksum(installer) != digest:
+                    raise ValueError("The prepared installer changed.")
+                signed = signed_by(launcher)
+                if not signed or signed != signed_by(installer):
+                    raise ValueError("Could not verify the installer.")
+                pending, reopen = install_windows_trial(launcher, directory, installed, version, digest, environment)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         environment.setdefault("JARO_UPDATE_ERROR", "1")
-    if launcher is None:
-        return
+        reopen = True
+    if launcher is not None and reopen:
+        subprocess.Popen([launcher], env=environment)
+    return pending
+
+
+def install_windows_trial(launcher, directory, installed, version, digest, environment):
+    install_root = launcher.parent.parent
+    pointer = install_root / "current-version"
+    trial = install_root / WINDOWS_STARTUP_TRIAL
+    if trial.exists() or read_version_pointer(pointer) != installed:
+        raise ValueError("Another Jaro installation has changed the active version.")
+    record_windows_trial(trial, installed, version, digest, directory)
+    updated = False
+    try:
+        installer = directory / "installer.exe"
+        result = subprocess.run([installer, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/SP-", "/NORESTART",
+                                 f"/DIR={install_root}", f"/JAROUPDATE={installed}",
+                                 f"/JAROSTARTUPTRIAL={directory.name}"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+        if result.returncode or read_version_pointer(pointer) != version:
+            raise ValueError("The installer did not activate the expected version.")
+        updated = True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        environment.setdefault("JARO_UPDATE_ERROR", "1")
     if updated:
-        try:
-            started = linux_direct.start_updated_workspace(
-                launcher, install_root / "versions" / version, directory,
-                {**environment, "JARO_UPDATE_PROBE": "1"}, legacy_timeout=WINDOWS_STARTUP_WAIT,
-            )
-        except OSError:
-            started = False
-        if started is None:
-            return True  # Keep both versions and leave the startup receipt folder available.
-        if started:
-            prune_windows_versions(install_root, version, installed)
-            return
-        environment["JARO_UPDATE_ERROR"] = "1"
-    if attempted_install:
-        with suppress(OSError), windows_installation_lock():
-            if pointer.read_text(encoding="ascii").strip() == version:
-                write_version_pointer(pointer, installed)
-                if updated:
+        started, retired = False, False
+        # Setup may have changed the version after its process exited. Keep
+        # the selected payload stable until its own workspace confirms startup.
+        with suppress(OSError), windows_installation_lock(exclusive=False):
+            if read_version_pointer(pointer) == version:
+                started = linux_direct.start_updated_workspace(
+                    launcher, install_root / "versions" / version, directory,
+                    {**environment, "JARO_UPDATE_PROBE": "1", "JARO_UPDATE_WORKER": str(os.getpid())},
+                    legacy_timeout=WINDOWS_STARTUP_WAIT,
+                )
+                if started:
+                    retired = retire_windows_trial(trial)
                     with suppress(OSError):
-                        linux_direct.reject_update(install_root, digest)
-                        environment["JARO_UPDATE_ERROR"] = "rejected"
-                prune_windows_versions(install_root, installed)
-    subprocess.Popen([launcher], env=environment)
+                        prune_windows_versions(install_root, version, installed)
+        if started is None or started:
+            # An unsettled trial still needs its startup receipt for recovery.
+            return not retired, False
+        environment["JARO_UPDATE_ERROR"] = "1"
+    with suppress(OSError), windows_installation_lock():
+        if read_version_pointer(pointer) in (None, version):
+            if updated:
+                with suppress(OSError):
+                    linux_direct.reject_update(install_root, digest)
+                    environment["JARO_UPDATE_ERROR"] = "rejected"
+            write_version_pointer(pointer, installed)
+            prune_windows_versions(install_root, installed)
+        trial.unlink()
+    return trial.exists(), True
 
 
 if __name__ == "__main__" and sys.platform == "win32" and len(sys.argv) == 3:

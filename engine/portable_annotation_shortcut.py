@@ -26,6 +26,7 @@ class AnnotationShortcut:
         self.hold = None
         self.pen = None
         self.action = None
+        self.save_requested = None
         self.feedback = ""
         self.saved = None
 
@@ -51,23 +52,32 @@ class AnnotationShortcut:
         return True
 
     def save_now(self, take):
-        if (self.state.draining or take is not self.state.portable_screencast or take.phase != "recording"
-                or take.saving or (self.action and not self.action.done())):
+        if (self.state.draining or take is not self.state.portable_screencast
+                or take.phase not in ("recording", "recorded")):
             return False
-        self.pressed = (take, monotonic())
-        self.release(save=True)
+        if take.saving or self.save_requested is take:
+            return True
+        # The recorder flushes the pen during Stop. A departing shortcut
+        # gesture can clean up in parallel without holding up the save.
+        self.release(cancel=True)
+        self.save_requested = take
+        self.action = asyncio.create_task(
+            self.complete(take, True, None, None, finish_only=True, previous=self.action),
+        )
         return True
 
-    def release(self, *, cancel=False, save=False):
+    def release(self, *, cancel=False):
         if self.pressed is None:
             return
         take, pressed_at = self.pressed
         self.pressed = None
         hold, self.hold = self.hold, None
         pen, self.pen = self.pen, None
-        tap = not cancel and (save or hold is None or monotonic() - pressed_at < HOLD_SECONDS)
+        tap = not cancel and (hold is None or monotonic() - pressed_at < HOLD_SECONDS)
         if hold:
             hold.cancel()
+        if tap and take is not None and take.phase in ("recording", "recorded"):
+            self.save_requested = take
         self.action = asyncio.create_task(self.complete(take, tap, hold, pen))
 
     async def draw_after_hold(self, take):
@@ -83,7 +93,7 @@ class AnnotationShortcut:
         except CaptureError as error:
             self.feedback = str(error)
 
-    async def complete(self, take, tap, hold, pen):
+    async def complete(self, take, tap, hold, pen, *, finish_only=False, previous=None):
         try:
             if hold:
                 await asyncio.gather(hold, return_exceptions=True)
@@ -96,8 +106,9 @@ class AnnotationShortcut:
             if take is not current and not (cancelled and current is None):
                 return
             if take is None or cancelled:
-                await self.start(take)
-            else:
+                if not finish_only:
+                    await self.start(take)
+            elif not take.saving and take.phase in ("recording", "recorded"):
                 await self.finish(take)
                 self.saved = take.draft.key
         except (CaptureError, ManagedFeatureError) as error:
@@ -107,6 +118,11 @@ class AnnotationShortcut:
         except OSError:
             logger.exception("The annotation shortcut could not complete.")
             self.feedback = "Could not complete the screen recording."
+        finally:
+            if previous is not None:
+                await asyncio.gather(previous, return_exceptions=True)
+            if tap and self.save_requested is take:
+                self.save_requested = None
 
     async def close(self):
         self.release(cancel=True)
@@ -120,19 +136,28 @@ def notice_helper():
 
 
 class ScreenRecordingNotice:
-    def __init__(self, shortcut, *, monitor=None):
+    def __init__(self, shortcut, *, target="", allow_pen=False, required=True):
         self.shortcut = shortcut
-        self.monitor = monitor
+        self.target = target
+        self.allow_pen = allow_pen
+        self.required = required
         self.process = None
         self.reader = None
+        self.control_pen = None
+        self.pen_action = None
         self.lost = False
 
     async def show(self, take):
         helper = notice_helper()
         if not helper:
             raise CaptureError("Open the workspace to record the screen. The recording control is unavailable.")
+        args = [helper, "screen", "Screen recording", "0"]
+        if self.target:
+            args.append(self.target)
+        if self.allow_pen:
+            args.append("pen")
         self.process = await asyncio.create_subprocess_exec(
-            helper, "screen", "Screen recording", "0", *((self.monitor,) if self.monitor else ()),
+            *args,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -142,18 +167,50 @@ class ScreenRecordingNotice:
                     raise CaptureError("Could not show the screen recording control.")
         except TimeoutError as error:
             raise CaptureError("Could not show the screen recording control.") from error
+        if self.allow_pen:
+            self.control_pen = take.pen
+            self.control_pen.control_process = self.process.pid
         self.reader = asyncio.create_task(self.watch(take))
 
     async def watch(self, take):
-        command = await self.process.stdout.readline()
-        self.lost = not (command.strip() == b"stop" and self.shortcut.save_now(take))
-        if self.lost:
+        try:
+            while command := (await self.process.stdout.readline()).strip():
+                if command == b"stop":
+                    if not self.shortcut.save_now(take):
+                        take.request_stop()
+                    return
+                if (command == b"pen" and self.allow_pen and take.phase == "recording" and not take.stopped
+                        and not take.saving and (self.pen_action is None or self.pen_action.done())):
+                    self.pen_action = asyncio.create_task(self.toggle_pen(take))
+        finally:
+            self.detach_pen()
+        self.lost = True
+        if self.required:
             take.request_stop()
 
+    def detach_pen(self):
+        pen, self.control_pen = self.control_pen, None
+        if pen is not None and pen.control_process == self.process.pid:
+            pen.control_process = None
+
+    async def toggle_pen(self, take):
+        self.shortcut.feedback = ""
+        try:
+            if take.pen.active:
+                await take.pen.close()
+            else:
+                await take.pen.open(take.started, take.region)
+        except CaptureError as error:
+            self.shortcut.feedback = str(error)
+
     async def close(self):
+        self.detach_pen()
         if self.reader is not None:
             self.reader.cancel()
             await asyncio.gather(self.reader, return_exceptions=True)
+        if self.pen_action is not None:
+            self.pen_action.cancel()
+            await asyncio.gather(self.pen_action, return_exceptions=True)
         if self.process is not None:
             self.process.stdin.close()
             try:

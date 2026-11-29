@@ -39,5 +39,17 @@ int main(void) {
     assert(capture_take(&system, QUEUE_FRAMES) == 10);
     capture_packet(&system, QUEUE_FRAMES + 1, QUEUE_FRAMES + 1, 2, NULL, 2, true, false);
     assert(capture_take(&system, QUEUE_FRAMES + 1) == 0);
+
+    // Device positions can resume exactly where they left off after silence.
+    CaptureTimeline paused = {0};
+    capture_packet(&paused, 0, 0, 0, early, 4, false, false);
+    int64_t resumed = 5 * CAPTURE_RATE;
+    capture_packet(&paused, resumed, resumed, 4, early, 2, false, false);
+    capture_packet(&paused, resumed, resumed + 2, 6, early + 2, 2, false, false);
+    assert(capture_take(&paused, resumed) == 99);
+    assert(capture_take(&paused, resumed + 3) == 30);
+    capture_packet(&paused, resumed + 4, resumed + 8, 8, early, 2, false, true);
+    assert(capture_take(&paused, resumed + 4) == 0);
+    assert(capture_take(&paused, resumed + 8) == 99);
     return 0;
 }

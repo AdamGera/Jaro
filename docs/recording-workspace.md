@@ -11,6 +11,20 @@ A Meeting is a Session with call metadata and meeting controls. On macOS, Window
 
 Meeting-only behavior belongs in metadata, policy, or controls. Examples include call detection, automatic titles, transcript editing where available, exports, and retention. Existing recordings with **You** and **Them** speaker names keep those labels. Live transcript visibility does not disable the meeting excerpt used by Copy New and Copy All.
 
+With an empty **Meetings** list, **Before your first meeting** puts call detection and default call behavior next to **Record Meeting**. On macOS, the same panel offers system audio permission and calendar connection. These controls share their settings with **Open Meeting Settings**. When macOS refuses recording, open its privacy settings and retry from the Meetings pane.
+
+Under **Settings → Meetings → Recording**, enable **Choose meeting audio** to limit computer audio to one playback device. The switch starts off. You can change the device during a meeting. If it disconnects, Jaro records silence on the computer-audio track and keeps the microphone on the same recording clock. On macOS, choosing a specific device requires System Audio Recording permission.
+
+On macOS, Windows 11, and Linux with PipeWire and `pipewire-bin`, you can also select an app under **Apps playing audio**. Start playback in the app so it appears in the list. Jaro keeps the selection if the app pauses or quits and resumes capture when that app plays audio again.
+
+If Stop is requested while a meeting is still starting, Jaro holds it for that recording. `jardctl meetings status` reports `stopping` while capture closes. A repeated Stop leaves the current save in progress, and Record returns busy until Jaro accepts the recording.
+
+A new meeting that finishes with no detected speech moves to Trash with its audio and source tracks. Jaro keeps named meetings, meetings with speech in the live preview, and meetings with personal notes or an open notes draft. If Trash is unavailable, Jaro retains the archive locally and retries the move. Ordinary Sessions remain in the library.
+
+When Nemotron assigns a mixed meeting a single speaker, Jaro can use the original tracks to identify clearly separate stretches of speech. The fallback requires aligned words and independent activity from both tracks. It labels those turns **Microphone** and **Computer audio** in the transcript and speaker analytics.
+
+Jaro preserves external edits to managed Markdown. If an editor saves while a descriptive filename is changing, both filenames may remain so the edited copy stays available.
+
 ## Platform entry points
 
 | Platform | Capture and save |
@@ -19,7 +33,29 @@ Meeting-only behavior belongs in metadata, policy, or controls. Examples include
 | Windows and Linux | Both flows use `/api/portable/recording` for start, preview, and finish. The portable engine selects the OS capture adapter and carries the recording ID from the draft into the saved library entry. Detected calls use the same start and finish functions. |
 | Local browser | The browser sends microphone blocks to `/api/transcribe` for live preview and uploads the recording through `/api/transcribe-file` for the final pass. Browser live preview is kept in the open workspace while the upload starts. |
 
-Capture adapters can choose different devices for a call. A regular dual-source Session follows the default playback output on Windows and Linux. A Meeting can also capture audio from a call app using a different output. Both retain the original tracks and use the synchronized mix as the basis for the timestamped final transcript and speaker analysis.
+Capture adapters can choose different devices for a call. A regular dual-source Session follows the default playback output on Windows and Linux. A Meeting can also capture audio from a call app using a different output. On macOS, Windows, and Linux, both combined Sessions and Meetings retain the original microphone and computer-audio tracks. Use the audio player to listen to either source or the mix. The synchronized mix drives the timestamped final transcript and speaker analysis.
+
+If macOS grants access to only one input for a combined Session, choose **Record with available audio** in the permission dialog. Both tracks remain on the same recording clock. When you choose to proceed without Mac audio access, its track stays silent for that take.
+
+During a combined capture, Jaro keeps recording the available input while the other reconnects. The missing input contributes silence on the same recording clock. The live workspace identifies the unavailable source. If macOS denies Screen & System Audio Recording permission mid-session, you can save the recording with the microphone audio captured so far.
+
+## Saved screen annotations
+
+Open the action menu next to a saved annotation in **Sessions**. **Copy for Agent** copies the saved context and narration. Jaro for macOS also includes the contact sheet when available for rich-text paste. **Show in Finder** or **Show in folder** opens the capture’s saved location from the desktop app.
+
+Open a tile under **Overview → Images** to copy or save that image. An older contact sheet yields the tile you opened. Saving writes a separate file outside the library.
+
+Choose **Open in Preview** on macOS or **Open in system viewer** on Windows and Linux to open a temporary copy. Use **Save image…** for a copy you want to keep.
+
+Choose **Compose image…** to layer other session images or files over the selected image. You can also paste or drop an image onto the canvas. Move, resize, reorder, or remove layers, then copy, save, or open the result as a single PNG. The original images stay in the gallery.
+
+Use **Pen**, **Arrow**, or **Rectangle** to mark the image. Choose **Text** and click where you want a label, or press Enter to place it in the center. Press Enter or Escape to finish the label. The layer picker lets you reorder or remove marks and images. Undo and redo include markup.
+
+Choose **Crop** and drag over the area you want to keep. Use the arrow keys to move the selection, or hold Shift while pressing an arrow key to resize it. **Apply crop** sets the exported area for the composition, including **Add to Images**. To restore the full image, choose **Reset crop** and apply it. Undo and redo include both crop and layer edits.
+
+Choose **Add to Images** to attach the finished composition to the session. The gallery stores it as a JPEG. **Send to your agent** includes it with the session’s other images and saved context.
+
+**Move to Trash** archives the available recording, narration, images, and saved notes before removing the session from Jaro. Save any outstanding Notes or Overview drafts first. If the desktop Trash is unavailable, the annotation stays in the library.
 
 ## Add a recording feature
 
@@ -33,7 +69,7 @@ iOS and Android currently use their native keyboards for dictation. If either ap
 ## Verify a desktop build
 
 - Run the same checks for a microphone-only Session, a Session with microphone and computer audio, and a Meeting. Toggle Live, stop and keep the workspace open through finalization, then check search, playback, and interrupted recording recovery.
-- Check recovery before and after Stop. An interrupted capture can be recovered from its draft. For audio already saved to the library, restart after a final transcript block has committed and verify that processing resumes under the same ID without repeating text. Check that the original audio and My Notes remain available.
+- Check recovery before and after Stop. An interrupted capture can be recovered from its draft. On Windows and Linux, check a draft whose native WAV header still declares an earlier length. Recovery should retain every complete sample written to the mix and align both saved source tracks to it. For audio already saved to the library, restart after a final transcript block has committed and verify that processing resumes under the same ID without repeating text. Check that the original audio and My Notes remain available.
 - For mixed audio, feed distinct speech to each input. Play the original tracks and check that the final transcript, speaker timeline, and speaking time use the timestamps from the combined recording.
 - On Windows and Linux, choose **Download models** on Home or use `jardctl model install --all` before testing the Quick Brief and Overview. For an offline install, pass `--from` with a complete local model cache, including the platform's writing runtime archive. Check `jardctl model status --all` before running the recording test. A speech-only setup can verify transcription and playback.
 

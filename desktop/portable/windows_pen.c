@@ -151,6 +151,7 @@ static LRESULT CALLBACK pen_window(HWND window, UINT message, WPARAM wparam, LPA
     Pen *pen = (Pen *)GetWindowLongPtrW(window, GWLP_USERDATA);
     if (!pen) return DefWindowProcW(window, message, wparam, lparam);
     switch (message) {
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
         case WM_LBUTTONDOWN:
             release(pen);
             pen->current = &pen->strokes[pen->next++ % MAX_STROKES];
@@ -196,7 +197,44 @@ static DWORD WINAPI wait_for_parent(void *context) {
     return 0;
 }
 
-static int run_window(Pen *pen) {
+typedef struct {
+    DWORD process;
+    HWND window;
+} ScreenControls;
+
+static BOOL CALLBACK find_screen_controls(HWND window, LPARAM context) {
+    ScreenControls *control = (ScreenControls *)context;
+    DWORD process = 0;
+    GetWindowThreadProcessId(window, &process);
+    if (process != control->process || !IsWindowVisible(window) ||
+        !(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST)) return TRUE;
+    wchar_t name[32];
+    if (!GetClassNameW(window, name, ARRAYSIZE(name)) || lstrcmpW(name, L"JaroMeetingControls")) return TRUE;
+    control->window = window;
+    return FALSE;
+}
+
+static bool exclude_screen_controls(Pen *pen, HWND control) {
+    RECT area, intersection;
+    if (!control || !GetWindowRect(control, &area)) return false;
+    if (!IntersectRect(&intersection, &pen->bounds, &area)) return true;
+    OffsetRect(&intersection, -pen->bounds.left, -pen->bounds.top);
+    HRGN visible = CreateRectRgn(0, 0, pen->size.cx, pen->size.cy);
+    HRGN buttons = CreateRectRgnIndirect(&intersection);
+    // Keep both the pixels and pointer input out of the floating recording controls.
+    bool applied = visible && buttons && CombineRgn(visible, visible, buttons, RGN_DIFF) != ERROR
+        && SetWindowRgn(pen->window, visible, FALSE);
+    if (visible && !applied) DeleteObject(visible);
+    if (buttons) DeleteObject(buttons);
+    return applied;
+}
+
+static int run_window(Pen *pen, DWORD control_process) {
+    ScreenControls control = {.process = control_process};
+    if (control_process) {
+        EnumWindows(find_screen_controls, (LPARAM)&control);
+        if (control.window && !exclude_screen_controls(pen, control.window) && IsWindow(control.window)) return 1;
+    }
     HANDLE stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!stop) return 1;
     HANDLE reader = CreateThread(NULL, 0, wait_for_parent, stop, 0, NULL);
@@ -239,7 +277,7 @@ finished:
     return result;
 }
 
-int draw_desktop(HMONITOR monitor, RECT crop, SIZE capture_size) {
+int draw_desktop(HMONITOR monitor, RECT crop, SIZE capture_size, DWORD control_process) {
     if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) return 1;
     MONITORINFO info = {.cbSize = sizeof(info)};
     if (!GetMonitorInfoW(monitor, &info)) return 1;
@@ -277,7 +315,7 @@ int draw_desktop(HMONITOR monitor, RECT crop, SIZE capture_size) {
             DWORD affinity = WDA_NONE;
             if (previous && present(pen) && SetWindowDisplayAffinity(pen->window, WDA_EXCLUDEFROMCAPTURE)
                     && GetWindowDisplayAffinity(pen->window, &affinity) && affinity == WDA_EXCLUDEFROMCAPTURE)
-                result = run_window(pen);
+                result = run_window(pen, control_process);
         }
         DestroyWindow(pen->window);
     }

@@ -208,7 +208,7 @@ android {
     packaging.resources.excludes += "DebugProbesKt.bin"
     if (rumbleLibrary != null) sourceSets["main"].assets.srcDir(rumbleAssets)
     buildFeatures { compose = true; buildConfig = true }
-    androidResources { noCompress += listOf("bin", "jarotm", "valid", "capitals") }
+    androidResources { noCompress += listOf("bin", "jarotm", "valid", "capitals", "spellings") }
     sourceSets["main"].assets.srcDir(modelAssets)
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -244,7 +244,7 @@ val verifyTypingModels by tasks.registering {
     val dir = file("src/main/assets/typing")
     val names = listOf("en.jarotm", "es.jarotm", "de.jarotm", "nb.jarotm", "fr.jarotm", "it.jarotm", "pt.jarotm", "en.valid",
         "es.valid", "de.valid", "nb.valid", "fr.valid", "it.valid", "pt.valid",
-        "en.capitals", "es.capitals", "de.capitals", "fr.capitals", "it.capitals", "pt.capitals")
+        "en.capitals", "es.capitals", "de.capitals", "fr.capitals", "it.capitals", "pt.capitals", "en.spellings")
     val manifest = dir.resolve("SHA256SUMS")
     inputs.files(names.map(dir::resolve) + manifest)
     doLast {
@@ -263,6 +263,7 @@ tasks.named("preBuild").configure {
 
 dependencies {
     implementation("androidx.activity:activity-compose:1.10.1")
+    implementation("androidx.autofill:autofill:1.3.0")
     implementation(platform("androidx.compose:compose-bom:2025.05.01"))
     implementation("androidx.compose.material3:material3")
     // The keyboard's emoji panel (Apache 2.0): categories, recents and skin tones, all kept on the device.

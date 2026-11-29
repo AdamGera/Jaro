@@ -134,10 +134,34 @@ def stage_personal_notes(body: personal_notes.NoteDocument, request: Request):
         return {"id": personal_notes.stage(db, body.document)}
 
 
+def draft_has_session(db, key):
+    if db.execute("SELECT 1 FROM sessions WHERE id=?", (key,)).fetchone():
+        session_status(db, key)
+        return True
+    if db.execute("SELECT 1 FROM meeting_trash WHERE id=?", (key,)).fetchone():
+        raise MissingSession(key)
+    return False
+
+
 @router.get("/api/personal-note-drafts/{key}")
 def get_personal_note_draft(key: UUID, request: Request):
     with request.app.state.library.connection() as db:
+        db.execute("BEGIN")
+        draft_has_session(db, str(key))
         return JSONResponse(personal_notes.get_draft(db, str(key)), headers={"Cache-Control": "no-store"})
+
+
+@router.post("/api/personal-note-drafts/{key}/reserve")
+def reserve_personal_note_draft(key: UUID, request: Request):
+    check_origin(request)
+    identifier = str(key)
+    empty = personal_notes.encode(personal_notes.EMPTY)
+    with request.app.state.library.connection(write_lock=True) as db:
+        if draft_has_session(db, identifier):
+            db.execute("INSERT OR IGNORE INTO personal_notes VALUES(?,?,0)", (identifier, empty))
+        else:
+            db.execute("INSERT OR IGNORE INTO personal_note_drafts(id,document) VALUES(?,?)", (identifier, empty))
+        return JSONResponse(personal_notes.get_draft(db, identifier), headers={"Cache-Control": "no-store"})
 
 
 @router.put("/api/personal-note-drafts/{key}")
@@ -145,6 +169,7 @@ def save_personal_note_draft(key: UUID, body: personal_notes.NoteEdit, request: 
     check_origin(request)
     with request.app.state.library.connection() as db:
         db.execute("BEGIN IMMEDIATE")
+        draft_has_session(db, str(key))
         revision, promoted = personal_notes.save_draft(db, str(key), body)
         if revision is None:
             raise HTTPException(409, "My notes changed in another window.")

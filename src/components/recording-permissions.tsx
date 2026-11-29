@@ -15,7 +15,7 @@ const resetMicrophone = "/usr/bin/tccutil reset Microphone local.jardaudio.deskt
 
 type AccessProps = { native: DesktopBridge; access: RecordingAccess; refusedSource: CaptureSource | null }
 type DialogProps = AccessProps & {
-  mode: RecordingMode; inspection: boolean; starting: boolean; onClose: () => void; onRetry: () => void
+  mode: RecordingMode; inspection: boolean; starting: boolean; onClose: () => void; onRetry: (available?: boolean) => void
 }
 
 export function RecordingAccessSettings(props: AccessProps) {
@@ -28,7 +28,7 @@ export function RecordingAccessDialog({ inspection, ...props }: DialogProps) {
 
 type ControlsProps = AccessProps & {
   mode: RecordingMode; view: "inspection" | "record" | "settings"
-  starting?: boolean; onClose?: () => void; onRetry?: () => void
+  starting?: boolean; onClose?: () => void; onRetry?: (available?: boolean) => void
 }
 
 function AccessControls({ native, mode, access, refusedSource, view, starting = false, onClose, onRetry }: ControlsProps) {
@@ -146,6 +146,8 @@ function AccessControls({ native, mode, access, refusedSource, view, starting = 
   </div>
 
   const inspection = view === "inspection"
+  const canRecordAvailable = view === "record" && mode === "both" && !granted &&
+    sources.some(source => source !== refusedSource && permissions[source] === "granted")
   return <Dialog.Root open onOpenChange={open => { if (!open && !busy) onClose?.() }}>
     <Dialog.Portal>
       <Dialog.Overlay className="session-search-overlay" />
@@ -169,6 +171,9 @@ function AccessControls({ native, mode, access, refusedSource, view, starting = 
         </details>}
         <p role="status" className="recording-access-status">{t(feedback)}</p>
         <div className="recording-access-footer"><Button ref={cancel} variant="ghost" size="sm" disabled={busy} onClick={onClose}>{t("Cancel")}</Button>
+          {canRecordAvailable && <Button variant="outline" size="sm" disabled={busy} onClick={() => onRetry?.(true)}>
+            {t("Record with available audio")}
+          </Button>}
           <Button size="sm" disabled={busy} onClick={() => granted ? (inspection ? onClose?.() : onRetry?.()) : void check()}>{granted ? (inspection ? "Done" : "Retry recording") : "Check access again"}</Button></div>
       </Dialog.Content>
     </Dialog.Portal>

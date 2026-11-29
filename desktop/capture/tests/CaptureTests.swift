@@ -144,7 +144,7 @@ private func checkMeetingSystemAudioSupervisor() async throws {
     var retirements = retirement.makeAsyncIterator()
     await superviseMeetingSystemAudio(mode: .tapAndScreen, hostPID: nil, receive: { _, _, _ in },
                                     change: { available, _ in availability.append(available) },
-                                    open: { backend, _, _ in
+                                    open: { backend, _, _, _ in
         attempts.append(backend)
         if backend == .tap { throw CaptureError("The fixture backend could not open.") }
         return FixtureSystemAudio(read: {
@@ -171,7 +171,7 @@ private func checkMeetingSystemAudioSupervisor() async throws {
     let (tapMayClose, closeTap) = AsyncStream<Void>.makeStream()
     await superviseMeetingSystemAudio(mode: .tapAndScreen, hostPID: nil, receive: { _, _, _ in },
                                     change: { available, backend in status.append(available ? backend?.rawValue ?? "" : "unavailable") },
-                                    open: { backend, _, _ in
+                                    open: { backend, _, _, _ in
         attempts.append(backend)
         return FixtureSystemAudio(read: {
             if backend == .screen { return .ready }
@@ -199,12 +199,62 @@ private func checkMeetingSystemAudioSupervisor() async throws {
     availability.removeAll()
     await superviseMeetingSystemAudio(mode: .tap, hostPID: nil, receive: { _, _, _ in },
                                     change: { ready, _ in availability.append(ready) },
-                                    open: { backend, _, _ in
+                                    open: { backend, _, _, _ in
         attempts.append(backend)
         return FixtureSystemAudio(read: { .waiting }) { closeLock.withLock { closed += 1 } }
     }, pause: { _ in false })
     try check(attempts == [.tap] && closed == 1 && availability.isEmpty,
               "stopping during the startup wait closes the tap without publishing readiness or opening ScreenCaptureKit")
+}
+
+private func checkScopedMeetingOutput() async throws {
+    try check(applicationPlaybackID("com.apple.WebKit.GPU", processName: nil) == nil,
+              "unattributed WebKit playback must not become a selectable app")
+    try check(applicationPlaybackID("com.apple.WebKit.GPU", processName: "Safari Graphics and Media") == "com.apple.safari",
+              "identified Safari playback is grouped with Safari")
+    try check(applicationPlaybackID("com.google.Chrome.Canary", processName: nil) == "com.google.chrome.canary",
+              "alternate browser apps retain distinct playback identities")
+    let path = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: path) }
+    var preference = MeetingOutputPreference(path: path.path)
+    try check(preference.read(at: 0) == nil, "audio routing starts at all output")
+    try "1\nheadset\nHeadset\n".write(to: path, atomically: true, encoding: .utf8)
+    try check(preference.read(at: 1) == "headset", "a saved device becomes effective")
+    try "1\nbroken".write(to: path, atomically: true, encoding: .utf8)
+    try check(preference.read(at: 2) == "headset", "malformed updates cannot broaden a take")
+    try "0\nheadset\nHeadset\n".write(to: path, atomically: true, encoding: .utf8)
+    try check(preference.read(at: 3) == nil, "opt out restores the normal fallback path")
+
+    var health = MeetingSystemAudioHealth(openedAt: 0)
+    try check(health.readiness(for: .tap, at: 60, scoped: true) == .ready, "an idle scoped device need not produce PCM")
+    try check(health.readiness(for: .tap, at: 61, scoped: true, expectedSince: 60) == .waiting,
+              "allow a playback stream to start on a previously idle device")
+    try check(health.readiness(for: .tap, at: 63, scoped: true, expectedSince: 60) == .failed,
+              "a playing device without packets reconnects")
+    _ = health.receive([0.2], timestamp: 63, at: 63)
+    _ = health.receive(Array(repeating: 0, count: 16 * Timeline.rate), timestamp: 79, at: 79)
+    try check(health.readiness(for: .tap, at: 79, scoped: true, expectedSince: 60) == .ready,
+              "silent packets from the chosen route do not revive other outputs")
+
+    var selection: String? = "app:missing"
+    var opened: [(MeetingSystemAudioMode, String?)] = []
+    var retries = 0
+    await superviseMeetingSystemAudio(mode: .tapAndScreen, hostPID: nil, receive: { _, _, _ in },
+                                    change: { _, _ in }, selectedSourceID: { selection },
+                                    open: { backend, _, device, _ in
+        opened.append((backend, device))
+        if backend == .tap { throw CaptureError("Fixture tap unavailable.") }
+        return FixtureSystemAudio(read: { .ready }) {}
+    }, pause: { _ in false }, waitForRetry: { _, changed in
+        retries += 1
+        if retries == 1 {
+            selection = nil
+            return changed() ? .available : .cancelled
+        }
+        return .cancelled
+    })
+    try check(opened.map { $0.0 } == [.tap, .tap, .screen] && opened.map { $0.1 } == ["app:missing", nil, nil],
+              "a scoped failure never opens a wider source until the user opts out")
 }
 
 private func checkMeetingSystemAudioPermissionDenial(_ denial: Error) async throws {
@@ -213,7 +263,7 @@ private func checkMeetingSystemAudioPermissionDenial(_ denial: Error) async thro
     var waits = 0
     await superviseMeetingSystemAudio(mode: .tapAndScreen, hostPID: nil, receive: { _, _, _ in },
                                     change: { _, _ in }, permissionDenied: { reports += 1 },
-                                    open: { backend, _, _ in
+                                    open: { backend, _, _, _ in
         attempts.append(backend)
         if backend == .screen { throw denial }
         throw CaptureError("The audio tap is unavailable.")
@@ -228,7 +278,7 @@ private func checkMeetingSystemAudioPermissionDenial(_ denial: Error) async thro
     await superviseMeetingSystemAudio(mode: .screen, hostPID: nil, receive: { _, _, _ in },
                                     change: { available, _ in availability.append(available) },
                                     permissionDenied: { reports += 1 },
-                                    open: { _, _, _ in FixtureSystemAudio(read: { current }) { didRetire.yield(()) } },
+                                    open: { _, _, _, _ in FixtureSystemAudio(read: { current }) { didRetire.yield(()) } },
                                     pause: { _ in current = .permissionDenied; return true },
                                     waitForRetry: { _, _ in waits += 1; return .cancelled })
     _ = await retires.next()
@@ -245,7 +295,7 @@ private func checkMeetingSystemAudioOpenTimeout() async throws {
     var delays = [Duration]()
     await superviseMeetingSystemAudio(mode: .tap, hostPID: nil, receive: { _, _, _ in audio.yield(()) },
                                     change: { ready, _ in availability.append(ready) },
-                                    open: { _, _, forward in
+                                    open: { _, _, _, forward in
         starts += 1
         forward([0.75], hostSeconds())
         var wait = resumeOpen.makeAsyncIterator()
@@ -260,7 +310,7 @@ private func checkMeetingSystemAudioOpenTimeout() async throws {
               "retry does not start a second copy of a timed-out backend")
     var replacementStarts = 0
     await superviseMeetingSystemAudio(mode: .tap, hostPID: nil, receive: { _, _, _ in }, change: { _, _ in },
-                                    open: { _, _, _ in
+                                    open: { _, _, _, _ in
         replacementStarts += 1
         throw CaptureError("The timed-out tap should still hold its slot.")
     }, waitForRetry: { _, _ in .cancelled })
@@ -270,7 +320,7 @@ private func checkMeetingSystemAudioOpenTimeout() async throws {
     var reopened = false
     await superviseMeetingSystemAudio(mode: .tap, hostPID: nil, receive: { _, _, _ in },
                                     change: { ready, _ in recovered.append(ready) },
-                                    open: { _, _, _ in
+                                    open: { _, _, _, _ in
         reopened = true
         return FixtureSystemAudio(read: { .ready }) {}
     }, pause: { _ in false }, consoleAvailable: { true }, waitForRetry: { _, available in
@@ -292,7 +342,7 @@ private func checkMeetingSystemAudioOpenTimeout() async throws {
     let supervisor = Task {
         await superviseMeetingSystemAudio(mode: .screen, hostPID: nil, receive: { _, _, _ in },
                                         change: { _, _ in preconditionFailure("Cancelled open reported a status") },
-                                        open: { _, _, _ in
+                                        open: { _, _, _, _ in
             didStart.yield(())
             var wait = continueCancelled.makeAsyncIterator()
             _ = await wait.next()
@@ -313,7 +363,7 @@ private func checkMeetingSystemAudioConsoleRecovery() async throws {
     var delays = [Duration]()
     var woken = false
     await superviseMeetingSystemAudio(mode: .tap, hostPID: nil, receive: { _, _, _ in }, change: { _, _ in },
-                                    open: { _, _, _ in throw CaptureError("The fixture has no audio.") },
+                                    open: { _, _, _, _ in throw CaptureError("The fixture has no audio.") },
                                     consoleAvailable: { console }, waitForRetry: { delay, available in
         delays.append(delay)
         if delays.count == 3 {
@@ -330,7 +380,7 @@ private func checkMeetingSystemAudioConsoleRecovery() async throws {
     var opened = [MeetingSystemAudioMode]()
     var polls = 0
     await superviseMeetingSystemAudio(mode: .tapAndScreen, hostPID: nil, receive: { _, _, _ in }, change: { _, _ in },
-                                    open: { backend, _, _ in
+                                    open: { backend, _, _, _ in
         opened.append(backend)
         if backend == .tap { throw CaptureError("The fixture tap is unavailable.") }
         return FixtureSystemAudio(read: { .ready }) {}
@@ -401,13 +451,17 @@ private func checkDictationReleaseTail() throws {
     let frame = DictationVoice.frameSize
     let release = 25 * frame + 19
     let spoken = (0..<frame).map { Float(0.08 * sin(Double($0) * 0.07)) + 0.2 }
+    let soft = (0..<frame).map { Float(0.0009 * sin(Double($0) * 0.07)) + 0.2 }
     let quiet = [Float](repeating: 0.2, count: frame)
-    func cutoff(_ ranges: [Range<Int>], captured: Int = 60) -> Int? {
+    func cutoff(_ ranges: [Range<Int>], captured: Int = 60, softAt: Int? = nil,
+                gapAt: Int? = nil, invalidAt: Int? = nil) -> Int? {
         var timeline = Timeline(mode: .mic)
         var voice = DictationVoice()
-        for index in 0..<captured {
+        for index in 0..<captured where index != gapAt {
             let active = ranges.contains { $0.contains(index) }
-            timeline.add(active ? spoken : quiet, at: index * frame, from: .mic)
+            let samples = index == invalidAt ? [Float](repeating: .nan, count: frame) :
+                index == softAt ? soft : active ? spoken : quiet
+            timeline.add(samples, at: index * frame, from: .mic)
             voice.observe(timeline)
             _ = timeline.render(through: max(0, (index - 50) * frame))
         }
@@ -420,6 +474,14 @@ private func checkDictationReleaseTail() throws {
     try check(cutoff([13..<33]) == 43 * frame, "two quiet frames allow speech to carry into the tail")
     try check(cutoff([13..<39, 41..<42]) == 50 * frame, "a brief inter-syllable gap does not end the tail")
     try check(cutoff([13..<57]) == release + DictationVoice.cap, "ongoing speech cannot grow beyond the cap")
+    try check(cutoff([7..<15], captured: 27) == nil, "verify the complete frame containing the cutoff")
+    try check(cutoff([7..<15], captured: 28) == release + 2 * frame, "confirmed pause leaves a 40 ms tail")
+    try check(cutoff([7..<19]) == release + 4 * frame, "count only complete quiet frames before release")
+    try check(cutoff([]) == release + DictationVoice.base, "a take with no speech keeps the normal tail")
+    try check(cutoff([7..<15], softAt: 26) == release + DictationVoice.base, "faint energy is not confirmed silence")
+    try check(cutoff([7..<15], gapAt: 27) == release + DictationVoice.base, "missing audio is not confirmed silence")
+    try check(cutoff([7..<15], invalidAt: 26) == release + DictationVoice.base, "invalid audio is not confirmed silence")
+    try check(cutoff([7..<15, 29..<31]) == release + DictationVoice.base, "preserve renewed speech that already arrived")
 }
 
 private func checkWarmClockRecovery() throws {
@@ -506,6 +568,27 @@ private func checkConverter() throws {
         try check(valid, "level and packet continuity at \(rate) Hz")
         try check(abs(frames - 2 * Timeline.rate) <= 1, "resampled duration at \(rate) Hz")
     }
+}
+
+private func checkDiscreteTapDownmix() throws {
+    let channels: UInt32 = 6
+    let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | channels)!
+    let requested = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
+                                  interleaved: true, channelLayout: layout)
+    guard let format = meetingTapFormat(requested.streamDescription.pointee),
+          let packet = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480),
+          let samples = packet.int16ChannelData?[0] else {
+        throw CaptureError("Missing PCM format for the six-channel output.")
+    }
+    packet.frameLength = packet.frameCapacity
+    samples.initialize(repeating: 0, count: Int(channels * packet.frameLength))
+    for frame in 0..<Int(packet.frameLength) { samples[frame * Int(channels) + 5] = 16_384 }
+    let converter = MonoConverter()
+    var output = [Float]()
+    try converter.append(packet, at: 0) { samples, _ in output += samples }
+    try converter.finish { samples, _ in output += samples }
+    try check(output.count == 480 && output.allSatisfy { abs($0 - 0.5 / 6) < 0.001 },
+              "The last discrete output channel must reach the mono track")
 }
 
 // Actual mic taps can deliver 100 ms despite the requested 1024-frame tap size.
@@ -850,6 +933,7 @@ private func checkWarmMicrophoneRetry() throws {
         try checkMeetingInputRoute()
         try checkMeetingSystemAudioReadiness()
         try await checkMeetingSystemAudioSupervisor()
+        try await checkScopedMeetingOutput()
         try await checkMeetingSystemAudioPermissionDenial(multiple)
         try await checkMeetingSystemAudioOpenTimeout()
         try await checkMeetingSystemAudioConsoleRecovery()
@@ -865,6 +949,7 @@ private func checkWarmMicrophoneRetry() throws {
         try await checkDictationInputRoute()
         try checkClockDrift()
         try checkConverter()
+        try checkDiscreteTapDownmix()
         try checkMicContinuity()
         try checkInputGap()
         try checkConvertedSync()

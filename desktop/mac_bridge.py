@@ -52,11 +52,14 @@ from local_qwen import MODEL_NAME as REWRITE_MODEL_NAME
 from live_preview import (CommitAction, LiveWindowPlanner, SkipAction, TentativeAction, finish_live_preview, read_wav_i16_slice,
                           trim_boundary_overlap)
 from meeting_brief import LIVE_TITLE_INTERVAL, LiveTitlePlan
+import meeting_output
 from meeting_rolling import MIXED_SPEAKERS, append_rolling
 from native_recordings import normalize_meeting_title, recording_metadata, write_meeting_title, write_recording_metadata
-from saved_annotations import annotation_context, annotation_detail
+from saved_annotations import annotation_context, annotation_detail, revealable_annotation
 from saved_meetings import latest_transcript, saved_meeting_clipboard
 from session_agent_context import opencode_body, session_payload
+from session_images import image_export_roots, image_for_export, save_image_copy
+from desktop_file_dialog import open_image_preview
 from session_store import MissingSession, SessionStore
 import annotation_agents
 from annotation_automation import AnnotationAutomation, describe_delivery
@@ -150,6 +153,7 @@ class Capture:
     job: asyncio.Task | None = None
     started: bool = False
     finished: bool = False
+    meeting_error: str | None = None
     copy_state: dict | None = None
     title_plan: LiveTitlePlan | None = None
     title_job: asyncio.Task | None = None
@@ -608,6 +612,29 @@ class MacBridge:
             result["dictationMicrophones"] = devices["dictationMicrophones"]
         return result
 
+    async def meeting_output(self, args):
+        require_meetings()
+        action = args.get("action")
+        enabled, output_id = args.get("enabled"), args.get("outputId")
+        if action not in ("status", "set") or (
+                action == "set" and (type(enabled) is not bool or
+                                     (output_id is not None and (not isinstance(output_id, str) or len(output_id) > 4096)))):
+            raise ValueError("Invalid meeting audio selection.")
+        try:
+            result = await asyncio.wait_for(run_helper(self.helpers / "jard-capture", "outputs"), timeout=3)
+            outputs = json.loads(result)
+            devices, available = outputs["outputs"], outputs["available"]
+            apps = outputs.get("apps", [])
+        except (OSError, RuntimeError, ValueError, TimeoutError):
+            devices, apps, available = [], [], False
+        path = meeting_output.settings_path(self.root)
+        current = meeting_output.read(path)
+        if action == "set":
+            if self.updating:
+                raise ValueError("Jaro is preparing to restart.")
+            current = meeting_output.update(path, current, enabled, output_id, devices + apps)
+        return meeting_output.status(current, devices if available else None, apps=apps)
+
     async def devices(self):
         devices = await self.input_devices()
         drafts = await self.api("GET", "native/staging")
@@ -926,6 +953,10 @@ class MacBridge:
             settings = self.options({**args, "diarization": False, "live": live} if dictation else args)
             if (await self.api("GET", "status"))["status"] != "ready":
                 raise ValueError("Wait for the speech model to finish loading.")
+            save_source_tracks = not meeting and mode == "both"
+            skip_system_audio = args.get("skipSystemAudio") is True
+            if skip_system_audio and not save_source_tracks:
+                raise ValueError("Skipping Mac audio is only supported for combined Sessions.")
             stage_options = {"dictation" if dictation else "recording": "true"}
             if meeting:
                 stage_options.update(meeting="true", provider=meeting_label)
@@ -933,6 +964,8 @@ class MacBridge:
                     stage_options["noise_cleanup"] = "true"
                 if args.get("boostMicrophone") is True:
                     stage_options["boost_microphone_input"] = "true"
+            elif save_source_tracks:
+                stage_options["separate_tracks"] = "true"
             elif dictation and args.get("noiseCleanup") is True:
                 stage_options["noise_cleanup"] = "true"
             calendar = args.get("meetingCalendar") if meeting else None
@@ -945,7 +978,7 @@ class MacBridge:
                 )
                 fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 notes_draft = str(UUID(args["notesDraft"])) if not dictation and args.get("notesDraft") else None
-                if meeting and (title or notes_draft):
+                if (meeting or save_source_tracks) and (title or notes_draft):
                     metadata = recording_metadata(marker)
                     if title:
                         metadata["meetingTitle"] = title
@@ -979,7 +1012,11 @@ class MacBridge:
                     backend = args.get("meetingSystemAudio")
                     if backend in ("tap", "tapAndScreen", "screen"):
                         options += ("--system-audio", backend, "--host-pid", str(os.getppid()))
+                    output_settings = str(meeting_output.settings_path(self.root))
+                    options += ("--output-settings", output_settings)
                     options += self.input_options({"inputDevice": args.get("inputDevice")})
+                elif save_source_tracks:
+                    options = ("--source-tracks", *(("--skip-system-audio",) if skip_system_audio else ()), *options)
                 worker_available = warm and warm.child.returncode is None and warm.reader and not warm.reader.done()
                 if shared_recording_id and worker_available:
                     warm_events = asyncio.Queue()
@@ -991,11 +1028,16 @@ class MacBridge:
                         "retainSources": bool(meeting),
                         "hostPID": os.getppid(),
                     }
+                    if save_source_tracks:
+                        message["saveSourceTracks"] = True
+                        if skip_system_audio:
+                            message["skipSystemAudio"] = True
                     if meeting:
                         application = args.get("meetingApplication")
                         backend = args.get("meetingSystemAudio")
                         if backend in ("tap", "tapAndScreen", "screen"):
                             message["systemAudio"] = backend
+                        message["outputSettings"] = output_settings
                         if isinstance(application, str) and 0 < len(application) <= 255:
                             message["callApplication"] = application
                     input_options = self.input_options({"inputDevice": args.get("inputDevice")})
@@ -1376,6 +1418,7 @@ class MacBridge:
         capture_id = capture.get("dictation")
         meeting = capture.get("meeting")
         shared_recording = meeting or capture.get("sharedRecording")
+        combined_session = not meeting and not capture_id and capture.get("mode") == "both"
 
         def notify(kind, **fields):
             if capture_id:
@@ -1384,9 +1427,21 @@ class MacBridge:
                 fields["global"] = True
             if meeting:
                 fields["meeting"] = meeting
+                if kind == "error":
+                    take.meeting_error = fields["message"]
             emit(kind, **fields)
-            if not capture_id and kind in ("started", "finished", "accepted", "error"):
+            if not capture_id and kind in ("started", "finished", "accepted", "cancelled", "error"):
                 write_event("meeting" if meeting else "recording", kind)
+
+        def notify_session_sources():
+            missing = ",".join(source for source, flag in (("mic", "microphoneAvailable"), ("system", "systemAudioAvailable"))
+                               if capture.get(flag) is False)
+            status = {"missing": missing, "systemPermissionDenied": capture.get("systemAudioPermissionDenied", False),
+                      "microphonePermissionDenied": capture.get("microphonePermissionDenied", False)}
+            previous = capture.get("sourceStatus")
+            if (missing or previous is not None) and status != previous:
+                capture["sourceStatus"] = status
+                notify("sourceStatus", **status)
 
         path = Path(stage["path"])
         copy_state = {"through": 0, "changed": asyncio.Event()} if meeting else None
@@ -1432,6 +1487,10 @@ class MacBridge:
                         **({"openedAt": event["openedAt"]} if capture_id and "openedAt" in event else {}),
                         **({"usingDefaultMicrophone": True} if capture_id and event.get("usingDefaultMicrophone") is True else {}),
                     )
+                    if combined_session and type(event.get("microphoneAvailable")) is bool:
+                        capture["microphoneAvailable"] = event["microphoneAvailable"]
+                        capture["microphonePermissionDenied"] = event.get("microphonePermissionDenied") is True
+                        notify_session_sources()
                 elif kind == "levels" and take.started:
                     capture["seconds"] = event["seconds"]
                     if take.global_dictation and type(event["mic"]) in (int, float) and 0 <= event["mic"] <= 1:
@@ -1446,12 +1505,22 @@ class MacBridge:
                         **({"meetingRms": event["meetingRms"]} if meeting and "meetingRms" in event else {}),
                     )
                 elif kind == "sourceChanged" and take.started:
-                    notify(kind, microphone=event["microphone"], message=event["message"],
-                           **({"microphoneAvailable": event["microphoneAvailable"]}
-                              if meeting and type(event.get("microphoneAvailable")) is bool else {}))
-                elif kind == "meetingSystemAudio" and meeting and take.started and type(event.get("available")) is bool:
-                    notify(kind, available=event["available"],
-                           **({"permissionDenied": True} if event.get("permissionDenied") is True else {}))
+                    available = event.get("microphoneAvailable")
+                    if combined_session and type(available) is bool:
+                        capture["microphoneAvailable"] = available
+                        if available:
+                            capture["microphonePermissionDenied"] = False
+                        notify_session_sources()
+                    notify(kind, microphone=event["microphone"], message="" if combined_session else event["message"],
+                           **({"microphoneAvailable": available} if meeting and type(available) is bool else {}))
+                elif kind == "meetingSystemAudio" and take.started and type(event.get("available")) is bool:
+                    denied = event.get("permissionDenied") is True
+                    if meeting:
+                        notify(kind, available=event["available"], **({"permissionDenied": True} if denied else {}))
+                    elif combined_session:
+                        capture["systemAudioAvailable"] = event["available"]
+                        capture["systemAudioPermissionDenied"] = denied
+                        notify_session_sources()
                 elif kind == "meetingMicWarning" and meeting and take.started and type(event.get("active")) is bool:
                     active = event["active"]
                     if active and not capture.get("meetingMicrophoneWarning"):
@@ -1555,12 +1624,11 @@ class MacBridge:
                 notify("accepted", id=data["id"], **({"interruption": reason} if meeting and reason and reason != "Stopped" else {}))
             else:
                 await self.api("DELETE", "native/staging/" + stage["id"])
-                notify(
-                    "error",
-                    message=reason
-                    or "No audio was captured. Check the selected source and its macOS permission.",
-                    **permission,
-                )
+                if reason == "Stopped" and not permission:
+                    notify("cancelled")
+                else:
+                    message = reason if reason and reason != "Stopped" else +                        "No audio was captured. Check the selected source and its macOS permission."
+                    notify("error", message=message, **permission)
         except (httpx.HTTPError, OSError) as e:
             recoverable = {}
             if meeting:
@@ -1610,8 +1678,10 @@ class MacBridge:
                 return None
             return await asyncio.to_thread(write_package, SessionStore(self.root, read_only=True), key, Path(choice))
         annotation_kind = kind.removeprefix("annotation-") if isinstance(kind, str) and kind.startswith("annotation-") else ""
-        if kind not in ("audio", "json", "md", "notes", "srt", "vtt", "annotation-clip") and annotation_kind not in ANNOTATION_ASSETS:
+        if kind not in ("audio", "json", "md", "notes", "srt", "vtt", "annotation-clip", "session-image") and annotation_kind not in ANNOTATION_ASSETS:
             raise ValueError("Unsupported export format.")
+        if kind == "session-image" and self.updating:
+            raise ValueError("Jaro is preparing to restart.")
         session = await self.api("GET", "sessions/" + key)
         library = SessionStore(self.root, read_only=True)
         protected = self.root.resolve()
@@ -1620,7 +1690,20 @@ class MacBridge:
             with contextlib.suppress(MissingSession):
                 capture_folder = (await asyncio.to_thread(library.annotation_asset, key, "manifest"))[0].parent
         data = None
-        if kind == "annotation-clip":
+        if kind == "session-image":
+            action = args.get("action", "save")
+            if action not in ("save", "open"):
+                raise ValueError("Choose to open or save the image.")
+            name, data = await asyncio.to_thread(image_for_export, library, key,
+                image_id=args.get("imageId"), frame=args.get("frame"), crop=args.get("crop"),
+                composition=args.get("composition"))
+            if action == "open":
+                try:
+                    await open_image_preview(self.root, name, data)
+                except (OSError, TimeoutError) as error:
+                    raise ValueError("Could not open the image in Preview.") from error
+                return {"opened": True}
+        elif kind == "annotation-clip":
             start, end = args.get("startMs"), args.get("endMs")
             if type(start) is not int or type(end) is not int or not 0 <= start <= end - 500 or end > MAX_TIMELINE_SECONDS * 1000:
                 raise ValueError("Select at least half a second within the recording to export.")
@@ -1648,6 +1731,12 @@ class MacBridge:
         if not choice:
             return None
         dest = Path(choice)
+        if kind == "session-image":
+            roots = await asyncio.to_thread(image_export_roots, library)
+            if capture_folder:
+                roots = (*roots, capture_folder)
+            await asyncio.to_thread(save_image_copy, dest, data, *roots)
+            return {"saved": True}
         resolved = dest.resolve()
         if resolved.is_relative_to(protected) or (capture_folder and resolved.is_relative_to(capture_folder)):
             raise ValueError(
@@ -1689,7 +1778,10 @@ class MacBridge:
         key = str(UUID(args["id"]))
         library = SessionStore(self.root, read_only=True)
         try:
-            source, _ = await asyncio.to_thread(library.media, key)
+            if args.get("annotation") is True:
+                source = await asyncio.to_thread(revealable_annotation, library, key)
+            else:
+                source, _ = await asyncio.to_thread(library.media, key)
         except MissingSession as error:
             raise ValueError("The recording file is no longer available.") from error
         await run_helper("/usr/bin/open", "-R", str(source))
@@ -2407,6 +2499,8 @@ class MacBridge:
             return await self.devices()
         if command == "jard.inputDevices":
             return await self.input_devices()
+        if command == "jard.meetingOutput":
+            return await self.meeting_output(args)
         if command == "jard.microphoneLevel":
             return await self.microphone_level()
         if command == "jard.record":
@@ -2455,6 +2549,8 @@ class MacBridge:
                     raise ValueError("This meeting is no longer active.")
                 await self.stop(take)
             await asyncio.shield(take.job)
+            if take.meeting_error:
+                raise ValueError(take.meeting_error)
             return None
         if command == "jard.latestMeetingTranscript":
             live = self.live_meeting(turns=True)

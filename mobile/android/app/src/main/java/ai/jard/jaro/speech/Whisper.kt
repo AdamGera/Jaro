@@ -47,13 +47,15 @@ internal object SpeechModel {
     /** One thread per fast core, at most four: the work is split evenly, so a slow core holds up the
      * rest. A core is fast with at least half the strongest core's capacity as the kernel rates it
      * (cpu_capacity: 2 of 8 on a Snapdragon 695, all 8 on an 8 Elite); unrated cores all count. */
-    private val threads: Int by lazy {
-        val cores = Runtime.getRuntime().availableProcessors()
-        val capacity = (0 until cores).mapNotNull {
+    private val whisperCores: Long by lazy {
+        val topology = runCatching { File("/sys/devices/system/cpu/possible").readText() }.getOrNull()
+        val cpus = topology?.let(::possibleCpus).orEmpty()
+        fastCoreMask(cpus.associateWith {
             runCatching { File("/sys/devices/system/cpu/cpu$it/cpu_capacity").readText().trim().toInt() }.getOrNull()
-        }
-        val fast = if (capacity.size == cores && capacity.max() > 0) capacity.count { it * 2 >= capacity.max() } else cores
-        fast.coerceIn(1, 4)
+        })
+    }
+    private val threads: Int by lazy {
+        (if (whisperCores == 0L) Runtime.getRuntime().availableProcessors() else whisperCores.countOneBits()).coerceIn(1, 4)
     }
 
     @Synchronized fun prepare(app: Context, options: SpeechOptions) {
@@ -86,12 +88,12 @@ internal object SpeechModel {
             val small = load(app)
             val prompt = options.vocabulary.takeIf { it.isNotEmpty() }?.joinToString(", ")
             if (handle == 0L || abandoned == job) return null
-            var bytes = Whisper.decode(handle, small, pcm, count, threads, options.spoken.code, options.translate, prompt, job)
+            var bytes = Whisper.decode(handle, small, pcm, count, options.spoken.code, options.translate, prompt, job)
             // Unusable downloaded weights fall back to the bundled model.
             if (bytes == null && small && abandoned != job) {
                 unload()
                 if (open(app, null) && abandoned != job) {
-                    bytes = Whisper.decode(handle, false, pcm, count, threads, options.spoken.code, options.translate, prompt, job)
+                    bytes = Whisper.decode(handle, false, pcm, count, options.spoken.code, options.translate, prompt, job)
                 }
             }
             return bytes?.let { SpeechResult(it.decodeToString().trim(), options.outputLanguage) }
@@ -132,7 +134,7 @@ internal object SpeechModel {
     }
 
     private fun open(app: Context, path: String?): Boolean {
-        handle = Whisper.load(app.assets, path)
+        handle = Whisper.load(app.assets, path, threads, whisperCores)
         loaded = if (handle != 0L) path ?: "" else null
         return handle != 0L
     }
@@ -158,7 +160,7 @@ internal object SpeechModel {
 
     private fun lowercaseEnglish(app: Context, word: String): Boolean {
         val model = englishWords ?: TypingModel.asset(app.assets, "en").also { englishWords = it }
-        return model.index(word) >= 0 && (model.capitals?.percent(word) ?: -1) < 0
+        return lowercaseSpeechWord(model, word)
     }
 
     private fun freeEnglish() {
@@ -206,11 +208,33 @@ internal object SpeechModel {
     }
 }
 
+internal fun lowercaseSpeechWord(model: TypingModel, word: String) =
+    model.index(word) >= 0 && (model.capitals?.percent(word) ?: -1) < 0 && model.spellings?.of(word) == null
+
+/** CPU numbering comes from the kernel topology, independent of the current task's allowed mask. */
+internal fun possibleCpus(value: String): Set<Int>? = buildSet {
+    for (part in value.trim().split(',')) {
+        val first = part.substringBefore('-').toIntOrNull() ?: return null
+        val last = part.substringAfter('-', part).toIntOrNull() ?: return null
+        if (first < 0 || last >= Long.SIZE_BITS || first > last) return null
+        addAll(first..last)
+    }
+}
+
+/** A mask is useful only when every CPU is rated and the ratings distinguish faster cores. */
+internal fun fastCoreMask(capacities: Map<Int, Int?>): Long {
+    if (capacities.isEmpty() || capacities.keys.any { it !in 0 until Long.SIZE_BITS }) return 0L
+    val rated = capacities.mapValues { (_, value) -> value?.takeIf { it > 0 } ?: return 0L }
+    val strongest = rated.values.max()
+    val fast = rated.filterValues { it.toLong() * 2 >= strongest }.keys
+    return if (fast.size == rated.size) 0L else fast.fold(0L) { mask, cpu -> mask or (1L shl cpu) }
+}
+
 internal object Whisper {
     init { System.loadLibrary("jarospeech") }
-    external fun load(assets: AssetManager, file: String?): Long
+    external fun load(assets: AssetManager, file: String?, threads: Int, fastCores: Long): Long
     external fun free(handle: Long)
-    external fun decode(handle: Long, small: Boolean, pcm: ShortArray, count: Int, threads: Int,
+    external fun decode(handle: Long, small: Boolean, pcm: ShortArray, count: Int,
                         language: String, translate: Boolean, prompt: String?, job: Long): ByteArray?
     external fun abort(job: Long)
 }

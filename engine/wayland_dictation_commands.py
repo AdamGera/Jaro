@@ -22,6 +22,7 @@ PEER_CREDENTIALS = struct.Struct("3i")
 TRASH_MEETING = "trash-meeting "
 MEETING_COMMAND = "meeting "
 ANNOTATION_COMMAND = "annotation "
+LOGIN_ACTIONS = {"launch-at-login": None, "launch-at-login on": True, "launch-at-login off": False}
 
 
 def address(root):
@@ -50,7 +51,8 @@ def same_user(connection):
     return uid == os.geteuid()
 
 
-async def listen(root, perform, *, trash_meeting=None, meeting_command=None, annotation_command=None, onboarding=None):
+async def listen(root, perform, *, trash_meeting=None, meeting_command=None, annotation_command=None, onboarding=None,
+                 update_check=None, login=None, quit_workspace=None):
     from linux_capture import CaptureError
 
     async def request(reader, writer):
@@ -74,6 +76,12 @@ async def listen(root, perform, *, trash_meeting=None, meeting_command=None, ann
                     result = {"annotation": await annotation_command(json.loads(action.removeprefix(ANNOTATION_COMMAND)))}
                 elif action == "onboarding-reset" and onboarding is not None:
                     result = await onboarding()
+                elif action == "check-for-updates" and update_check is not None:
+                    result = await update_check()
+                elif action in LOGIN_ACTIONS and login is not None:
+                    result = await login(LOGIN_ACTIONS[action])
+                elif action == "quit" and quit_workspace is not None:
+                    result = await quit_workspace()
                 elif action == PRINT_ACTION or action in ACTIONS or action in GNOME_ACTIONS or action in RAW_ACTIONS:
                     if perform is None:
                         raise CaptureError("System dictation is unavailable on this desktop.")
@@ -135,6 +143,21 @@ def dispatch_annotation(root, action, **options):
 
 def dispatch_onboarding(root):
     return request_command(root, "onboarding-reset", timeout=5, limit=2048, purpose="replay dictation setup")
+
+
+def dispatch_update_check(root):
+    return request_command(root, "check-for-updates", timeout=5, limit=2048, purpose="check for updates")
+
+
+def dispatch_login(root, enabled=None):
+    action = "launch-at-login"
+    if enabled is not None:
+        action += " on" if enabled else " off"
+    return request_command(root, action, timeout=5, limit=2048, purpose="access Launch at Login")
+
+
+def dispatch_quit(root):
+    return request_command(root, "quit", timeout=12, limit=2048, purpose="quit")
 
 
 def request_command(root, action, *, timeout, limit, purpose):

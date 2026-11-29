@@ -42,17 +42,16 @@ positional arguments:
   {status,logs,start,quit,restart,window,settings,transforms,vocabulary,launch-at-login,check-for-updates,update-channel,model,transcribe,dictation,sessions,meetings,annotate,capture,mcp,history,setup,onboarding}
     status              Check local engine and desktop status.
     logs                Read local diagnostic logs without opening Jaro.
-    start               Open Jaro if it is closed (macOS).
-    quit                Close the running desktop app (macOS).
-    restart             Reopen the running desktop app at the same path
-                        (macOS).
+    start               Open Jaro if it is closed.
+    quit                Close the running desktop app.
+    restart             Reopen the running desktop app at the same path.
     window              Show or hide the running app's workspace (macOS).
     settings            Read or atomically change running desktop preferences
                         (macOS).
     transforms          Create or check a local transformation configuration.
     vocabulary          Manage the shared dictation vocabulary.
-    launch-at-login     Read or change macOS Launch at Login.
-    check-for-updates   Ask the desktop updater to check now (macOS).
+    launch-at-login     Read or change Launch at Login.
+    check-for-updates   Ask the running desktop updater to check now.
     update-channel      Read or select a configured desktop update channel
                         (macOS).
     model               Check or install Jaro’s pinned local models.

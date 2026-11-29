@@ -1,5 +1,6 @@
 """SQLite session metadata and inference output, with managed audio alongside it."""
 import json
+import logging
 import mimetypes
 import os
 import shutil
@@ -29,6 +30,7 @@ from native_recordings import normalize_meeting_title
 SHUTDOWN_INTERRUPTION = "Processing stopped when Jaro closed."
 LEGACY_SHUTDOWN_INTERRUPTION = "Processing stopped when Jard Soundfolio Local closed."
 RECOVERY_LIMIT = 2
+logger = logging.getLogger(__name__)
 INTERRUPTED_FINALIZATIONS = """FROM meeting_finalization f JOIN sessions s ON s.id=f.session_id
     WHERE s.status='interrupted' AND
     (? OR NOT coalesce(json_extract(s.options,'$.meeting'),json_extract(s.options,'$.sourceSpeakerTurns'),0))"""
@@ -36,6 +38,11 @@ INTERRUPTED_FINALIZATIONS = """FROM meeting_finalization f JOIN sessions s ON s.
 
 def encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def has_speech_evidence(transcript):
+    return ((transcript.get("text") or "").strip() or transcript.get("segments") or transcript.get("words")
+            or transcript.get("activity") or transcript.get("speakerActivity") or transcript.get("echoSuppressedUtterances"))
 
 
 def transcript_from_chunks(chunks, seconds, speakers, interruption=None, *, meeting=False, reconcile=False):
@@ -86,6 +93,8 @@ def transcript_from_chunks(chunks, seconds, speakers, interruption=None, *, meet
                   segments=segments, words=words, speakerActivity=rows if speakers else None)
     if meeting:
         result.update(speakerNames=SOURCE_LABELS, echoSuppressedUtterances=suppressed)
+    elif source_labels := next((chunk["speakerNames"] for chunk in chunks if "speakerNames" in chunk), None):
+        result["speakerNames"] = source_labels
     if interruption:
         result["interruption"] = interruption
     return result
@@ -165,6 +174,8 @@ class SessionStore:
             personal_notes.migrate(db)
             workspace_drafts.migrate(db)
             db.executescript(meeting_retention.SCHEMA)
+            if "silent" not in {row[1] for row in db.execute("PRAGMA table_info(meeting_trash)")}:
+                db.execute("ALTER TABLE meeting_trash ADD COLUMN silent INTEGER NOT NULL DEFAULT 0")
             db.executescript(annotation_retention.SCHEMA)
             db.executescript(annotation_storage.SCHEMA)
             db.execute("INSERT OR IGNORE INTO meeting_audio_policy SELECT * FROM meeting_audio_retention")
@@ -332,6 +343,22 @@ class SessionStore:
             if next_frame is not None:
                 db.execute("UPDATE meeting_finalization SET next_frame=? WHERE session_id=?", (next_frame, key))
 
+    def refine_meeting_speakers(self, key, source):
+        from meeting_speakers import split_single_speaker
+
+        with self.connection() as db:
+            chunks = db.execute("SELECT seconds,payload FROM chunks WHERE session_id=? ORDER BY seconds", (key,)).fetchall()
+        refined = split_single_speaker([json.loads(chunk["payload"]) for chunk in chunks], source)
+        if refined is None:
+            return
+        payloads, labels = refined
+        payloads[0]["speakerNames"] = labels
+        with self.connection(write_lock=True) as db:
+            if db.execute("SELECT 1 FROM sessions WHERE id=? AND status='processing'", (key,)).fetchone():
+                db.executemany("UPDATE chunks SET payload=? WHERE session_id=? AND seconds=?",
+                               ((encode(payload), key, chunk["seconds"])
+                                for payload, chunk in zip(payloads, chunks, strict=True)))
+
     def claim_recording_finalization(self, *, include_meetings=True):
         # Keep the original table name so existing meeting checkpoints remain usable.
         with self.connection() as db:
@@ -390,7 +417,25 @@ class SessionStore:
         turns = [turn for chunk in chunks for turn in chunk["segments"]] if include_turns else []
         return result, sorted(turns, key=lambda turn: turn["start"] or 0) if rolling else turns
 
-    def finish(self, key, error=None, *, closing=False, recovered=False):
+    def finish(self, key, error=None, *, closing=False, recovered=False, archive_silent=False):
+        if archive_silent and error is None and not closing:
+            with self.retention_lock:
+                try:
+                    with self.export_lock:
+                        archived = self._finish(key, error, closing, recovered, archive_silent=True)
+                except (OSError, sqlite3.Error):
+                    logger.warning("Could not prepare a silent meeting for the Trash. The recording stays in Sessions.", exc_info=True)
+                else:
+                    if archived:
+                        try:
+                            self._deliver_meeting_archive(key, meeting_retention.trash_path)
+                        except (OSError, sqlite3.Error):
+                            logger.info("The silent meeting archive is waiting for the Trash.")
+                    return archived
+        self._finish(key, error, closing, recovered)
+        return False
+
+    def _finish(self, key, error, closing, recovered, *, archive_silent=False):
         with self.connection() as db:
             updated = db.execute("""UPDATE sessions SET status=?,error=?,duration=
                        CASE WHEN ? IS NULL THEN processed ELSE coalesce(duration,processed) END
@@ -400,6 +445,7 @@ class SessionStore:
                 return
             row = db.execute("SELECT * FROM sessions WHERE id=?", (key,)).fetchone()
             options = json.loads(row["options"])
+            can_archive = archive_silent and not row["search_text"].strip() and self._can_archive_silent_meeting(db, key, options)
             if not error and (not options.get("meeting") or options.get("sourceSpeakerTurns") or options.get("meetingSpeakerMode") == MIXED_SPEAKERS):
                 db.execute("DELETE FROM meeting_rolling WHERE session_id=?", (key,))
             if not closing:
@@ -409,12 +455,44 @@ class SessionStore:
             result, _ = self._result(db, row, rebuild=True)
             db.execute("UPDATE sessions SET transcript=?,search_text=? WHERE id=?", (encode(result), result["text"], key))
 
+            if can_archive and not has_speech_evidence(result):
+                row = db.execute("SELECT * FROM sessions WHERE id=?", (key,)).fetchone()
+                self._archive_meeting(db, row, silent=True)
+                return True
             if not error:
                 session_notes.initialize(db, key, refinalize=True)
                 if result.get("transcriptSource") == "final":
                     meeting_exports.enqueue(db, key)
                     if result["text"].strip() and meeting_brief.automatic_policy(db)[0]:
                         meeting_brief.enqueue(db, key, refinalize=True, automatic=True)
+            return False
+
+    @staticmethod
+    def _can_archive_silent_meeting(db, key, options):
+        if not options.get("archiveSilentMeeting") or options.get("meetingTitle"):
+            return False
+        kept = db.execute("""SELECT
+            EXISTS(SELECT 1 FROM personal_notes WHERE id=:id) OR
+            EXISTS(SELECT 1 FROM personal_note_drafts WHERE id=:id) OR
+            EXISTS(SELECT 1 FROM workspace_drafts WHERE session=:id) OR
+            EXISTS(SELECT 1 FROM session_images WHERE session_id=:id) OR
+            EXISTS(SELECT 1 FROM notes WHERE id=:id) OR
+            EXISTS(SELECT 1 FROM chat_turns WHERE id=:id) OR
+            EXISTS(SELECT 1 FROM meeting_briefs WHERE id=:id) OR
+            EXISTS(SELECT 1 FROM meeting_exports WHERE id=:id)""", {"id": key}).fetchone()[0]
+        if kept:
+            return False
+        return not any(has_speech_evidence(json.loads(payload)) for (payload,) in db.execute("""
+            SELECT payload FROM meeting_rolling WHERE session_id=:id
+            UNION ALL SELECT payload FROM chunks WHERE session_id=:id""", {"id": key}))
+
+    def silent_meeting_notice(self, key):
+        with self.connection() as db:
+            row = db.execute("SELECT sent FROM meeting_trash WHERE id=? AND silent=1", (key,)).fetchone()
+        if row is None:
+            return None
+        return ("No speech was detected. The meeting moved to Trash." if row["sent"]
+                else "No speech was detected. The meeting archive is waiting to move to Trash.")
 
     def list(self, query, *, meetings_only=False):
         if self.read_only and not self.path.is_file():
@@ -607,6 +685,15 @@ class SessionStore:
                 ORDER BY created DESC,id LIMIT ?""", (prefix + "%", limit))
             return [{**row, "frames": json.loads(row["frames"] or "[]")} for row in rows]
 
+    def require_annotation(self, key):
+        if self.read_only and not self.path.is_file():
+            raise MissingSession(key)
+        with self.connection() as db:
+            source = meeting_retention.readable_source(db)
+            if not db.execute(f"""SELECT 1 FROM {source}
+                WHERE id=? AND json_type(options,'$.annotation')='object'""", (key,)).fetchone():
+                raise MissingSession(key)
+
     def annotation_asset(self, key, kind):
         with self.connection() as db:
             source = meeting_retention.readable_source(db)
@@ -768,7 +855,7 @@ class SessionStore:
             self._archive_meeting(db, row)
             return True
 
-    def _archive_meeting(self, db, row):
+    def _archive_meeting(self, db, row, *, silent=False):
         from saved_meetings import meeting_detail, render_export
 
         key = row["id"]
@@ -784,7 +871,7 @@ class SessionStore:
         meeting_retention.write_snapshot(db, key, archive, self.audio / key,
                                          render_export(detail, "md", use_24_hour=use_24_hour),
                                          render_export(detail, "notes", use_24_hour=use_24_hour))
-        db.execute("INSERT INTO meeting_trash(id) VALUES(?)", (key,))
+        db.execute("INSERT INTO meeting_trash(id,silent) VALUES(?,?)", (key, silent))
         meeting_exports.queue_trash(db, key)
         db.execute("DELETE FROM sessions WHERE id=?", (key,))
 
@@ -825,6 +912,12 @@ class SessionStore:
             except (OSError, sqlite3.Error):
                 return True
             return False
+
+    def trash_annotation(self, key, *, trash=None):
+        with self.retention_lock:
+            self.require_annotation(key)
+            if not annotation_retention.transfer(self, key, trash or annotation_retention.trash_path, manual=True):
+                raise ValueError("Wait for the annotation to finish and save any drafts before moving it to Trash.")
 
     def _delete_session(self, db, key, status, options):
         if status == "processing":

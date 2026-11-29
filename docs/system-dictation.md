@@ -139,7 +139,7 @@ To check meeting audio permissions before recording, open **Settings → Meeting
 
 When a meeting transcript finishes, Jaro’s local writing model creates a short title and brief in the language spoken. In **Overview**, expand **Quick brief** to read, copy, or regenerate the brief. It starts collapsed. The detailed, editable Overview below covers the discussion by topic and links to the transcript through timestamps. Meeting notes and transcript Markdown exports include the short brief.
 
-During a meeting, Jard also gives the recording a provisional title once enough speech has been transcribed. It appears in the recording capsule and is saved with the meeting. Calendar titles retain precedence.
+During a meeting, Jaro gives the recording a provisional title once enough speech has been transcribed. It appears in the recording capsule and is saved with the meeting. On macOS, a connected calendar can match a recording even with reminders off. Jaro prefers calls with a matching invite link, then a single active or soon-to-start event. Ambiguous events are skipped. A title you enter takes precedence over the matched event and the provisional title.
 
 The recording capsule shows elapsed time and a waveform that responds to your microphone and Mac audio. Hover over it or use its disclosure button to reveal **Stop & Save**, **Copy New**, **Copy All**, and **Copy Agent Prompt**. The prompt includes local `jardctl` commands for reading the meeting and catching up as speech is transcribed. The capsule keeps the final duration on screen and brings back the copy actions as soon as the transcript is ready.
 
@@ -173,9 +173,11 @@ To move a finished meeting to the macOS Trash, use its delete button in **Sessio
 
 After **Stop & Save**, the capsule shows transcription and summary progress, then the saved title and duration. **Copy New** copies turns you haven’t copied or pasted through Jard. **Copy All** copies the transcript as Markdown, and **Copy Agent Prompt** copies the local command for the saved meeting. The capsule stays for 15 seconds after transcription finishes and waits for the pointer to leave before closing. You can close it immediately with **×**.
 
-With Paste output, Jard types into Windows App, Microsoft Remote Desktop, and apps based on Chromium 155 or 156 to avoid their clipboard paste issues. If you switch fields before typing finishes, the full dictation is still available through **Paste Last**.
+With Paste output, Jard types into Windows App, Microsoft Remote Desktop, and apps based on Chromium 155 or 156 to avoid their clipboard paste issues. For Microsoft’s remote desktop clients, Jard gives the remote field 50 ms to settle before sending the first key. If you switch fields before typing finishes, the full dictation is still available through **Paste Last**.
 
 If macOS enables Secure Event Input, Jard finishes any active dictation and keeps the text for recovery. The annotation chord can still start a screen capture. Paste shortcuts show feedback until you return to an editable field with secure input off.
+
+If macOS repeatedly rejects the keyboard listener, Jard increases the retry interval from five seconds to at most one minute. It resumes the normal interval once the listener recovers.
 
 Open a saved screen recording in **Sessions** and scroll down in **Overview** to its images and playback controls. Play the video, jump to a moment from the contact sheet, or use **Save video…** to save a copy as an MP4. You can also export the sheet and timestamped strokes. These controls remain available if narration transcription is interrupted.
 

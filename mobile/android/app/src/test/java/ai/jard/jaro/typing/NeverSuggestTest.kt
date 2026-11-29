@@ -481,7 +481,7 @@ class NeverSuggestTest {
         assertFalse(PersonalWords.applies("es_ES", "en") || PersonalWords.applies("nn_NO", "nb"))
         // Without your words nothing of this applies.
         val plain = word()
-        assertEquals("zorbiz github ", plain.typed(g, "zorbiz github "))
+        assertEquals("zorbiz GitHub ", plain.typed(g, "zorbiz github "))
     }
 
     // iOS FullKeyboardEngineTests.testTheLikelyNextLetterClaimsAFewPointsOfItsNeighbour: within 5 dp of
@@ -725,5 +725,31 @@ class NeverSuggestTest {
         assertEquals("Haus", de.swiped("haus", "das"))
         assertEquals("leben", de.swiped("leben", "zu"))
         assertEquals("Leben", de.swiped("leben", "das"))
+    }
+
+    @Test fun englishTypingRecognizesNewWordsAndTheirSpellings() {
+        val word = word()
+        assertEquals("use ChatGPT and an iPhone ", word.typed(layout("en"), "use chatgpt and an iphone "))
+        for ((lower, spelling) in listOf("chatgpt" to "ChatGPT", "openai" to "OpenAI", "iphone" to "iPhone")) {
+            assertEquals(lower, swipeReader("en").read(lower, swipeGrid("en")).first())
+            assertEquals(spelling, word.swiped(lower, null))
+        }
+        word.decoder.personal = PersonalWords(word.decoder.model, listOf("Openai"), emptyMap())
+        assertEquals("let Openai ", word.typed(layout("en"), "let openai "))
+        assertEquals("Openai", word.swiped("Openai", null))
+    }
+
+    @Test fun preferredSpellingSurvivesAutomaticShiftAndSpatialCorrection() {
+        val w = word()
+        w.reset("")
+        w.type("Chatgpt")
+        assertEquals("ChatGPT", w.replacement())
+        w.reset("")
+        w.type("Iphonr", "iphone")
+        assertEquals("iPhone", w.replacement())
+        w.addsCapitals = false
+        w.reset("")
+        w.type("Iphonr", "iphone")
+        assertEquals("Iphone", w.replacement())
     }
 }

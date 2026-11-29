@@ -5,14 +5,16 @@ from starlette.concurrency import run_in_threadpool
 
 from portable_capture import CaptureError
 from portable_dictation import HISTORY_ERRORS
-from windows_dictation import stop_process, windows_shortcut_parts
+from windows_dictation import CAPS_LOCK, stop_process, windows_shortcut_parts
 
 
 DEFAULT_SHORTCUT = "Ctrl+Alt+Shift+F10"
 
 
 def binding_parts(value):
-    label, chord = windows_shortcut_parts(value)
+    label, chord = windows_shortcut_parts(value, mouse_buttons=False)
+    if chord == CAPS_LOCK:
+        raise CaptureError("Choose a chord or a function key for Annotate.")
     if not chord or chord[0] == str(0x7B):  # F12 is reserved for the debugger.
         raise CaptureError("Choose a chord other than Left Alt or F12 for Annotate.")
     return label, chord

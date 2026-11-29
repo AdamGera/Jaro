@@ -83,6 +83,16 @@ struct AcknowledgementsView: View {
             """
         ),
         Entry(
+            title: "Leipzig Corpora Collection",
+            body: """
+            The English typing model adds spellings and word counts derived from the 2023–2025 \
+            English news downloads of the Leipzig Corpora Collection, Leipzig University and the \
+            Saxon Academy of Sciences and Humanities in Leipzig (D. Goldhahn, T. Eckart, and \
+            U. Quasthoff, LREC 2012; wortschatz-leipzig.de/en/download). These downloads are \
+            licensed under Creative Commons Attribution 4.0 (creativecommons.org/licenses/by/4.0).
+            """
+        ),
+        Entry(
             title: "List of Dirty, Naughty, Obscene, and Otherwise Bad Words",
             body: """
             The keyboard's suggestion filter uses the List of Dirty, Naughty, Obscene, and \

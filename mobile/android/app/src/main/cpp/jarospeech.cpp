@@ -3,20 +3,93 @@
 #ifndef NDEBUG
 #include <android/log.h>
 #endif
+#include <ggml-cpu.h>
+#include <sched.h>
 #include <whisper.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
+namespace {
+// Threads created during a keyboard touch can inherit a narrower mask than the app is allowed.
+// Ask for the fast cores directly, read back what the kernel granted, and restore the caller.
+class DecodeAffinity {
+public:
+    DecodeAffinity(uint64_t fastCores, int threads) {
+        if (sched_getaffinity(0, sizeof(original), &original) != 0) return;
+        available = original;
+        if (!fastCores) return;
+        cpu_set_t wanted;
+        CPU_ZERO(&wanted);
+        for (int cpu = 0; cpu < 64; ++cpu) {
+            if ((fastCores >> cpu) & 1) CPU_SET(cpu, &wanted);
+        }
+        if (CPU_COUNT(&wanted) < threads || CPU_EQUAL(&original, &wanted)) return;
+        changed = sched_setaffinity(0, sizeof(wanted), &wanted) == 0;
+        if (changed && (sched_getaffinity(0, sizeof(available), &available) != 0 ||
+                        !CPU_EQUAL(&available, &wanted))) {
+            // A cpuset can silently grant only some requested CPUs. Build the unpinned pool on
+            // the restored caller mask, with one worker per available CPU at most.
+            restore();
+            if (sched_getaffinity(0, sizeof(available), &available) != 0) available = original;
+        }
+    }
+
+    ~DecodeAffinity() { restore(); }
+    DecodeAffinity(const DecodeAffinity &) = delete;
+    DecodeAffinity &operator=(const DecodeAffinity &) = delete;
+
+    cpu_set_t available{};
+
+private:
+    void restore() {
+        if (changed) changed = sched_setaffinity(0, sizeof(original), &original) != 0;
+    }
+    cpu_set_t original{};
+    bool changed = false;
+};
+
+struct WhisperModel {
+    WhisperModel(whisper_context *ctx, int threads, uint64_t cores)
+        : context(ctx, whisper_free), threadLimit(threads), fastCores(cores) {}
+
+    std::unique_ptr<whisper_context, decltype(&whisper_free)> context;
+    const int threadLimit;
+    const uint64_t fastCores;
+    std::unique_ptr<ggml_threadpool, decltype(&ggml_threadpool_free)> pool{nullptr, ggml_threadpool_free};
+    cpu_set_t poolCores{};
+    int poolThreads = 0;
+
+    int preparePool(const cpu_set_t &cores) {
+        const int available = CPU_COUNT(&cores);
+        const int threads = available > 0 ? std::min(threadLimit, available) : threadLimit;
+        if (pool && threads == poolThreads && CPU_EQUAL(&cores, &poolCores)) return threads;
+        pool.reset();
+        auto params = ggml_threadpool_params_default(threads);
+        // Workers inherit the caller's current mask and sleep until a graph needs them.
+        params.paused = true;
+        pool.reset(ggml_threadpool_new(&params));
+#ifndef NDEBUG
+        if (pool) __android_log_print(ANDROID_LOG_DEBUG, "JaroSpeech", "Whisper pool: %d threads on %d CPUs",
+                                      threads, available);
+#endif
+        poolCores = cores;
+        poolThreads = threads;
+        return threads;
+    }
+};
+} // namespace
+
 // The model stays loaded between dictations (SpeechModel.kt owns it and frees it when idle), so a
 // dictation pays only for its own audio. Load, decode and free are called under one lock.
 extern "C" JNIEXPORT jlong JNICALL
-Java_ai_jard_jaro_speech_Whisper_load(JNIEnv *env, jobject, jobject assets, jstring file) {
+Java_ai_jard_jaro_speech_Whisper_load(JNIEnv *env, jobject, jobject assets, jstring file, jint threads, jlong fastCores) {
 #ifdef NDEBUG
     // whisper.cpp also installs this callback for ggml. Set it before either engine starts.
     static const bool quiet = [] {
@@ -47,12 +120,16 @@ Java_ai_jard_jaro_speech_Whisper_load(JNIEnv *env, jobject, jobject assets, jstr
 #ifndef NDEBUG
     __android_log_print(ANDROID_LOG_DEBUG, "JaroSpeech", "%s model %s", file ? "small" : "tiny", ctx ? "loaded" : "failed");
 #endif
-    return reinterpret_cast<jlong>(ctx);
+    if (!ctx) return 0;
+    auto model = std::make_unique<WhisperModel>(ctx, std::clamp<int>(threads, 1, 4), static_cast<uint64_t>(fastCores));
+    const DecodeAffinity affinity(model->fastCores, model->threadLimit);
+    model->preparePool(affinity.available);
+    return reinterpret_cast<jlong>(model.release());
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_ai_jard_jaro_speech_Whisper_free(JNIEnv *, jobject, jlong ctx) {
-    whisper_free(reinterpret_cast<whisper_context *>(ctx));
+    delete reinterpret_cast<WhisperModel *>(ctx);
 #ifndef NDEBUG
     __android_log_print(ANDROID_LOG_DEBUG, "JaroSpeech", "model freed");
 #endif
@@ -68,10 +145,11 @@ Java_ai_jard_jaro_speech_Whisper_abort(JNIEnv *, jobject, jlong job) { abandoned
 
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_ai_jard_jaro_speech_Whisper_decode(JNIEnv *env, jobject, jlong handle, jboolean small, jshortArray samples,
-                                         jint count, jint threads, jstring language, jboolean translate, jstring prompt,
+                                         jint count, jstring language, jboolean translate, jstring prompt,
                                          jlong job) {
-    auto ctx = reinterpret_cast<whisper_context *>(handle);
-    if (!ctx || count < 1 || count > env->GetArrayLength(samples)) return nullptr;
+    auto model = reinterpret_cast<WhisperModel *>(handle);
+    if (!model || count < 1 || count > env->GetArrayLength(samples)) return nullptr;
+    auto ctx = model->context.get();
     std::vector<float> pcm(count);
     jshort page[2048];
     for (int i = 0; i < count; i += 2048) {
@@ -81,7 +159,6 @@ Java_ai_jard_jaro_speech_Whisper_decode(JNIEnv *env, jobject, jlong handle, jboo
         for (int j = 0; j < n; ++j) pcm[i + j] = page[j] / 32768.0f;
     }
     auto params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
-    params.n_threads = std::clamp<int>(threads, 1, 4);
     const char *code = env->GetStringUTFChars(language, nullptr);
     if (!code) return nullptr;
     std::string lang(code);
@@ -130,10 +207,14 @@ Java_ai_jard_jaro_speech_Whisper_decode(JNIEnv *env, jobject, jlong handle, jboo
     // still reads, so a short dictation after a long one could come out differently (even in another language).
     std::unique_ptr<whisper_state, decltype(&whisper_free_state)> state(whisper_init_state(ctx), whisper_free_state);
     if (!state) return nullptr;
+    const DecodeAffinity affinity(model->fastCores, model->threadLimit);
+    params.n_threads = model->preparePool(affinity.available);
+    if (model->pool) whisper_state_set_threadpool(state.get(), model->pool.get());
 #ifndef NDEBUG
     const auto started = std::chrono::steady_clock::now();
 #endif
     const int status = whisper_full_with_state(ctx, state.get(), params, pcm.data(), count);
+    if (model->pool) ggml_threadpool_pause(model->pool.get());
 #ifndef NDEBUG
     // Diagnostics identify the engine and task only; no audio or recognized text is logged.
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();

@@ -1,11 +1,12 @@
 import { useInterfaceLanguage } from "@/interface-language"
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
-import { AlertDialog, Dialog, Tooltip } from "radix-ui"
-import { ArrowLeft, ChevronDown, FileAudio2, House, Mic, PanelLeft, Search, Settings, Trash2, UsersRound } from "lucide-react"
+import { AlertDialog, Dialog, DropdownMenu, Tooltip } from "radix-ui"
+import { ArrowLeft, ChevronDown, Ellipsis, FileAudio2, House, Mic, PanelLeft, Search, Settings, Trash2, UsersRound } from "lucide-react"
 import type { DesktopBridge, WindowNavigation } from "@/desktop"
+import { canRevealPortableAnnotation, copySavedAnnotation, revealSavedAnnotation } from "@/desktop-annotation"
 import { readSession, type SavedSession } from "@/audio"
 import { useSessionList, type SessionSummary } from "@/session-list"
-import { readWorkspacePreference, writeWorkspacePreference } from "@/workspace-drafts"
+import { flushWorkspaceDrafts, hasSessionDrafts, readWorkspacePreference, writeWorkspacePreference } from "@/workspace-drafts"
 import { SessionSearch } from "./session-search"
 import { MeetingsWorkspace, type MeetingWorkspaceOptions, type PortableMeetingControls } from "./meetings-workspace"
 import { PortableCallBar, type PortableCallBarProps } from "./portable-call-controls"
@@ -57,6 +58,41 @@ function scrollWorkspace(event: KeyboardEvent, frame: HTMLElement, pointer: [num
   else pane.scrollTop += (event.key === "PageDown" ? 1 : -1) * Math.round(pane.clientHeight * 0.9)
 }
 
+function AnnotationRowActions({ name, disabled, pending, native, onCopy, onReveal, onTrash }: {
+  name: string; disabled: boolean; pending: boolean; native: boolean
+  onCopy: () => void; onReveal: () => void; onTrash: (trigger: HTMLButtonElement) => void
+}) {
+  const { t } = useInterfaceLanguage()
+  const trigger = useRef<HTMLButtonElement>(null)
+  const confirming = useRef(false)
+  return <DropdownMenu.Root>
+    <DropdownMenu.Trigger asChild>
+      <button ref={trigger} type="button" className="sidebar-delete"
+        aria-label={t("Actions for {name}", { name })} disabled={disabled}>
+        <Ellipsis aria-hidden="true" />
+      </button>
+    </DropdownMenu.Trigger>
+    <DropdownMenu.Portal>
+      <DropdownMenu.Content align="end" className="annotation-row-menu" sideOffset={5}
+        onCloseAutoFocus={event => {
+          if (confirming.current) event.preventDefault()
+          confirming.current = false
+        }}>
+        <DropdownMenu.Item disabled={pending} onSelect={onCopy}>{t("Copy for Agent")}</DropdownMenu.Item>
+        {(native || canRevealPortableAnnotation) && <DropdownMenu.Item disabled={pending} onSelect={onReveal}>
+          {t(native ? "Show in Finder" : "Show in folder")}
+        </DropdownMenu.Item>}
+        <DropdownMenu.Separator />
+        <DropdownMenu.Item disabled={pending} onSelect={() => {
+          if (!trigger.current) return
+          confirming.current = true
+          onTrash(trigger.current)
+        }}>{t("Move to Trash…")}</DropdownMenu.Item>
+      </DropdownMenu.Content>
+    </DropdownMenu.Portal>
+  </DropdownMenu.Root>
+}
+
 type Props = {
   busy: boolean
   currentId?: string
@@ -64,6 +100,7 @@ type Props = {
   onHome: () => void
   onSelect: (session: SavedSession) => void
   onDelete: (id: string) => void
+  onSaveNotesBeforeArchive: () => Promise<boolean>
   settings?: Partial<Record<Exclude<SettingsPage, "dictation">, ReactNode>> & { dictation?: (visible: boolean, outputRequest?: string) => ReactNode }
   native?: DesktopBridge
   meetingOptions?: MeetingWorkspaceOptions
@@ -77,7 +114,7 @@ type Props = {
   children: ReactNode
 }
 
-export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSelect, onDelete, settings, native, meetingOptions, portableMeeting, callBar, dictation, update, openUpdateSettings, onUpdateSettingsOpened, installedVersion, children }: Props) {
+export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSelect, onDelete, onSaveNotesBeforeArchive, settings, native, meetingOptions, portableMeeting, callBar, dictation, update, openUpdateSettings, onUpdateSettingsOpened, installedVersion, children }: Props) {
   const { t } = useInterfaceLanguage()
   const [compact, setCompact] = useState(() => matchMedia(compactWindow).matches)
   const [pinned, setPinned] = useState(() => readWorkspacePreference("jard.sidebar") !== "collapsed")
@@ -90,7 +127,7 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
   const [settingsPage, setSettingsPage] = useState("general")
   const [windowNavigation, setWindowNavigation] = useState<WindowNavigation>()
   const [dictationNavigationId, setDictationNavigationId] = useState<string>()
-  const [settingsFromDictation, setSettingsFromDictation] = useState(false)
+  const [settingsFrom, setSettingsFrom] = useState<"dictation" | "meetings">()
   const [outputRequest, setOutputRequest] = useState<string>()
   const paneTitle = useRef<HTMLHeadingElement>(null)
   const settingsScope = useRef<HTMLDivElement>(null)
@@ -98,7 +135,8 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
   const dictationButton = useRef<HTMLButtonElement>(null)
   const meetingsButton = useRef<HTMLButtonElement>(null)
   const [selectionError, setSelectionError] = useState("")
-  const [deletionNotice, setDeletionNotice] = useState("")
+  const [actionNotice, setActionNotice] = useState("")
+  const [annotationPending, setAnnotationPending] = useState(false)
   const [deleting, setDeleting] = useState<SessionSummary | null>(null)
   const [deletePending, setDeletePending] = useState(false)
   const [deleteError, setDeleteError] = useState("")
@@ -158,7 +196,7 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
     request.current?.abort()
     setSelectionError("")
     setOverlay(false)
-    setSettingsFromDictation(false)
+    setSettingsFrom(undefined)
     setOutputRequest(undefined)
     setPane(next)
   }, [setSelectionError, setOverlay, setPane])
@@ -289,18 +327,48 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
     setDeleteError("")
     setDeleting(row)
   }
+  async function annotationAction(id: string, action: "copy" | "reveal") {
+    if (busy || annotationPending) return
+    setAnnotationPending(true)
+    setSelectionError("")
+    setActionNotice("")
+    try {
+      if (action === "copy") {
+        const { includedImage } = await copySavedAnnotation(id, native)
+        setActionNotice(t(includedImage ? "Copied context and contact sheet for rich-text paste." : "Copied annotation context."))
+      } else {
+        await revealSavedAnnotation(id, native)
+      }
+    } catch (error) {
+      setSelectionError(error instanceof Error ? error.message : t("Could not open the annotation."))
+    } finally {
+      setAnnotationPending(false)
+    }
+  }
   async function remove() {
-    if (!deleting || deletePending) return
+    if (!deleting || deletePending || busy) return
     setDeletePending(true)
     try {
-      const response = await fetch("/api/sessions/" + deleting.id, { method: "DELETE" })
-      if (!response.ok && response.status !== 404) throw new Error((await response.json()).detail)
+      if (deleting.annotation) {
+        const saved = deleting.id !== currentId || await onSaveNotesBeforeArchive()
+        if (!saved || hasSessionDrafts(deleting.id)) {
+          throw new Error(t("Save the annotation’s draft notes and Overview before moving it to Trash."))
+        }
+        await flushWorkspaceDrafts()
+      }
+      const response = await fetch("/api/sessions/" + deleting.id + (deleting.annotation ? "/annotation" : ""), { method: "DELETE" })
+      if (!response.ok && response.status !== 404) {
+        const body = await response.json().catch(() => null)
+        throw new Error(typeof body?.detail === "string" ? body.detail : t("Could not delete session."))
+      }
       setSelectionError("")
-      setDeletionNotice(response.status === 202 ? t("Meeting archived. Jaro will retry moving it to the Trash.") : "")
+      setActionNotice(response.status === 202 ? t("Meeting archived. Jaro will retry moving it to the Trash.")
+        : deleting.annotation ? t("Annotation moved to Trash.") : "")
       onDelete(deleting.id)
       deleteButton.current = null
       setDeleting(null)
       if (deleting.meeting) window.dispatchEvent(new Event("jard-meeting-retention"))
+      else if (deleting.annotation) window.dispatchEvent(new Event("jard-annotation-retention"))
       else list.refresh()
     } catch (error) {
       setDeleteError(error instanceof Error ? error.message : "Could not delete session.")
@@ -363,11 +431,15 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
           {row.meeting ? <UsersRound aria-label="Meeting" /> : <FileAudio2 aria-hidden="true" />}<span dir="auto">{row.name}</span>
           {row.status !== "complete" && <small>{row.status === "processing" ? t("Processing") : t("Interrupted")}</small>}
         </button>
-        <button className="sidebar-delete" aria-label={"Delete " + row.name} title="Delete session"
+        {row.annotation ? <AnnotationRowActions name={row.name} native={!!native} pending={annotationPending}
+          disabled={busy || row.status === "processing" || !!row.finalizationPending}
+          onCopy={() => void annotationAction(row.id, "copy")} onReveal={() => void annotationAction(row.id, "reveal")}
+          onTrash={trigger => confirmTrash(row, trigger)} />
+          : <button className="sidebar-delete" aria-label={"Delete " + row.name} title="Delete session"
           disabled={busy || row.status === "processing" || row.finalizationPending}
           onClick={event => confirmTrash(row, event.currentTarget)}>
           <Trash2 aria-hidden="true" />
-        </button>
+        </button>}
       </div>)}
     </div>
     {(settings || update) && <div className="sidebar-footer">
@@ -406,8 +478,8 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
     {callBar && <PortableCallBar {...callBar} onView={call => { openPane(undefined); callBar.onView(call) }} />}
     {pane && <main className="workspace-settings" data-pane={pane}>
       <button type="button" className="settings-back" onClick={() => {
-        if (pane === "settings" && settingsFromDictation) {
-          openPane("dictation")
+        if (pane === "settings" && settingsFrom) {
+          openPane(settingsFrom)
           return
         }
         setPane(undefined)
@@ -424,14 +496,14 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
       </div>
       {pane === "dictation" && dictation?.(() => {
         setSettingsPage("dictation")
-        setSettingsFromDictation(true)
+        setSettingsFrom("dictation")
         setPane("settings")
       }, dictationNavigationId)}
       {pane === "meetings" && (meetingOptions || portableMeeting) &&
-        <MeetingsWorkspace native={native} options={meetingOptions} portable={portableMeeting}
+        <MeetingsWorkspace native={native} options={meetingOptions} portable={portableMeeting} calls={callBar?.calls}
           onShowLive={() => { portableMeeting?.showLive(); openPane(undefined) }}
         busy={busy} currentId={currentId} query={meetingQuery} onQuery={setMeetingQuery} onOpen={id => void select(id)}
-        onTrash={confirmTrash} onSettings={() => { setSettingsPage("meetings"); openPane("settings") }} />}
+        onTrash={confirmTrash} onSettings={() => { setSettingsPage("meetings"); openPane("settings"); setSettingsFrom("meetings") }} />}
       {pane === "settings" && settings && <Tabs value={settingsPage} onValueChange={setSettingsPage} className="workspace-settings-tabs">
         <TabsList variant="line" aria-label={t("Settings")}>
           {visibleSettings.map(({ id, label }) => <TabsTrigger key={id} value={id}>{t(label)}</TabsTrigger>)}
@@ -450,8 +522,8 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
     </main>}
     {selectionError && <div className="navigation-error" role="alert">{selectionError}
       <button onClick={() => setSelectionError("")}>Dismiss</button></div>}
-    {!selectionError && deletionNotice && <div className="navigation-error" role="status">{deletionNotice}
-      <button onClick={() => setDeletionNotice("")}>{t("Dismiss")}</button></div>}
+    {!selectionError && actionNotice && <div className="navigation-error" role="status">{actionNotice}
+      <button onClick={() => setActionNotice("")}>{t("Dismiss")}</button></div>}
     <SessionSearch open={searchOpen && !busy} onOpenChange={open => {
       setSearchOpen(open)
       if (!open) requestAnimationFrame(() => searchButton.current?.focus())
@@ -466,15 +538,18 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
             const next = trigger?.isConnected ? trigger : overlayToggleButton.current ?? toggleButton.current
             next?.focus()
           }}>
-          <AlertDialog.Title>{deleting?.meeting ? t("Move “{name}” to Trash?", { name: deleting.name }) : `Delete “${deleting?.name}”?`}</AlertDialog.Title>
-          <AlertDialog.Description>{deleting?.meeting
+          <AlertDialog.Title>{deleting?.meeting || deleting?.annotation
+            ? t("Move “{name}” to Trash?", { name: deleting.name }) : `Delete “${deleting?.name}”?`}</AlertDialog.Title>
+          <AlertDialog.Description>{deleting?.annotation
+            ? t("Jaro moves the recording, narration, images, and notes to Trash as an annotation archive.")
+            : deleting?.meeting
             ? t("Jaro moves the meeting and any unchanged automatic Markdown exports to the Trash. Edited exports and manually saved copies stay where they are.")
             : "This permanently removes the recording, transcript, overviews, speaker data, and chat."}</AlertDialog.Description>
           {deleteError && <p role="alert">{deleteError}</p>}
           <div className="note-language-actions">
             <AlertDialog.Cancel asChild><Button variant="ghost" size="sm" disabled={deletePending}>{t("Cancel")}</Button></AlertDialog.Cancel>
-            <Button variant="destructive" size="sm" disabled={deletePending} onClick={() => void remove()}>
-              {deleting?.meeting ? t("Move to Trash") : "Delete permanently"}
+            <Button variant="destructive" size="sm" disabled={busy || deletePending} onClick={() => void remove()}>
+              {deleting?.meeting || deleting?.annotation ? t("Move to Trash") : "Delete permanently"}
             </Button>
           </div>
         </AlertDialog.Content>

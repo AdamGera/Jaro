@@ -57,8 +57,8 @@ class X11AnnotationBinding:
                     connection = display.Display()
                     mapping = connection.get_modifier_mapping()
                     locks = lock_masks(connection, mapping)
-                    key, modifiers = resolve_shortcut(connection, assigned, mapping, locks)
-                    binding = X11Dictation.grab(connection, key, modifiers, locks)
+                    trigger, modifiers = resolve_shortcut(connection, assigned, mapping, locks)
+                    binding = X11Dictation.grab(connection, trigger, modifiers, locks)
                     if not binding:
                         raise CaptureError(f"{assigned} is already in use.")
                 if store:
@@ -81,13 +81,14 @@ class X11AnnotationBinding:
                         connection.close()
 
     async def monitor(self, connection, binding):
-        key, masks = binding
+        trigger, masks = binding
+        kind, key = trigger
         held = False
         try:
             while True:
                 while connection.pending_events():
                     event = connection.next_event()
-                    if event.type == X.KeyPress and event.detail == key and (event.state & 0xff) in masks:
+                    if event.type == kind and event.detail == key and (event.state & 0xff) in masks:
                         held = True
                 if held:
                     bitmap = connection.query_keymap()

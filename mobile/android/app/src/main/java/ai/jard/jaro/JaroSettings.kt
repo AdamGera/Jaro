@@ -101,6 +101,7 @@ internal fun JaroSettings(setup: Setup, speech: SpeechPreferences, typing: Typin
     val formatLists = remember(revision) { speech.formatLists }
     val spokenPunctuation = remember(revision) { speech.spokenPunctuation }
     var quickDictation by remember { mutableStateOf(QuickDictation.enabled(context)) }
+    var speechRequests by remember { mutableStateOf(SpeechRequests.enabled(context)) }
     val customVocabulary = remember(revision) { speech.customVocabulary }
     var vocabularyDraft by remember { mutableStateOf(speech.vocabularyTerms.joinToString("\n")) }
     LaunchedEffect(page) { if (page == Page.Dictation) vocabularyDraft = speech.vocabularyTerms.joinToString("\n") }
@@ -111,6 +112,9 @@ internal fun JaroSettings(setup: Setup, speech: SpeechPreferences, typing: Typin
     val emojiSuggestions = remember(revision) { typing.emojiSuggestions }
     val keyboardTools = remember(revision) { typing.keyboardTools }
     val smartQuotes = remember(revision) { typing.smartQuotes }
+    val marksKeepSpace = remember(revision) { typing.marksKeepSpace }
+    val closingQuoteTakesSpace = remember(revision) { typing.closingQuoteTakesSpace }
+    val passwordManagerSuggestions = remember(revision) { typing.passwordManagerSuggestions }
     val volumeInMenu = remember(revision) { typing.volumeInMenu }
     // A hidden field or leaving Labs shows the saved line again, never an unsaved draft.
     LaunchedEffect(page, signature) { if (page != Page.Labs || !signature) signatureDraft = speech.signatureText }
@@ -123,6 +127,8 @@ internal fun JaroSettings(setup: Setup, speech: SpeechPreferences, typing: Typin
     val haptics = remember(revision) { typing.haptics }
     val letterSymbols = remember(revision) { typing.letterSymbols }
     val numberRow = remember(revision) { typing.numberRow }
+    val compactGerman = remember(revision) { typing.compactGerman }
+    val learnWords = remember(revision) { typing.learnWords }
     val localCurrency = remember(revision) { typing.localCurrency }
     var copied by remember(transcript) { mutableStateOf(false) }
     fun open(next: Page) {
@@ -312,6 +318,8 @@ internal fun JaroSettings(setup: Setup, speech: SpeechPreferences, typing: Typin
                             Spacer(Modifier.width(8.dp)); Label(stringResource(R.string.settings_privacy_line), weight = FontWeight.Medium)
                         }
                         Label(stringResource(R.string.settings_privacy_detail), muted = true, size = 14, lines = Int.MAX_VALUE)
+                        Label(stringResource(R.string.settings_privacy_learn_words), muted = true, size = 14, lines = Int.MAX_VALUE)
+                        Label(stringResource(R.string.settings_privacy_speech_requests), muted = true, size = 14, lines = Int.MAX_VALUE)
                         Card {
                             Entry(stringResource(R.string.settings_privacy_policy), action = { open(Page.Policy) })
                             Rule(); Entry(stringResource(R.string.settings_licences), action = { open(Page.Licences) })
@@ -341,6 +349,12 @@ internal fun JaroSettings(setup: Setup, speech: SpeechPreferences, typing: Typin
                                     quickDictation) {
                                     QuickDictation.setEnabled(context, it)
                                     quickDictation = QuickDictation.enabled(context)
+                                }
+                                Rule()
+                                Toggle(stringResource(R.string.speech_requests), stringResource(R.string.speech_requests_detail),
+                                    speechRequests) {
+                                    SpeechRequests.setEnabled(context, it)
+                                    speechRequests = SpeechRequests.enabled(context)
                                 }
                                 Rule()
                                 Toggle(stringResource(R.string.signature), stringResource(R.string.signature_detail),
@@ -376,6 +390,14 @@ internal fun JaroSettings(setup: Setup, speech: SpeechPreferences, typing: Typin
                                 Toggle(stringResource(R.string.number_row), stringResource(R.string.number_row_detail),
                                     numberRow) { typing.numberRow = it }
                                 Rule()
+                                Toggle(stringResource(R.string.compact_german), stringResource(R.string.compact_german_detail),
+                                    compactGerman) { typing.compactGerman = it }
+                                Rule()
+                                Toggle(stringResource(R.string.learn_words), stringResource(R.string.learn_words_detail),
+                                    learnWords) { typing.learnWords = it }
+                                Rule()
+                                DeleteWordsSettings(typing, revision)
+                                Rule()
                                 Toggle(stringResource(R.string.local_currency), stringResource(R.string.local_currency_detail),
                                     localCurrency) { typing.localCurrency = it }
                                 Rule()
@@ -387,6 +409,15 @@ internal fun JaroSettings(setup: Setup, speech: SpeechPreferences, typing: Typin
                                 Rule()
                                 Toggle(stringResource(R.string.smart_quotes), stringResource(R.string.smart_quotes_detail),
                                     smartQuotes) { typing.smartQuotes = it }
+                                Rule()
+                                Toggle(stringResource(R.string.marks_keep_space), stringResource(R.string.marks_keep_space_detail),
+                                    marksKeepSpace) { typing.marksKeepSpace = it }
+                                Rule()
+                                Toggle(stringResource(R.string.closing_quote_takes_space), stringResource(R.string.closing_quote_takes_space_detail),
+                                    closingQuoteTakesSpace) { typing.closingQuoteTakesSpace = it }
+                                Rule()
+                                Toggle(stringResource(R.string.password_manager_suggestions), stringResource(R.string.password_manager_suggestions_detail),
+                                    passwordManagerSuggestions) { typing.passwordManagerSuggestions = it }
                                 Rule()
                                 Toggle(stringResource(R.string.volume_in_menu), stringResource(R.string.volume_in_menu_detail),
                                     volumeInMenu) { typing.volumeInMenu = it }

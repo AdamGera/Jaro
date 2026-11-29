@@ -156,8 +156,7 @@ extension FullKeyboardEngine {
         )
     }
 
-    /// A reading as it's typed: all capitals with caps lock, a capital first letter with
-    /// `capital`, else a name the dictionary only knows capitalised ("monday" -> "Monday").
+    /// Case a swipe using caps lock, the model's spelling, or the dictionary's capitalization.
     /// One of your own words with a capital that is also a common word (a Contacts name such
     /// as "Bell" or "Will") is written as the sentence needs it, as Apple's keyboard swipes
     /// "the bell rang" beside a contact Kate Bell (`AutocorrectEngine.withoutStrayCapital`).
@@ -166,10 +165,14 @@ extension FullKeyboardEngine {
     func swipeCased(_ word: String, capital: Bool) -> String {
         if shift.state == .locked { return word.uppercased() }
         guard let first = word.first else { return word }
+        // An explicit Shift press has priority. Automatic sentence capitalization still
+        // lets the model write its preferred form, including a lowercase initial in "iPhone".
+        if capital && (shift.isUserShift || !autoCapitalizes) { return first.uppercased() + word.dropFirst() }
+        if !autoCapitalizes && autocorrect.isOwnSpelling(word) { return word }
+        if let spelling = autocorrect.modelSpelling(of: word),
+           autoCapitalizes || autocorrect.isOwnSpelling(spelling) { return spelling }
         if capital { return first.uppercased() + word.dropFirst() }
-        if !autoCapitalizes {
-            return autocorrect.isOwnSpelling(word) ? word : word.lowercased()
-        }
+        if !autoCapitalizes { return word.lowercased() }
         if swipeReadsAsName(word) { return first.uppercased() + word.dropFirst() }
         return autocorrect.withoutStrayCapital(word, typed: "")
     }

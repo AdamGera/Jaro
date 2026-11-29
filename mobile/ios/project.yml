@@ -181,4 +181,5 @@ targets:
         CODE_SIGN_STYLE: Automatic
         GENERATE_INFOPLIST_FILE: YES
         PRODUCT_BUNDLE_IDENTIFIER: ai.jard.jaro.ios.tests
+        PRODUCT_NAME: $(TARGET_NAME)
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/Jaro.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Jaro

@@ -82,6 +82,7 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
 @property(nonatomic) NSTimeInterval recordingResultAt;
 @property(nonatomic) NSSize recordingResultOrigin;
 @property(nonatomic) BOOL recordingHoverHeld, recordingPinned, waitingForCaptureEnd;
+@property(nonatomic, copy) JardDictationReply deferredStop;
 @property(nonatomic) BOOL recordingControlsRevealed;
 @property(nonatomic) double recordingRMS;
 @property(nonatomic) NSTimeInterval recordingLevelAt;
@@ -188,7 +189,8 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
 - (BOOL)canPaste { return !self.closed && (self.recording || self.hasNewExcerpt); }
 
 - (NSDictionary *)status {
-    return @{@"phase": self.phase, @"detection": @(self.detection), @"busy": @(self.busy), @"seconds": @(self.seconds),
+    return @{@"phase": self.waitingForCaptureEnd ? @"stopping" : self.phase,
+        @"detection": @(self.detection), @"busy": @(self.busy), @"seconds": @(self.seconds),
         @"provider": self.providerLabel ?: self.offered.label ?: @"", @"managed": @(self.managed),
         @"message": self.managed ? managedMessage : self.message ?: @"",
         @"title": self.meetingTitle ?: self.activeCalendar.title ?: self.provisionalTitle ?: @"",
@@ -216,6 +218,7 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
 
 - (void)state:(NSString *)phase message:(NSString *)message {
     NSString *announcement = nil;
+    JardDictationReply stop = nil;
     if ([phase isEqual:@"recording"] && [self.phase isEqual:@"starting"]) {
         announcement = JardLocalized(@"Meeting recording started.");
         if (self.microphoneUnavailable)
@@ -232,12 +235,21 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
     }
     self.phase = phase;
     if (![phase isEqual:@"offered"]) self.offerChoicesOpen = NO;
-    if (![phase isEqual:@"saving"]) self.waitingForCaptureEnd = NO;
+    if (![phase isEqual:@"saving"]) {
+        self.waitingForCaptureEnd = NO;
+        stop = self.deferredStop;
+        self.deferredStop = nil;
+    }
     self.message = message;
     if (![phase isEqual:@"finished"]) [self clearCompletion];
     [self renderPanel];
     if (announcement.length) [self announceMeetingStatus:announcement];
-    if (self.changed) self.changed([self status]);
+    NSDictionary *status = (self.changed || stop) ? [self status] : nil;
+    if (self.changed) self.changed(status);
+    if (stop) {
+        if ([phase isEqual:@"finished"]) stop(status, nil);
+        else stop(nil, message.length ? message : @"The meeting ended before it was ready to stop.");
+    }
 }
 
 - (BOOL)needsFastPoll {
@@ -356,6 +368,19 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
         owner.checkingCompletion = NO;
         if (error || ![result isKindOfClass:NSDictionary.class]) return;
         NSString *status = result[@"status"];
+        if ([status isEqual:@"discarded"]) {
+            if ([owner.lastSavedSessionID isEqual:session]) {
+                owner.lastSavedSessionID = nil;
+                [NSUserDefaults.standardUserDefaults removeObjectForKey:lastSessionKey];
+            }
+            owner.sessionID = nil;
+            NSString *notice = result[@"message"];
+            if (![notice isKindOfClass:NSString.class]) notice = nil;
+            [owner state:@"idle" message:notice];
+            [owner announceMeetingStatus:notice];
+            [owner refreshLatestMeeting];
+            return;
+        }
         if ([status isEqual:@"unavailable"]) {
             [owner dismissCompletion:nil];
             return;
@@ -605,12 +630,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
 }
 
 - (JardCalendarMeeting *)calendarMeetingForCall:(JardCall *)call date:(NSDate *)now {
-    if (!call) return nil;
-    for (JardCalendarMeeting *event in self.calendar.meetings) {
-        if ([event.start timeIntervalSinceDate:now] <= 300 && [event.end compare:now] == NSOrderedDescending &&
-            JardCalendarMatchesCall(event, call)) return event;
-    }
-    return nil;
+    return JardCalendarMatchRecording(self.calendar.meetings, call, now);
 }
 
 - (JardCalendarMeeting *)calendarMeeting:(NSString *)identifier date:(NSDate *)now {
@@ -703,6 +723,10 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
 - (void)begin:(BOOL)prompt automatic:(BOOL)automatic languages:(NSArray<NSString *> *)languages
       calendar:(JardCalendarMeeting *)event title:(NSString *)title fromOffer:(BOOL)fromOffer reply:(JardDictationReply)reply {
     if (self.managed) { if (reply) reply(nil, managedMessage); return; }
+    if ([self.phase isEqual:@"saving"]) {
+        if (reply) reply(nil, @"The current meeting is stopping. Wait for it to save before recording again.");
+        return;
+    }
     if (self.closed || self.busy || self.suspended || self.recoveryDraft) {
         if (reply) reply(nil, @"Finish the active capture or update before starting a meeting.");
         return;
@@ -800,7 +824,8 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
         [NSUserDefaults.standardUserDefaults setObject:session forKey:lastSessionKey];
         if (!error) self.completionSession = session;
     }
-    [self state:error ? @"error" : @"finished" message:error ?: @"Meeting saved to Sessions."];
+    [self state:error ? @"error" : session ? @"finished" : @"idle"
+        message:error ?: (session ? @"Meeting saved to Sessions." : nil)];
     [self updateCompletionAt:NSProcessInfo.processInfo.systemUptime pointer:NSEvent.mouseLocation];
 }
 
@@ -808,7 +833,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     if (!self.recordingID || ![capture[@"meeting"] isEqual:self.recordingID]) return;
     NSString *event = capture[@"event"];
     if ([event isEqual:@"started"]) {
-        if (![self.phase isEqual:@"starting"]) return;
+        if (![self.phase isEqual:@"starting"] && !self.deferredStop) return;
         self.captureUsesSharedMicrophone = [capture[@"warm"] isEqual:@YES];
         self.microphoneUnavailable = [capture[@"microphoneAvailable"] isEqual:@NO];
         self.microphoneName = [capture[@"microphone"] isKindOfClass:NSString.class] ? capture[@"microphone"] : nil;
@@ -818,7 +843,11 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
             self.textMeetingID = session;
         }
         self.lastPresent = NSProcessInfo.processInfo.systemUptime;
-        [self state:@"recording" message:@""];
+        if (self.deferredStop) {
+            JardDictationReply stop = self.deferredStop;
+            self.deferredStop = nil;
+            [self stopCapture:self.recordingID reply:stop];
+        } else [self state:@"recording" message:@""];
     } else if ([event isEqual:@"meetingTitle"] && self.recording && !self.meetingTitle) {
         NSString *title = [capture[@"title"] isKindOfClass:NSString.class] ? capture[@"title"] : nil;
         if (!title.length || title.length > 240) return;
@@ -890,6 +919,8 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     } else if ([event isEqual:@"accepted"]) {
         [self finish:nil session:capture[@"id"]];
         if ([capture[@"interruption"] isKindOfClass:NSString.class]) [self state:@"finished" message:@"Saved the audio captured before the recording was interrupted."];
+    } else if ([event isEqual:@"cancelled"]) {
+        [self finish:nil session:nil];
     } else if ([event isEqual:@"error"]) {
         NSString *source = capture[@"permission"], *draft = capture[@"draft"];
         if ([@[@"mic", @"system"] containsObject:source ?: @""]) [self blockForPermission:source];
@@ -998,7 +1029,16 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
 }
 
 - (void)stop:(JardDictationReply)reply {
-    if (!self.recording) {
+    if ([self.phase isEqual:@"saving"]) {
+        if (reply) {
+            NSMutableDictionary *status = [self status].mutableCopy;
+            status[@"changed"] = @NO;
+            reply(status, nil);
+        }
+        return;
+    }
+    BOOL starting = [self.phase isEqual:@"starting"];
+    if (!self.recording && !starting) {
         if (reply) reply(nil, @"No meeting is ready to stop.");
         return;
     }
@@ -1009,7 +1049,12 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     }
     self.autoStopAt = 0;
     self.waitingForCaptureEnd = YES;
-    [self state:@"saving" message:@"Saving the meeting…"];
+    if (starting) self.deferredStop = reply ?: ^(id result, NSString *error) {};
+    [self state:@"saving" message:@"Stopping the meeting…"];
+    if (!starting) [self stopCapture:identifier reply:reply];
+}
+
+- (void)stopCapture:(NSString *)identifier reply:(JardDictationReply)reply {
     self.send(@"jard.stopMeeting", @{@"meeting": identifier}, ^(id result, NSString *error) {
         if (error && [self.recordingID isEqual:identifier]) [self finish:error session:nil];
         if (reply) reply(error ? nil : [self status], error);
@@ -2058,6 +2103,9 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
 
 - (void)shutdown {
     self.closed = YES;
+    JardDictationReply stop = self.deferredStop;
+    self.deferredStop = nil;
+    if (stop) stop(nil, @"Jaro is closing.");
     [self clearCompletion];
     [self.calendar shutdown];
     [self.timer invalidate];

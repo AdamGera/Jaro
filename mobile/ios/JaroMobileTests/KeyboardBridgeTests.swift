@@ -207,7 +207,7 @@ final class KeyboardBridgeTests: XCTestCase {
         bridge.heldDictation = held
         XCTAssertEqual(KeyboardBridge(defaults: defaults).heldDictation, held, "a new keyboard process finds it")
         XCTAssertEqual(held.delivery(in: field, at: 1_010), .insert)
-        XCTAssertEqual(held.delivery(in: nil, at: 1_010), .insert, "a field UIKit hasn't named yet")
+        XCTAssertEqual(held.delivery(in: nil, at: 1_010), .offer, "UIKit may be connecting a different field")
         XCTAssertEqual(held.delivery(in: UUID(), at: 1_010), .offer, "another field")
         XCTAssertEqual(held.delivery(in: field, at: 1_031), .offer, "back after its time to go in by itself")
         XCTAssertEqual(held.delivery(in: field, at: 1_000 + KeyboardSnapshot.resultOfferWindow), .expired)
@@ -257,6 +257,8 @@ final class KeyboardBridgeTests: XCTestCase {
         defaults.set(Data(#"{"id":"old","text":"Hi.","finishedAt":1000}"#.utf8), forKey: "keyboard.heldDictation")
         XCTAssertEqual(bridge.heldDictation?.id, "old", "held by an earlier build")
         XCTAssertNil(bridge.heldDictation?.stoppedAfter)
+        XCTAssertEqual(bridge.heldDictation?.delivery(in: field, at: 1_010), .offer, "older results can be pasted explicitly")
+        XCTAssertEqual(bridge.heldDictation?.delivery(in: nil, at: 1_010), .offer, "two unknown fields are not a match")
 
         let model = KeyboardViewModel()
         model.configureFixture(snapshot: .offline, now: 1_000)

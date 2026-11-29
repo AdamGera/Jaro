@@ -13,6 +13,7 @@ from uuid import UUID
 from annotation_assets import annotation_movie_tracks, number
 from audio_file import codec_binary
 from engine_paths import WORKSPACE_ROOT
+from native_recordings import repair_portable_draft
 from portable_capture import CaptureError, SAMPLE_RATE, draft_frames, draft_tracks
 from screencast_ink import make_overlay
 
@@ -96,20 +97,24 @@ class ScreenDraft:
         path = self.folder / "audio-offset.json"
         if not self.audio_sources or path.is_symlink() or not path.is_file():
             return 0
-        return draft_frames(self.narration)
+        return draft_frames(self.narration, recovery=True)
 
     def audio_sidecars(self):
-        """Use committed standalone WAV tracks when the platform captures sound separately."""
-        if not (frames := self.narration_frames()):
+        """Prepare standalone WAV tracks while the caller owns the stopped draft."""
+        if not self.narration_frames():
             return None, []
         with (self.folder / "audio-offset.json").open("rb") as file:
             offset = json.loads(file.read(128))
         if not number(offset, 0, 30):
             raise ValueError("The narration offset is invalid.")
+        frames = repair_portable_draft(self.narration)
+        if not frames:
+            return None, []
         labels = audio_track_labels(self.audio_sources)
         sidecars = [(self.narration, labels[0])]
         if len(self.audio_sources) == 2:
-            sidecars.extend((track, AUDIO_LABELS[source]) for source, track in draft_tracks(self.narration, frames).items())
+            tracks = draft_tracks(self.narration, frames, recovery=True)
+            sidecars.extend((track, AUDIO_LABELS[source]) for source, track in tracks.items())
         return offset, sidecars
 
     def create(self):
@@ -163,6 +168,15 @@ class ScreenDraft:
             shutil.rmtree(self.folder)
         except FileNotFoundError:
             pass
+
+    async def interrupted_duration(self):
+        """Check whether an interrupted encoder left video that can be saved."""
+        try:
+            async with asyncio.timeout(2):
+                duration, _ = await annotation_movie_tracks(self.movie)
+                return duration
+        except (OSError, ValueError, TimeoutError):
+            return None
 
     async def prepare_movie(self, events=()):
         """Publish a seekable MP4 from the fragments that reached disk."""

@@ -9,7 +9,8 @@
 int wmain(int argc, wchar_t **argv) {
     if (argc < 2 || argc > 3) return 1;
     const BOOL storage = wcscmp(argv[1], L"--choose-annotation-storage-folder") == 0;
-    if (argc == 3 && !storage) return 1;
+    const BOOL image = wcscmp(argv[1], L"--save-image") == 0;
+    if (image ? argc != 3 : argc == 3 && !storage) return 1;
     HRESULT status = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(status)) return 1;
     const BOOL folder = storage || wcscmp(argv[1], L"--choose-annotation-export-folder") == 0;
@@ -17,18 +18,21 @@ int wmain(int argc, wchar_t **argv) {
     IFileDialog *dialog = NULL;
     IShellItem *item = NULL;
     PWSTR path = NULL;
-    const COMDLG_FILTERSPEC filter = {open ? L"Applications" : L"MP4 video", open ? L"*.exe" : L"*.mp4"};
+    const wchar_t *name = image ? argv[2] : argv[1];
+    const BOOL jpeg = image && wcsstr(name, L".jpg") != NULL;
+    const COMDLG_FILTERSPEC filter = {open ? L"Applications" : image ? (jpeg ? L"JPEG image" : L"PNG image") : L"MP4 video",
+                                    open ? L"*.exe" : image ? (jpeg ? L"*.jpg" : L"*.png") : L"*.mp4"};
     status = CoCreateInstance(open ? &CLSID_FileOpenDialog : &CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER,
                               &IID_IFileDialog, (void **)&dialog);
     if (SUCCEEDED(status)) status = IFileDialog_SetTitle(dialog, storage ? L"Choose an Annotations folder" :
                                                                         folder ? L"Choose an annotation export folder" :
-                                                                        open ? L"Choose an application" : L"Save video");
+                                                                        open ? L"Choose an application" : image ? L"Save image" : L"Save video");
     if (!folder && SUCCEEDED(status)) status = IFileDialog_SetFileTypes(dialog, 1, &filter);
-    if (!open && SUCCEEDED(status)) status = IFileDialog_SetDefaultExtension(dialog, L"mp4");
-    if (!open && SUCCEEDED(status)) status = IFileDialog_SetFileName(dialog, argv[1]);
+    if (!open && SUCCEEDED(status)) status = IFileDialog_SetDefaultExtension(dialog, image ? (jpeg ? L"jpg" : L"png") : L"mp4");
+    if (!open && SUCCEEDED(status)) status = IFileDialog_SetFileName(dialog, name);
     if (SUCCEEDED(status)) status = IFileDialog_SetOptions(dialog, FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR |
                                      (folder ? FOS_PICKFOLDERS : open ? FOS_FILEMUSTEXIST : FOS_OVERWRITEPROMPT));
-    if (argc == 3 && SUCCEEDED(status)) {
+    if (storage && argc == 3 && SUCCEEDED(status)) {
         IShellItem *initial = NULL;
         if (SUCCEEDED(SHCreateItemFromParsingName(argv[2], NULL, &IID_IShellItem, (void **)&initial))) {
             IFileDialog_SetFolder(dialog, initial);
@@ -85,7 +89,8 @@ static void selected(GObject *dialog, GAsyncResult *reply, gpointer userdata) {
 int main(int argc, char **argv) {
     if (argc < 2 || argc > 3) return 1;
     const gboolean storage = g_str_equal(argv[1], "--choose-annotation-storage-folder");
-    if ((argc == 3 && !storage) || !gtk_init_check()) return 1;
+    const gboolean image = g_str_equal(argv[1], "--save-image");
+    if ((image ? argc != 3 : argc == 3 && !storage) || !gtk_init_check()) return 1;
     g_set_application_name("Jaro");
     GtkFileDialog *dialog = gtk_file_dialog_new();
     struct result result = {g_main_loop_new(NULL, FALSE), 1, g_str_equal(argv[1], "--choose-application"),
@@ -115,8 +120,8 @@ int main(int argc, char **argv) {
         g_object_unref(all);
         gtk_file_dialog_open(dialog, NULL, NULL, selected, &result);
     } else {
-        gtk_file_dialog_set_title(dialog, "Save video");
-        gtk_file_dialog_set_initial_name(dialog, argv[1]);
+        gtk_file_dialog_set_title(dialog, image ? "Save image" : "Save video");
+        gtk_file_dialog_set_initial_name(dialog, image ? argv[2] : argv[1]);
         gtk_file_dialog_save(dialog, NULL, NULL, selected, &result);
     }
     g_main_loop_run(result.loop);

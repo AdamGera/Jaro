@@ -49,10 +49,8 @@ final class SwipeTyping {
 
     /// How long the last swipe's decode took, for Record typing logs and probes.
     private(set) var lastDecodeTime: TimeInterval?
-    /// Nats more a rare reading the dictionary knows only with a capital costs, unless it is
-    /// one of your own words: the model's lowercase list holds names and abbreviations ("gs",
-    /// "ut", "kent") that a loose swipe of a common word could read as, and they would go in
-    /// capitalised mid-sentence. Common ones ("john", "york", "english") cost nothing more.
+    /// Extra cost for rare capitalized readings in the other language models. The English
+    /// model already scores names by frequency.
     var nameCost = 4.0
     /// The model's cost (-ln p) past which such a word counts as rare: about its 2,500th word.
     static let commonNameCost = 10.0
@@ -225,7 +223,7 @@ final class SwipeTyping {
     func ranked(_ candidates: [SwipeDecoder.Candidate]) -> [String] {
         let model = decoder.model
         func rareName(_ text: String) -> Bool {
-            guard engine.swipeReadsAsName(text) else { return false }
+            guard model.language != KeyboardLanguage.english.rawValue, engine.swipeReadsAsName(text) else { return false }
             return model.index(of: text).map { model.unigramCost($0) > Self.commonNameCost } ?? true
         }
         return candidates

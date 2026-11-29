@@ -8,6 +8,17 @@ from session_store import MissingSession
 MAX_INLINE_SHEET = 9 * 1024 * 1024  # 12 MiB after base64 encoding.
 
 
+def revealable_annotation(library, key):
+    library.require_annotation(key)
+    try:
+        path, _ = library.media(key)
+    except MissingSession:
+        path, _ = library.annotation_asset(key, "manifest")
+    if path.parent.is_symlink():
+        raise MissingSession(key)
+    return path
+
+
 def annotation_detail(library, identifier, *, include_capture=False):
     identifier = identifier.lower()
     if identifier == "latest":

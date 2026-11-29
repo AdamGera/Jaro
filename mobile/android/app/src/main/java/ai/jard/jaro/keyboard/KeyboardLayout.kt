@@ -47,11 +47,15 @@ internal data class KeyboardPage(
     /** Labs › Keyboard › Local currency: the phone's symbol, read once for the page, that the 123 page shows
      * in place of $, or null for $. */
     val currency: Char? = null,
+    val compactGerman: Boolean = false,
 ) {
+    val letterLayout get() =
+        if (compactGerman && language.layoutCode == "de") KeyboardLetters.COMPACT_GERMAN else language.layoutCode
+
     val lines: List<String> get() {
         val code = language.layoutCode
         return when {
-            !symbols -> KeyboardLetters.rows(code)
+            !symbols -> KeyboardLetters.rows(letterLayout)
             more -> KeyboardLetters.symbols(code, currency)
             else -> KeyboardLetters.numbers(code, currency)
         }

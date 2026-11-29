@@ -10,6 +10,19 @@ export type SourceLevels = { microphone: number; computerAudio: number }
 export type CaptureTarget = { id: string; label: string }
 export type ScreenArea = { x: number; y: number; width: number; height: number }
 
+export function captureAudioWarning(missing?: string, systemPermissionDenied = false, microphonePermissionDenied = false) {
+  if (systemPermissionDenied) return missing === "mic,system"
+    ? "Microphone and Mac audio unavailable. Check recording access in System Settings."
+    : "Mac audio access is unavailable. Check Screen & System Audio Recording in System Settings."
+  if (microphonePermissionDenied) return missing === "mic,system"
+    ? "Mac audio is reconnecting. Microphone access is unavailable."
+    : "Microphone access is unavailable. Check Microphone in System Settings."
+  if (missing === "mic,system") return "Microphone and computer audio unavailable. Reconnecting…"
+  if (missing === "mic") return "Microphone unavailable. Reconnecting…"
+  if (missing === "system") return "Computer audio unavailable. Reconnecting…"
+  return ""
+}
+
 export async function portableScreenTargets(source: "display" | "window", signal?: AbortSignal): Promise<CaptureTarget[]> {
   const response = await fetch(`/api/portable/screencast/targets?source=${source}`, { cache: "no-store", signal })
   if (!response.ok) {
@@ -33,6 +46,7 @@ export async function openPortableRecording(
   onFrame: (audio: AudioFrames, samples: Float32Array, levels?: SourceLevels) => void,
   onEnded: () => void,
   options: { meeting: boolean; live: boolean; diarization: boolean; languages: readonly string[] },
+  onSourceStatus?: (missing: string) => void,
 ): Promise<PortableRecording> {
   const parameters = new URLSearchParams({ mode })
   if (options.meeting) parameters.set("meeting", "true")
@@ -40,17 +54,19 @@ export async function openPortableRecording(
   if (options.diarization) parameters.set("diarization", "true")
   for (const code of options.languages) parameters.append("language", code)
   const { id, sampleRate }: { id: string; sampleRate: number } = await (await request(`?${parameters}`, { method: "POST" })).json()
-  return followPortableRecording(id, sampleRate, mode, onFrame, onEnded)
+  return followPortableRecording(id, sampleRate, mode, onFrame, onEnded, onSourceStatus)
 }
 
 export function followPortableRecording(
   id: string, sampleRate: number, mode: RecordingMode,
   onFrame: (audio: AudioFrames, samples: Float32Array, levels?: SourceLevels) => void,
   onEnded: () => void,
+  onSourceStatus?: (missing: string) => void,
 ): PortableRecording {
   const history = previewFrames(sampleRate)
   const controller = new AbortController()
   let timer: number
+  let missingSources = ""
 
   async function poll() {
     try {
@@ -58,6 +74,11 @@ export function followPortableRecording(
       const offset = Number(response.headers.get("X-Audio-Offset"))
       const bytes = new DataView(await response.arrayBuffer())
       if (controller.signal.aborted) return
+      const missing = response.headers.get("X-Audio-Missing") ?? ""
+      if (missing !== missingSources) {
+        missingSources = missing
+        onSourceStatus?.(missing)
+      }
       if (bytes.byteLength) {
         const samples = new Float32Array(bytes.byteLength / 2)
         for (let index = 0; index < samples.length; index++) samples[index] = bytes.getInt16(index * 2, true) / 32_768

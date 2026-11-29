@@ -71,6 +71,82 @@ extension FullKeyboardEngineTests {
         XCTAssertEqual(field.text, "hello world keyboard", "no second space after one typed")
     }
 
+    // MARK: - Docked iPad key flicks
+
+    func testIPadKeyFlickCommitsItsAlternateAndKeepsOrdinarySwipes() throws {
+        let (field, plane) = try swipeKeyboard()
+        plane.engine.width = 744
+        plane.engine.pad = .docked(.mini)
+        let key = try XCTUnwrap(plane.engine.layout.key(.character("q")))
+        let start = CGPoint(x: key.frame.midX, y: key.frame.midY)
+        let pulled = CGPoint(x: start.x + 2, y: start.y + 52)
+
+        plane.began(id: 1, sample: sample(start))
+        plane.moved(id: 1, sample: sample(pulled))
+        XCTAssertFalse(plane.swipe?.owns(1) ?? true)
+        XCTAssertTrue(plane.engine.showsFlickAlternate(for: key))
+        plane.ended(id: 1, sample: sample(pulled))
+        XCTAssertEqual(field.text, "1")
+
+        swipe("type", on: plane)
+        XCTAssertEqual(field.text, "1 type")
+    }
+
+    func testIPadFlickShortReverseCancelAndDisable() throws {
+        engine.width = 744
+        engine.pad = .docked(.mini)
+        let start = point(.character("q"))
+        let short = CGPoint(x: start.x, y: start.y + 9)
+        let pulled = CGPoint(x: start.x, y: start.y + 24)
+        let plane = KeyboardKeyPlaneView(engine: engine)
+
+        swipe(points: [start, short], on: plane)
+        swipe(points: [start, pulled, start], on: plane)
+        XCTAssertEqual(target.text, "qq")
+
+        plane.began(id: 1, sample: sample(start))
+        plane.moved(id: 1, sample: sample(pulled))
+        plane.cancelled(id: 1, sample: sample(pulled))
+        XCTAssertEqual(target.text, "qq")
+
+        let settings = FullKeyboardSettings(defaults: defaults)
+        XCTAssertTrue(settings.keyFlicks)
+        settings.keyFlicks = false
+        engine.keyFlicksEnabled = FullKeyboardSettings(defaults: defaults).keyFlicks
+        XCTAssertFalse(engine.keyFlicksEnabled)
+        plane.began(id: 1, sample: sample(start))
+        XCTAssertFalse(engine.claimsFlick(id: 1, toward: pulled))
+        plane.ended(id: 1, sample: sample(pulled))
+        XCTAssertEqual(target.text, "qqq")
+    }
+
+    func testIPadFlickRolloverAndAccents() throws {
+        engine.width = 744
+        engine.pad = .docked(.mini)
+        let start = point(.character("e"))
+        let pulled = CGPoint(x: start.x, y: start.y + 23)
+
+        engine.touchBegan(id: 1, at: start)
+        engine.touchMoved(id: 1, to: pulled)
+        XCTAssertFalse(engine.openAccentMenuIfEligible(forTouch: 1))
+        down(2, .character("a"))
+        engine.touchEnded(id: 1, at: pulled)
+        up(2, .character("a"))
+        XCTAssertEqual(target.text, "3a")
+
+        engine.touchBegan(id: 1, at: start)
+        XCTAssertTrue(engine.openAccentMenuIfEligible(forTouch: 1))
+        XCTAssertFalse(engine.claimsFlick(id: 1, toward: pulled))
+        engine.touchCancelled(id: 1)
+        XCTAssertEqual(target.text, "3a")
+
+        tap(.layerSwitch(.numbers))
+        let symbol = point(.character("@"))
+        engine.touchBegan(id: 1, at: symbol)
+        engine.touchEnded(id: 1, at: CGPoint(x: symbol.x, y: symbol.y + 25))
+        XCTAssertEqual(target.text, "3a€")
+    }
+
     // MARK: - Number row (Settings › Keyboard › Number row)
 
     /// With the number row on, digits type straight from the letters page beside letters, and

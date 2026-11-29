@@ -12,8 +12,10 @@ import sys
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "engine"))
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+# The Windows embedded runtime does not put the script directory on sys.path.
+sys.path[:0] = [str(HERE), str(ROOT / "engine")]
 
 from sdk_embedded import owned_service, verify_service
 from engine_paths import library_path
@@ -54,6 +56,19 @@ def kde_desktop():
     return "kde" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower().split(":")
 
 
+def start_windows_update(staging):
+    command = [sys.executable, "-B", "-X", "utf8", ROOT / "engine/portable_update.py", staging, str(os.getppid())]
+    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    streams = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.Popen(command, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **streams)
+    except PermissionError:
+        # The probe's job would kill a worker that inherits it when Jaro exits.
+        if os.environ.get("JARO_UPDATE_PROBE") == "1":
+            raise
+        subprocess.Popen(command, creationflags=flags, **streams)
+
+
 def open_workspace(host, *, installed=False, background=False):
     with claim_desktop(library_path()) as instance:
         if not instance.primary:
@@ -69,7 +84,7 @@ def run_owned_workspace(instance, host, *, installed, background):
             ensure_wayland_desktop_entry(host)
         except (OSError, ValueError) as error:
             print(f"Could not register the Jaro desktop launcher: {error}", file=sys.stderr)
-    command = [sys.executable, str(ROOT / "engine/server.py"), "--portable-workspace"]
+    command = [sys.executable, "-B", "-X", "utf8", str(ROOT / "engine/server.py"), "--portable-workspace"]
     environment = dict(os.environ)
     environment.pop("JARO_PORTABLE_RELEASE", None)
     environment.pop("JARO_UPDATE_STAGING", None)
@@ -106,6 +121,7 @@ def run_owned_workspace(instance, host, *, installed, background):
         environment["JARO_TRAY_HELPER"] = str(host.with_name("jaro-tray.exe"))
         environment["JARO_SAVE_VIDEO_DIALOG"] = str(host.with_name("jaro-save-video.exe"))
     elif sys.platform == "linux":
+        environment["JARO_LINUX_PULSE_CAPTURE"] = str(host.with_name("jaro-pulse-capture"))
         environment["JARO_SAVE_VIDEO_DIALOG"] = str(host.with_name("jaro-save-video"))
         environment["JARO_LINUX_PEN"] = str(host.with_name("jaro-pen"))
         environment["JARO_WAYLAND_FOCUS"] = str(host.with_name("jaro-focused-window"))
@@ -120,9 +136,7 @@ def run_owned_workspace(instance, host, *, installed, background):
                 subprocess.Popen([direct / "manager.py", "apply", staging], start_new_session=True,
                                  stdin=subprocess.DEVNULL)
             else:
-                subprocess.Popen([sys.executable, ROOT / "engine/portable_update.py", staging, str(os.getppid())],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+                start_windows_update(staging)
             scheduled = True
             return 0
         return result

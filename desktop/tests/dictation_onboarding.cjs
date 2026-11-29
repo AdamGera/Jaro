@@ -30,6 +30,7 @@ async function run() {
       audioUrl: `/api/sessions/${annotationId}/audio`, recordingTracks: undefined, annotation: { version: 1, strokeCount: 2,
         source: "area", frames: [.1, .6], keyframes: [1], manifestUrl: `${annotationRoute}/manifest`, contactSheetUrl: `${annotationRoute}/contact-sheet` } }
     const fixtureImages = new Map()
+    let galleryGate
     let attachmentError = ""
     let showSaved = false
     let noteSaveUnavailable = false
@@ -44,6 +45,7 @@ async function run() {
       { type: "paragraph", content: [{ type: "text", text: "Saved fixture notes" }] },
     ] } }
     let holdLiveNote
+    let holdNoteReservation
     let liveNoteWrite
     let retention = null
     let wholeRetention = null
@@ -54,6 +56,8 @@ async function run() {
     let meetingTitle = null
     let managedMeetings = false
     let meetingTrashed = false
+    let meetingAutoArchived = false
+    const autoArchiveNotice = "No speech was detected. The meeting moved to Trash."
     let trashMeetingRequests = 0
     let managedExport = { status: "ready", filename: "2026-09-17 0815 Fixture meeting.md", error: null }
     const silence = Buffer.alloc(32044)
@@ -85,6 +89,7 @@ async function run() {
           fixtureImages.set(asset.url, { asset, data })
           return route.fulfill({ status: 201, json: asset })
         }
+        if (pathname === `/api/sessions/${annotationId}/images` && galleryGate) await galleryGate
         return route.fulfill({ json: [...fixtureImages.values()].filter(item => item.asset.url.startsWith(pathname + "/")).map(item => item.asset) })
       }
       if (fixtureImages.has(pathname)) {
@@ -105,8 +110,10 @@ async function run() {
         return route.fulfill({ status: 206, body: clip.subarray(start, end + 1), contentType,
           headers: { "Content-Range": `bytes ${start}-${end}/${clip.length}`, "Accept-Ranges": "bytes" } })
       }
-      if (pathname === annotated.annotation.contactSheetUrl || pathname === `${annotationRoute}/frame-01`) return route.fulfill({ contentType: "image/png",
-        body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jL1sAAAAASUVORK5CYII=", "base64") })
+      if (pathname === annotated.annotation.contactSheetUrl) return route.fulfill({ contentType: "image/png",
+        body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAIAAADwyuo0AAAAE0lEQVR4XmP4z8AARGDiP4SAcgBnsgf556opPQAAAABJRU5ErkJggg==", "base64") })
+      if (pathname === `${annotationRoute}/frame-01`) return route.fulfill({ contentType: "image/png",
+        body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAEAAAAAoCAIAAADBrGu+AAAAZElEQVR4Xu3VQQoAIAwDwf7/09o/5BAKA14D2t3YeTOnz+3b7+g9oD0CBBAI/0AKUYhCbQcQQCB0IIzbA20DEUBAidsOIIBA6EAYtwfaBiKAgBK3HUAAgdCBMG4PtA1EAIGwxB8aJPaIpAgq8AAAAABJRU5ErkJggg==", "base64") })
       if (pathname === `/api/sessions/${meetingId}/meeting-brief`) {
         if (route.request().method() === "POST") {
           meetingBriefReads = 0
@@ -144,6 +151,10 @@ async function run() {
         }
         return route.fulfill({ json: personalNotes })
       }
+      if (pathname === `/api/personal-note-drafts/${meetingId}/reserve`) {
+        await holdNoteReservation
+        return route.fulfill({ json: { document: { type: "doc", content: [{ type: "paragraph" }] }, revision: 1 } })
+      }
       if (pathname === `/api/personal-note-drafts/${meetingId}`) {
         if (route.request().method() === "PUT") {
           const edit = route.request().postDataJSON()
@@ -176,7 +187,7 @@ async function run() {
       if (pathname === "/api/sessions" && showSaved) {
         const { id, name, status, processed, created, meeting, meetingStartedAt, meetingProvider, meetingRetentionDays, audioRemovedAt, finalizationPending } = saved
         const row = { id, name: meetingTitle ?? meetingBrief?.title ?? name, status, processed, created, meeting, meetingStartedAt, meetingProvider, meetingRetentionDays, audioRemovedAt, finalizationPending }
-        const rows = meetingTrashed ? [] : [row]
+        const rows = meetingTrashed || meetingAutoArchived ? [] : [row]
         if (!searchParams.has("meetings")) rows.push({ ...row, id: "ordinary", name: "Ordinary recording", meeting: false })
         if (showAnnotation && !searchParams.has("meetings")) rows.unshift({ id: annotationId, name: annotated.name,
           status: annotated.status, created: annotated.created, processed: annotated.processed, meeting: false,
@@ -199,6 +210,9 @@ async function run() {
           return route.fulfill({ status: 202, json: { trashPending: true } })
         }
         if (meetingTrashed) return route.fulfill({ status: 404, json: { detail: "Session not found." } })
+        if (meetingAutoArchived) return route.fulfill({
+          status: 404, json: { code: "silent-meeting-archived", detail: autoArchiveNotice },
+        })
         if (holdSessionRestore) await holdSessionRestore
         return route.fulfill({
           json: { ...saved, meetingTitle, meetingBrief, personalNotes, meetingsManaged: managedMeetings,
@@ -288,7 +302,14 @@ async function run() {
           const resolved = selected === "system" ? "en" : selected
           return { selected, resolved, choices: interfaceCatalog.choices, messages: interfaceCatalog.messages[resolved] ?? {} }
         }
-        if (command === "jard.export") { window.lastExport = input; return { saved: true } }
+        if (command === "jard.export") {
+          window.lastExport = input
+          if (input.action === "open") {
+            if (window.failImageViewer) throw new Error("Could not open the image in Preview.")
+            return { opened: true }
+          }
+          return { saved: true }
+        }
         if (command === "jard.workspaceToolbar") { window.toolbarInset = input.inset; return null }
         if (command === "jard.revealSessionMedia") {
           if (window.recordingMissing) throw new Error("The recording file is no longer available.")
@@ -326,6 +347,11 @@ async function run() {
         if (command === "jard.annotationDestinations") {
           const sessions = [{ id: "ses_one", title: "Fixture release", directory: "/local/releases" },
                             { id: "ses_two", title: "Project notes", directory: "/local/notes" }]
+          if (window.fixtureManyAgentChats) {
+            for (let index = 1; index <= 24; index++) {
+              sessions.push({ id: `extra-${index}`, title: `Extra chat ${index}`, directory: "/local/projects" })
+            }
+          }
           const rule = window.fixtureAnnotationRule
           return {
             service: "fixture-service",
@@ -759,6 +785,34 @@ async function run() {
       const description = node.getAttribute("aria-describedby")
       return description ? document.getElementById(description)?.textContent.trim() : undefined
     })
+    if (process.env.JARO_TEST_SILENT_MEETING) {
+      showSaved = true
+      saved.status = "processing"
+      saved.transcript = { ...saved.transcript, text: "", segments: [] }
+      const url = `http://127.0.0.1:18997/?session=${meetingId}`
+      await page.goto(`${url}&tab=transcript`)
+      await button("Set up later").click()
+      await page.getByRole("tab", { name: "Conversation", exact: true }).waitFor()
+      meetingAutoArchived = true
+      await page.getByRole("alert").getByText(autoArchiveNotice).waitFor()
+      assert.equal(new URL(page.url()).searchParams.has("session"), false)
+
+      meetingAutoArchived = false
+      let allowEditing
+      holdNoteReservation = new Promise(resolve => { allowEditing = resolve })
+      await page.goto(`${url}&tab=notes`)
+      await button("Set up later").click()
+      const notes = page.getByRole("textbox", { name: "My notes" })
+      await notes.waitFor()
+      assert.equal(await notes.evaluate(node => node.isContentEditable), false)
+      allowEditing()
+      await page.waitForFunction(() => document.querySelector(".personal-note-document")?.isContentEditable)
+      await notes.fill("Editing enabled after reservation")
+      await notes.getByText("Editing enabled after reservation").waitFor()
+      assert.deepEqual(errors, [])
+      console.log("WebKit opened My Notes after reservation and cleared an archived meeting from the workspace.")
+      return
+    }
     if (process.env.JARO_TEST_WORKSPACE_DRAFTS) {
       showSaved = true
       const origin = "http://127.0.0.1:18997"
@@ -2546,6 +2600,8 @@ async function run() {
     await page.getByText("Final meeting transcript", { exact: true }).waitFor()
     const annotationEntry = page.getByRole("button", { name: "Fixture annotation", exact: true })
     assert.equal(await annotationEntry.count(), 0)
+    let finishGalleryLoad
+    galleryGate = new Promise(resolve => { finishGalleryLoad = resolve })
     showAnnotation = true
     await page.evaluate(id => window.dispatchEvent(new CustomEvent("native-sdk:jard-annotation", {
       detail: { phase: "finished", session: id },
@@ -2558,7 +2614,294 @@ async function run() {
     assert.equal(await frame.locator("img").getAttribute("src"), `${annotationRoute}/frame-01`)
     assert.equal(await annotationPanel.getByRole("button", { name: "Screen capture at 0:00", exact: true }).last().locator(".session-image-crop").count(), 1)
     await frame.click()
-    await page.getByRole("dialog", { name: "Screen capture at 0:00" }).getByRole("button", { name: "Close image" }).click()
+    const captureViewer = page.getByRole("dialog", { name: "Screen capture at 0:00" })
+    await captureViewer.getByRole("button", { name: "Save image…" }).click()
+    await captureViewer.getByText("Saved image.", { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.lastExport), {
+      id: annotationId, kind: "session-image", frame: "frame-01",
+    })
+    await page.evaluate(() => { window.failImageViewer = true })
+    await captureViewer.getByRole("button", { name: "Open in Preview" }).click()
+    await captureViewer.getByRole("alert").getByText("Could not open the image in Preview.").waitFor()
+    await page.evaluate(() => { window.failImageViewer = false })
+    await captureViewer.getByRole("button", { name: "Open in Preview" }).click()
+    await captureViewer.getByText("Opened image.", { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.lastExport), {
+      id: annotationId, kind: "session-image", frame: "frame-01", action: "open",
+    })
+    await captureViewer.getByRole("button", { name: "Compose image…" }).click()
+    const composition = page.getByRole("dialog", { name: "Compose image", exact: true })
+    const canvas = composition.getByRole("img", { name: "Composition preview" })
+    const center = () => canvas.evaluate(node => [...node.getContext("2d").getImageData(32, 20, 1, 1).data])
+    await canvas.waitFor()
+    assert.deepEqual(await center(), [255, 0, 0, 255])
+    assert.equal(await composition.getByRole("button", { name: "Add to Images" }).count(), 0)
+    finishGalleryLoad()
+    galleryGate = undefined
+    await composition.getByRole("button", { name: "Add to Images" }).waitFor()
+    await composition.getByRole("combobox", { name: "Add a session image" }).selectOption("frame-1")
+    const layers = composition.getByRole("combobox", { name: "Selected layer" })
+    await layers.waitFor()
+    assert.deepEqual(await center(), [0, 0, 255, 255])
+    await composition.locator('input[type="file"]').setInputFiles({
+      name: "Green layer.png", mimeType: "image/png",
+      buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAEAAAAAoCAIAAADBrGu+AAAAZElEQVR4Xu3VQQoAIAwDwf7/09o/5BAKA14D2t3YmTe3z+3b7/Q9oD0CBBAIv0EKUYhCbQcQQCB0IIzbA20DEUBAidsOIIBA6EAYtwfaBiKAgBK3HUAAgdCBMG4PtA1EAIGsxB8jjvaIV45pqwAAAABJRU5ErkJggg==", "base64"),
+    })
+    await layers.getByRole("option", { name: "Green layer.png" }).waitFor({ state: "attached" })
+    assert.deepEqual(await center(), [0, 255, 0, 255])
+    await composition.getByRole("button", { name: "Move backward" }).click()
+    assert.deepEqual(await center(), [0, 0, 255, 255])
+    await composition.getByRole("button", { name: "Undo", exact: true }).click()
+    assert.deepEqual(await center(), [0, 255, 0, 255])
+    await composition.getByRole("button", { name: "Redo", exact: true }).click()
+    assert.deepEqual(await center(), [0, 0, 255, 255])
+    await composition.getByRole("button", { name: "Undo", exact: true }).click()
+
+    const selection = composition.locator(".image-composer-selection")
+    const beforeDrag = await selection.boundingBox()
+    const cursor = { x: beforeDrag.x + beforeDrag.width / 2, y: beforeDrag.y + beforeDrag.height / 2 }
+    await page.mouse.move(cursor.x, cursor.y)
+    await page.mouse.down()
+    await page.mouse.move(cursor.x + 30, cursor.y - 8, { steps: 3 })
+    await page.mouse.up()
+    assert.ok((await selection.boundingBox()).x > beforeDrag.x + 20)
+    const corner = await selection.locator('[data-corner="se"]').boundingBox()
+    await page.mouse.move(corner.x + corner.width / 2, corner.y + corner.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(corner.x + 36, corner.y + 25, { steps: 3 })
+    await page.mouse.up()
+    assert.ok((await selection.boundingBox()).width > beforeDrag.width + 10)
+    await composition.getByRole("button", { name: "Undo", exact: true }).click()
+    await composition.getByRole("button", { name: "Undo", exact: true }).click()
+    assert.ok(Math.abs((await selection.boundingBox()).x - beforeDrag.x) < 1)
+    await composition.getByRole("button", { name: "Save image…" }).click()
+    await composition.getByText("Saved image.", { exact: true }).waitFor()
+    const composedExport = await page.evaluate(async () => {
+      const payload = window.lastExport
+      const bytes = Uint8Array.from(atob(payload.composition), char => char.charCodeAt(0))
+      const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }))
+      const canvas = document.createElement("canvas")
+      canvas.width = bitmap.width
+      canvas.height = bitmap.height
+      const context = canvas.getContext("2d")
+      context.drawImage(bitmap, 0, 0)
+      const pixel = [...context.getImageData(32, 20, 1, 1).data]
+      bitmap.close()
+      return { id: payload.id, kind: payload.kind, width: canvas.width, height: canvas.height, pixel }
+    })
+    assert.deepEqual(composedExport, { id: annotationId, kind: "session-image", width: 64, height: 40, pixel: [0, 255, 0, 255] })
+    const cropTool = composition.getByRole("button", { name: "Crop", exact: true })
+    const applyCrop = composition.getByRole("button", { name: "Apply crop" })
+    const cropSelection = composition.locator(".screen-area-selection")
+    const compositionStage = composition.getByRole("group", { name: "Composition canvas" })
+    await cropTool.click()
+    assert.equal(await composition.getByRole("button", { name: "Add to Images" }).isDisabled(), true)
+    const bounds = await compositionStage.boundingBox()
+    await page.mouse.move(bounds.x + bounds.width * .75, bounds.y + bounds.height * .75)
+    await page.mouse.down()
+    await page.mouse.move(bounds.x + bounds.width * .25, bounds.y + bounds.height * .25, { steps: 3 })
+    await page.mouse.up()
+    await composition.getByText("32 × 20 px", { exact: true }).waitFor()
+    await page.keyboard.press("ArrowRight")
+    await page.keyboard.press("Shift+ArrowDown")
+    await composition.getByText("32 × 28 px", { exact: true }).waitFor()
+    await applyCrop.click()
+    await page.evaluate(() => { window.lastExport = null })
+    await composition.getByRole("button", { name: "Save image…" }).click()
+    await page.waitForFunction(() => !!window.lastExport?.composition)
+    const cropExportMatches = area => canvas.evaluate(async (source, { x, y, width, height }) => {
+      const bytes = Uint8Array.from(atob(window.lastExport.composition), char => char.charCodeAt(0))
+      const bitmap = await createImageBitmap(new Blob([bytes], { type: "image/png" }))
+      const output = document.createElement("canvas")
+      output.width = bitmap.width
+      output.height = bitmap.height
+      const context = output.getContext("2d")
+      context.drawImage(bitmap, 0, 0)
+      bitmap.close()
+      const wanted = source.getContext("2d").getImageData(x, y, width, height).data
+      const received = context.getImageData(0, 0, output.width, output.height).data
+      return output.width === width && output.height === height && wanted.every((value, index) => value === received[index])
+    }, area)
+    assert.equal(await cropExportMatches({ x: 24, y: 10, width: 32, height: 28 }), true)
+    const savedCrop = await page.evaluate(() => window.lastExport.composition)
+    await page.evaluate(expected => {
+      navigator.clipboard.write = async ([item]) => {
+        const actual = new Uint8Array(await (await item.getType("image/png")).arrayBuffer())
+        const bytes = atob(expected)
+        window.copiedCropMatches = actual.length === bytes.length &&
+          actual.every((value, index) => value === bytes.charCodeAt(index))
+      }
+    }, savedCrop)
+    await composition.getByRole("button", { name: "Copy image" }).click()
+    await composition.getByText("Copied image.", { exact: true }).waitFor()
+    assert.equal(await page.evaluate(() => window.copiedCropMatches), true)
+    await composition.getByRole("button", { name: "Open in Preview" }).click()
+    await composition.getByText("Opened image.", { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.lastExport), {
+      id: annotationId, kind: "session-image", action: "open", composition: savedCrop,
+    })
+    await composition.getByRole("button", { name: "Undo", exact: true }).click()
+    assert.equal(await cropSelection.count(), 0)
+    await composition.getByRole("button", { name: "Redo", exact: true }).click()
+    const appliedCropStyle = await cropSelection.getAttribute("style")
+    assert(appliedCropStyle)
+    await cropTool.click()
+    await composition.getByRole("button", { name: "Reset crop" }).click()
+    await composition.getByRole("button", { name: "Cancel crop" }).click()
+    assert.equal(await cropSelection.getAttribute("style"), appliedCropStyle)
+    await cropTool.click()
+    await composition.getByRole("button", { name: "Reset crop" }).click()
+    await applyCrop.click()
+    assert.equal(await cropSelection.count(), 0)
+    await composition.getByRole("button", { name: "Remove layer" }).click()
+    assert.deepEqual(await center(), [0, 0, 255, 255])
+    await page.evaluate(() => {
+      async function fixtureLayer() {
+        const color = document.createElement("canvas")
+        color.width = 64
+        color.height = 40
+        const context = color.getContext("2d")
+        context.fillStyle = "#ff0"
+        context.fillRect(0, 0, 64, 40)
+        return new Promise(resolve => color.toBlob(resolve))
+      }
+      navigator.clipboard.read = async () => [new ClipboardItem({ "image/png": fixtureLayer() })]
+      window.dropFixtureLayer = async stage => {
+        const transfer = new DataTransfer()
+        transfer.items.add(new File([await fixtureLayer()], "Dropped layer.png", { type: "image/png" }))
+        const rect = stage.getBoundingClientRect()
+        stage.dispatchEvent(new DragEvent("drop", {
+          dataTransfer: transfer, bubbles: true, cancelable: true,
+          clientX: rect.x + rect.width / 2, clientY: rect.y + rect.height / 2,
+        }))
+      }
+    })
+    await composition.getByRole("button", { name: "Paste image" }).click()
+    await layers.getByRole("option", { name: "Pasted image" }).waitFor({ state: "attached" })
+    assert.deepEqual(await center(), [255, 255, 0, 255])
+    await composition.getByRole("button", { name: "Remove layer" }).click()
+    await composition.getByRole("group", { name: "Composition canvas" }).evaluate(stage => window.dropFixtureLayer(stage))
+    await layers.getByRole("option", { name: "Dropped layer.png" }).waitFor({ state: "attached" })
+    assert.deepEqual(await center(), [255, 255, 0, 255])
+    await composition.getByRole("button", { name: "Back to image" }).click()
+    await captureViewer.getByRole("img").waitFor()
+    await page.waitForFunction(() => document.activeElement?.textContent?.includes("Compose image"))
+    await captureViewer.getByRole("button", { name: "Compose image…" }).click()
+    await composition.getByRole("button", { name: "Paste image" }).click()
+    await layers.getByRole("option", { name: "Pasted image" }).waitFor({ state: "attached" })
+    assert.deepEqual(await center(), [255, 255, 0, 255])
+    const markup = composition.getByRole("group", { name: "Markup tools" })
+    const drawMark = async (tool, from, to) => {
+      await markup.getByRole("button", { name: tool, exact: true }).click()
+      const viewport = await compositionStage.boundingBox()
+      const move = ([x, y]) => page.mouse.move(viewport.x + viewport.width * x / 64, viewport.y + viewport.height * y / 40)
+      await move(from)
+      await page.mouse.down()
+      await move(to)
+      await page.mouse.up()
+    }
+    const pixelAt = (x, y) => canvas.evaluate((image, [x, y]) =>
+      [...image.getContext("2d").getImageData(x, y, 1, 1).data], [x, y])
+    const isInk = ([r, g, b]) => r > 210 && g > 30 && g < 210 && b > 12
+    await drawMark("Pen", [18, 14], [28, 14])
+    assert(isInk(await pixelAt(22, 14)))
+    await drawMark("Arrow", [25, 18], [43, 18])
+    assert(isInk(await pixelAt(33, 18)))
+    await drawMark("Rectangle", [45, 27], [24, 11])
+    assert(isInk(await pixelAt(24, 21)))
+    await composition.getByRole("button", { name: "Move backward" }).click()
+    await composition.getByRole("button", { name: "Move backward" }).click()
+    await composition.getByRole("button", { name: "Move backward" }).click()
+    assert.deepEqual(await pixelAt(24, 21), [255, 255, 0, 255])
+    await composition.getByRole("button", { name: "Undo", exact: true }).click()
+    assert(isInk(await pixelAt(24, 21)))
+    const textArea = () => canvas.evaluate(image => Array.from(image.getContext("2d").getImageData(32, 20, 30, 17).data))
+    const beforeLabel = await textArea()
+    await markup.getByRole("button", { name: "Text", exact: true }).click()
+    await page.keyboard.press("Enter")
+    const label = composition.getByRole("textbox", { name: "Text label" })
+    await label.fill("Review")
+    assert.notDeepEqual(await textArea(), beforeLabel)
+    await composition.getByRole("button", { name: "Cancel", exact: true }).click()
+    assert.deepEqual(await textArea(), beforeLabel)
+    await page.keyboard.press("Enter")
+    await label.fill("Review")
+    await label.press("Escape")
+    await layers.getByRole("option", { name: "Review", exact: true }).waitFor({ state: "attached" })
+    const withLabel = await textArea()
+    assert.notDeepEqual(withLabel, beforeLabel)
+    await composition.getByRole("button", { name: "Undo", exact: true }).click()
+    assert.deepEqual(await textArea(), beforeLabel)
+    await composition.getByRole("button", { name: "Redo", exact: true }).click()
+    assert.deepEqual(await textArea(), withLabel)
+    await cropTool.click()
+    await page.keyboard.press("Escape")
+    assert.equal(await applyCrop.count(), 0)
+    assert.deepEqual(await textArea(), withLabel)
+    await cropTool.click()
+    await applyCrop.click()
+    const beforeRetry = await textArea()
+    await page.evaluate(() => { window.lastExport = null })
+    await composition.getByRole("button", { name: "Save image…" }).click()
+    await page.waitForFunction(() => !!window.lastExport?.composition)
+    assert.equal(await cropExportMatches({ x: 16, y: 10, width: 32, height: 20 }), true)
+    attachmentError = "Each recording can have up to 16 images."
+    await composition.getByRole("button", { name: "Add to Images" }).click()
+    await composition.getByRole("alert").getByText(attachmentError).waitFor()
+    assert.deepEqual(await textArea(), beforeRetry)
+    await cropSelection.waitFor()
+    assert.equal(fixtureImages.has(`/api/sessions/${annotationId}/images/fixture-image`), false)
+    attachmentError = ""
+    await composition.getByRole("button", { name: "Add to Images" }).click()
+    await composition.waitFor({ state: "hidden" })
+    await annotationPanel.getByRole("status").getByText("Composition added to Images.").waitFor()
+    const composedTile = annotationPanel.getByRole("button", { name: "Image 1", exact: true })
+    const savedCompositionImage = composedTile.getByRole("img")
+    const attachedComposition = await savedCompositionImage.evaluate(async image => {
+      await image.decode()
+      const canvas = document.createElement("canvas")
+      canvas.width = image.naturalWidth
+      canvas.height = image.naturalHeight
+      const context = canvas.getContext("2d")
+      context.drawImage(image, 0, 0)
+      return { width: canvas.width, height: canvas.height, pixel: [...context.getImageData(6, 16, 1, 1).data],
+        ink: [...context.getImageData(6, 4, 1, 1).data] }
+    })
+    assert.equal(attachedComposition.width, 32)
+    assert.equal(attachedComposition.height, 20)
+    const addedPixel = attachedComposition.pixel
+    assert(addedPixel[0] > 225 && addedPixel[1] > 220 && addedPixel[2] < 50, JSON.stringify(addedPixel))
+    assert(isInk(attachedComposition.ink), JSON.stringify(attachedComposition.ink))
+    assert.equal(await annotationPanel.getByRole("button", { name: "Screen capture at 0:00", exact: true }).count(), 2)
+    await annotationPanel.getByRole("button", { name: "Screen capture at 0:00", exact: true }).last().click()
+    await page.evaluate(() => {
+      navigator.clipboard.write = async ([item]) => {
+        if (window.clipboardUnavailable) throw new Error("Clipboard unavailable")
+        const bitmap = await createImageBitmap(await item.getType("image/png"))
+        const canvas = document.createElement("canvas")
+        canvas.width = bitmap.width
+        canvas.height = bitmap.height
+        const context = canvas.getContext("2d")
+        context.drawImage(bitmap, 0, 0)
+        window.copiedImage = { width: bitmap.width, height: bitmap.height, pixel: [...context.getImageData(0, 0, 1, 1).data] }
+        bitmap.close()
+      }
+    })
+    await captureViewer.getByRole("button", { name: "Copy image" }).click()
+    await captureViewer.getByText("Copied image.", { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.copiedImage), { width: 2, height: 2, pixel: [0, 0, 255, 255] })
+    await page.evaluate(() => { window.clipboardUnavailable = true })
+    await captureViewer.getByRole("button", { name: "Copy image" }).click()
+    await captureViewer.getByRole("alert").getByText("Clipboard unavailable").waitFor()
+    await page.evaluate(() => { window.clipboardUnavailable = false })
+    await captureViewer.getByRole("button", { name: "Save image…" }).click()
+    await captureViewer.getByText("Saved image.", { exact: true }).waitFor()
+    const legacyExport = await page.evaluate(() => window.lastExport)
+    assert.equal(legacyExport.kind, "session-image")
+    const crop = Buffer.from(legacyExport.crop, "base64")
+    assert.equal(crop.readUInt32BE(16), 2)
+    assert.equal(crop.readUInt32BE(20), 2)
+    await captureViewer.getByRole("button", { name: "Close image" }).click()
     await annotationPanel.getByRole("button", { name: /^Images/ }).click()
     assert.ok(Math.abs(await annotationPanel.evaluate(node => parseFloat(getComputedStyle(node).paddingBlockStart)) - notesPadding) < .1)
     assert.equal(new URL(page.url()).searchParams.get("tab"), "overview")
@@ -2706,6 +3049,27 @@ async function run() {
       await page.getByRole("status").getByText(`Session context and image${agent === "t3" ? " references" : "s"} sent to Agent notes in ${name}.`).waitFor()
       assert.deepEqual(await page.evaluate(() => window.sentToAgent), { id: annotationId, agent, target: "agent-notes", service: undefined, open: true })
     }
+    await page.evaluate(() => { window.fixtureManyAgentChats = true })
+    await chooseAgent("OpenCode")
+    const compactPicker = page.getByRole("dialog", { name: "Send to OpenCode" })
+    const lastChat = compactPicker.getByRole("radio", { name: /Extra chat 24/ })
+    await lastChat.waitFor()
+    const pickerViewport = page.viewportSize()
+    await page.setViewportSize({ width: 420, height: 290 })
+    await lastChat.check()
+    const pickerBounds = await compactPicker.boundingBox()
+    assert(pickerBounds.y >= 15 && pickerBounds.y + pickerBounds.height <= 275, JSON.stringify(pickerBounds))
+    const sendBounds = await compactPicker.getByRole("button", { name: "Send context" }).boundingBox()
+    assert(sendBounds.y >= 15 && sendBounds.y + sendBounds.height <= 275, JSON.stringify(sendBounds))
+    const compactBody = compactPicker.locator(".annotation-destination-body")
+    assert.equal(await compactBody.evaluate(body => body.scrollHeight > body.clientHeight && body.scrollTop > 0), true)
+    await compactPicker.getByRole("checkbox", { name: /Automatically send future/ }).check()
+    await compactPicker.getByRole("button", { name: "Cancel" }).click()
+    await compactPicker.waitFor({ state: "hidden" })
+    await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Send to your agent")
+    assert.equal(await page.evaluate(() => window.sentAnnotation), undefined)
+    await page.setViewportSize(pickerViewport)
+    await page.evaluate(() => { window.fixtureManyAgentChats = false })
     await chooseAgent("OpenCode")
     const destinationPicker = page.getByRole("dialog", { name: "Send to OpenCode" })
     await destinationPicker.getByRole("radio", { name: /fixture release/i }).waitFor()
@@ -2837,6 +3201,8 @@ async function run() {
     await button("Open narration player").click()
     await button("Close audio player").waitFor()
     annotated.annotation = paintedAnnotation
+    // Release this fixture's composition after exercising the session handoff.
+    fixtureImages.delete(`/api/sessions/${annotationId}/images/fixture-image`)
     await page.goto(`http://127.0.0.1:18997/?session=${meetingId}&tab=annotation`)
     await page.getByRole("tabpanel", { name: "Overview" }).waitFor()
     assert.equal(new URL(page.url()).searchParams.get("tab"), "overview")
@@ -2854,6 +3220,11 @@ async function run() {
     await meetingImages.getByRole("button", { name: "Image 1", exact: true }).click()
     const imageViewer = page.getByRole("dialog", { name: "Image 1" })
     await imageViewer.getByRole("img", { name: "Image 1" }).waitFor()
+    await imageViewer.getByRole("button", { name: "Save image…" }).click()
+    await imageViewer.getByText("Saved image.", { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.lastExport), {
+      id: meetingId, kind: "session-image", imageId: "fixture-image",
+    })
     await imageViewer.getByRole("button", { name: "Close image" }).click()
     await page.reload()
     await meetingImages.getByRole("button", { name: "Expand images", exact: true }).click()
@@ -3229,7 +3600,7 @@ async function run() {
       new URL(response.url()).pathname === `/api/personal-note-drafts/${meetingId}`)
     releaseLiveNote()
     await noteSaved
-    assert.equal(liveNoteWrite.revision, 0)
+    assert.equal(liveNoteWrite.revision, 1)
     saved.status = "complete"
     await page.getByRole("tab", { name: "Overview", exact: true }).waitFor()
     assert.equal(await liveEditor.evaluate(node => node === window.liveEditorBeforeStop), true)

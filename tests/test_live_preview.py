@@ -828,6 +828,44 @@ class SharedLiveAndStopTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(*list(state.jobs))
             self.assertFalse(state.inference.active)
 
+    async def test_macos_meeting_stop_returns_capture_failure(self):
+        with TemporaryDirectory() as temp:
+            wav = Path(temp) / "meeting.wav"
+            marker = wav.with_suffix(".recording")
+            marker.write_bytes(b"{}")
+            bridge = mac_bridge.MacBridge(Path(temp), SimpleNamespace())
+            bridge.connected = True
+            meeting_id = str(uuid4())
+            events = asyncio.Queue()
+            child = SimpleNamespace(returncode=None, stdin=Mock(), wait=AsyncMock(return_value=0))
+            child.stdin.drain = AsyncMock()
+            take = mac_bridge.Capture(
+                child=child,
+                stage={"id": str(uuid4()), "path": str(wav)},
+                marker=marker.open("r+b"),
+                settings={},
+                state={"meeting": meeting_id, "mode": "both", "warm": True},
+                global_dictation=False,
+                warm_events=events,
+            )
+            bridge.captures["recording"] = take
+            reason = "The microphone disconnected before saving any audio."
+            with (patch.object(bridge, "live_preview", new_callable=AsyncMock),
+                  patch.object(bridge, "api", new_callable=AsyncMock) as api,
+                  patch.object(bridge, "reconcile_warm", new_callable=AsyncMock),
+                  patch.object(mac_bridge, "emit") as emit, patch.object(mac_bridge, "write_event")):
+                take.job = asyncio.create_task(bridge.record_events("recording", take))
+                stop = asyncio.create_task(bridge.dispatch("jard.stopMeeting", {"meeting": meeting_id}))
+                await asyncio.sleep(0)
+                child.stdin.write.assert_called_once()
+                await events.put({"event": "error", "message": reason})
+                await events.put({"event": "takeEnded"})
+                with self.assertRaisesRegex(ValueError, reason):
+                    await asyncio.wait_for(stop, 1)
+                api.assert_awaited_once_with("DELETE", "native/staging/" + take.stage["id"])
+                emit.assert_called_once_with("error", message=reason, meeting=meeting_id)
+                self.assertIsNone(bridge.captures.get("recording"))
+
     async def test_macos_stop_logs_preview_exception_commits_recording_and_preserves_stop_cancel(self):
         with TemporaryDirectory() as temp:
             wav = Path(temp) / "meeting.wav"

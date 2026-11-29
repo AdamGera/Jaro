@@ -3,6 +3,7 @@ import errno
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import plistlib
 import shutil
 import struct
 import subprocess
@@ -79,6 +80,57 @@ class SessionStoreTests(unittest.TestCase):
             if older:
                 db.execute("UPDATE sessions SET options=json_remove(options,'$.annotationRetentionEligible') WHERE id=?", (key,))
         return key, movie
+
+    def test_reveal_and_trash_do_not_start_an_overview(self):
+        from saved_annotations import revealable_annotation
+
+        key, video = self.retention_annotation(0)
+        with self.store.connection() as db:
+            db.execute("DELETE FROM overviews WHERE id=?", (key,))
+        self.assertEqual(revealable_annotation(self.store, key), video)
+        with self.store.connection() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM overviews WHERE id=?", (key,)).fetchone())
+        self.store.trash_annotation(key, trash=self.send_to_fixture_trash)
+        self.assertFalse(video.exists())
+        self.assertFalse(self.store.exists(key))
+
+    def test_manual_annotation_trash_keeps_data_until_the_archive_is_in_trash(self):
+        key, video = self.retention_annotation(0, older=True)
+        pending, pending_video = self.retention_annotation(0, pending_writing=True)
+        with self.store.connection() as db:
+            annotation_retention.set_policy(db, None, None, False)
+            db.execute("INSERT INTO workspace_drafts VALUES (?, ?, ?)",
+                       (f"jard.personalNotes.{key}", key, '{"revision":0,"document":{"type":"doc"}}'))
+
+        with self.assertRaises(MissingSession):
+            self.store.trash_annotation(self.key, trash=self.send_to_fixture_trash)
+        with self.assertRaisesRegex(ValueError, "finish"):
+            self.store.trash_annotation(pending, trash=self.send_to_fixture_trash)
+        self.assertTrue(pending_video.is_file())
+
+        with self.assertRaisesRegex(ValueError, "save any drafts"):
+            self.store.trash_annotation(key, trash=self.send_to_fixture_trash)
+        self.assertTrue(video.is_file())
+        with self.store.connection() as db:
+            db.execute("DELETE FROM workspace_drafts WHERE session=?", (key,))
+
+        def unavailable(_path):
+            raise OSError("Trash unavailable")
+
+        with self.assertRaisesRegex(OSError, "Trash unavailable"):
+            self.store.trash_annotation(key, trash=unavailable)
+        self.assertEqual(video.read_bytes(), b"fixture movie")
+        self.assertEqual(self.store.get(key)["transcript"]["text"], "Look at this chart.")
+        self.assertFalse(list(self.trash.iterdir()))
+
+        self.store.trash_annotation(key, trash=self.send_to_fixture_trash)
+        with self.assertRaises(MissingSession):
+            self.store.get(key)
+        self.assertFalse(video.exists())
+        archive = self.trash / f"Jaro Annotation {key}"
+        self.assertEqual((archive / "Capture" / video.name).read_bytes(), b"fixture movie")
+        self.assertEqual((archive / "Capture/contact-sheet.png").read_bytes(), b"fixture sheet")
+        self.assertIn("Look at this chart.", (archive / "Narration.md").read_text())
 
     def test_annotation_folder_is_pinned_and_a_replaced_mount_does_not_expire_data(self):
         original = self.root / "External"
@@ -771,25 +823,45 @@ class SessionStoreTests(unittest.TestCase):
 
     def test_meeting_and_mcp_search_use_the_saved_glossary_with_timestamps(self):
         from meeting_mcp import call as mcp_call
+        from portable_dictation_history import PortableDictationHistory
+        from saved_dictations import preferences_path, search_vocabulary
 
         self.store.set_meeting_retention_days(0)
         key, _ = self.create_meeting()
         reader = SessionStore(self.store.root, read_only=True)
         before = reader.path.read_bytes()
-        snapshot = {"JardSystemDictation": {
-            "vocabulary": "Agendaforge", "vocabularySoundsLike": {"agendaforge": ["the agenda"]}}}
-        with patch("saved_dictations.read_private_history_plist", return_value=snapshot) as preferences:
+        environment = {"RUMBLE_DATA_DIR": str(reader.root), "RUMBLE_PORT": "1"}
+        if sys.platform == "darwin":
+            environment.update(HOME=str(self.root), JARD_DESKTOP_BUNDLE_ID="local.jaraudio.test")
+        with patch.dict(os.environ, environment):
+            if sys.platform == "darwin":
+                glossary = preferences_path()
+                glossary.parent.mkdir(parents=True)
+                glossary.write_bytes(plistlib.dumps({"JardSystemDictation": {
+                    "vocabulary": "Agendaforge", "vocabularySoundsLike": {"agendaforge": ["the agenda"]}}}))
+                glossary.chmod(0o600)
+            else:
+                history = PortableDictationHistory(reader.root)
+                history.initialize()
+                self.assertTrue(history.save_vocabulary([], [{"term": "Agendaforge", "soundsLike": ["the agenda"]}]))
+                glossary = history.path
+            saved = glossary.read_bytes()
             args = {"query": "Agendaforge", "meeting_id": key}
-            hits = search_meetings(reader, args["query"], identifier=key)
+            with patch("saved_dictations.search_vocabulary", wraps=search_vocabulary) as preferences:
+                hits = search_meetings(reader, args["query"], identifier=key)
+                self.assertEqual(mcp_call(reader, "search_transcripts", args)["passages"], hits)
+                self.assertEqual(mcp_call(reader, "search_transcripts", {**args, "fuzzy": False})["passages"], [])
+                self.assertEqual(preferences.call_count, 2)
+            cli = [sys.executable, str(ENGINE_ROOT / "jardctl.py"), "meetings", "search",
+                   args["query"], "--meeting", key, "--json"]
+            self.assertEqual(json.loads(subprocess.check_output(cli, timeout=10)), hits)
             self.assertEqual(len(hits), 1)
             self.assertEqual(hits[0]["snippet"], "Send **the** **agenda**.")
             self.assertEqual(hits[0]["route"], f"/?session={key}&tab=transcript&at=8")
             created = datetime.fromisoformat(reader.get(key)["created"]).astimezone(timezone.utc)
             self.assertEqual(datetime.fromisoformat(hits[0]["absoluteTime"]).astimezone(timezone.utc),
                              (created + timedelta(seconds=8)).replace(microsecond=created.microsecond // 1000 * 1000))
-            self.assertEqual(mcp_call(reader, "search_transcripts", args)["passages"], hits)
-            self.assertEqual(mcp_call(reader, "search_transcripts", {**args, "fuzzy": False})["passages"], [])
-            self.assertEqual(preferences.call_count, 2)
+            self.assertEqual(saved, glossary.read_bytes())
         self.assertEqual(before, reader.path.read_bytes())
 
     def test_companion_search_counts_before_limiting_and_returns_neighboring_speech(self):

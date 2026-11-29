@@ -61,6 +61,7 @@ def stage_host(target, host):
     install(host.with_name("jaro-focused-window"), target / "bin/jaro-focused-window", 0o755)
     install(host.with_name("jaro-wayland-clipboard"), target / "bin/jaro-wayland-clipboard", 0o755)
     install(host.with_name("jaro-save-video"), target / "bin/jaro-save-video", 0o755)
+    install(host.with_name("jaro-pulse-capture"), target / "bin/jaro-pulse-capture", 0o755)
 
 
 def build(host, dist, output, revision, wheelhouse, sdk):
@@ -125,12 +126,12 @@ Maintainer: Jard <support@jard.ai>
 Section: sound
 Priority: optional
 Installed-Size: {installed_kib}
-Depends: python{PYTHON_VERSION}, ffmpeg, pulseaudio-utils, libgtk-4-1, libwebkitgtk-6.0-4, libglib2.0-bin,
+Depends: python{PYTHON_VERSION}, ffmpeg, libpulse0, pulseaudio-utils, libgtk-4-1, libwebkitgtk-6.0-4, libglib2.0-bin,
  python3-gi, gir1.2-gstreamer-1.0, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad,
  libgcc-s1, libstdc++6, libgomp1{layer_shell_dependency}, libx11-6, libxext6, libwayland-client0, libxkbcommon0,
  ca-certificates, curl, openssl, util-linux,
  xclip, wl-clipboard
-Recommends: xdg-desktop-portal, at-spi2-core, wtype
+Recommends: xdg-desktop-portal, at-spi2-core, wtype, pipewire-bin
 Homepage: https://www.jard.ai/
 Description: Local audio recording, transcription, and dictation
  Jaro records audio and transcribes it on this computer with local models.

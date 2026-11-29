@@ -1,8 +1,10 @@
+import AppKit
 import AVFoundation
 import CoreAudio
 import CoreGraphics
 import CoreMedia
 import Darwin
+import Foundation
 import ScreenCaptureKit
 
 enum MeetingSystemAudioMode: String {
@@ -68,7 +70,194 @@ private func checkAudioTap(_ status: OSStatus, _ action: String) throws {
     if status != noErr { throw AudioTapError(action: action, status: status) }
 }
 
+func defaultMeetingOutput() -> AudioDeviceID? {
+    defaultAudioDevice(kAudioHardwarePropertyDefaultOutputDevice)
+}
+
+struct MeetingOutputDevice {
+    let device: AudioDeviceID
+    let uid: String
+    let name: String
+}
+
+func meetingOutputDevices() -> [MeetingOutputDevice]? {
+    guard let devices = audioSystemObjectIDs(kAudioHardwarePropertyDevices) else { return nil }
+    let defaultID = defaultMeetingOutput()
+    return devices.compactMap { id in
+        var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+            mScope: kAudioDevicePropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &size) == noErr, size > 0,
+              let uid = audioDeviceString(kAudioDevicePropertyDeviceUID, of: id), !uid.isEmpty,
+              !uid.hasPrefix("local.jardaudio.meeting.") else { return nil }
+        return MeetingOutputDevice(device: id, uid: uid, name: audioDeviceString(kAudioObjectPropertyName, of: id) ?? uid)
+    }.sorted { left, right in
+        if (left.device == defaultID) != (right.device == defaultID) { return left.device == defaultID }
+        return left.name.localizedStandardCompare(right.name) == .orderedAscending
+    }
+}
+
+func applicationPlaybackID(_ bundle: String, processName: String?) -> String? {
+    let id = bundle.lowercased()
+    guard !id.isEmpty else { return nil }
+    if id.hasPrefix("com.apple.webkit.") {
+        // An unattributed WebKit service could belong to any app embedding WebKit.
+        return ["com.apple.safari", "com.apple.safaritechnologypreview"].first {
+            meetingInputMatches($0, bundle: bundle, processName: processName)
+        }
+    }
+    return id
+}
+
+private struct MeetingPlaybackProcess {
+    let object: AudioObjectID
+    let bundle: String
+    let label: String
+    let playing: Bool
+}
+
+private func enclosingApplication(pid: pid_t, running: NSRunningApplication?) -> Bundle? {
+    let path: String
+    if let url = running?.bundleURL {
+        path = url.path
+    } else {
+        var bytes = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        guard proc_pidpath(pid, &bytes, UInt32(bytes.count)) > 0 else { return nil }
+        path = String(cString: bytes)
+    }
+    // Nested browser and Electron helpers belong to the outer application bundle.
+    let components = (path as NSString).pathComponents
+    guard let index = components.firstIndex(where: { $0.lowercased().hasSuffix(".app") }) else { return nil }
+    return Bundle(path: NSString.path(withComponents: Array(components[...index])))
+}
+
+private func meetingPlaybackProcesses(hostPID: pid_t?) -> [MeetingPlaybackProcess]? {
+    guard let objects = audioSystemObjectIDs(kAudioHardwarePropertyProcessObjectList) else { return nil }
+    let own = captureHostBundleID()?.lowercased()
+    let excluded = Set([getpid(), getppid(), hostPID].compactMap { $0 })
+    return autoreleasepool {
+        objects.compactMap { object in
+            var address = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyPID,
+                mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            var pid: pid_t = 0
+            var size = UInt32(MemoryLayout.size(ofValue: pid))
+            guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &pid) == noErr,
+                  pid > 1, !excluded.contains(pid) else { return nil }
+            let running = NSRunningApplication(processIdentifier: pid)
+            let reported = audioDeviceString(kAudioProcessPropertyBundleID, of: object)
+            let enclosing = enclosingApplication(pid: pid, running: running)
+            guard let raw = enclosing?.bundleIdentifier ?? running?.bundleIdentifier ?? reported,
+                  let bundle = applicationPlaybackID(raw, processName: running?.localizedName),
+                  bundle != own, reported?.lowercased() != own || own == nil else { return nil }
+            let label = enclosing?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
+                ?? enclosing?.object(forInfoDictionaryKey: "CFBundleName") as? String ?? running?.localizedName ?? raw
+            address.mSelector = kAudioProcessPropertyIsRunningOutput
+            var playing: UInt32 = 0
+            size = UInt32(MemoryLayout.size(ofValue: playing))
+            let active = AudioObjectGetPropertyData(object, &address, 0, nil, &size, &playing) == noErr && playing != 0
+            return MeetingPlaybackProcess(object: object, bundle: bundle, label: label, playing: active)
+        }
+    }
+}
+
+func playingMeetingApplications() -> [[String: String]] {
+    var applications = [String: String]()
+    for process in meetingPlaybackProcesses(hostPID: nil) ?? [] where process.playing {
+        applications[process.bundle] = process.label
+    }
+    return applications.sorted { $0.value.localizedStandardCompare($1.value) == .orderedAscending }
+        .map { ["id": "app:" + $0.key, "label": $0.value] }
+}
+
+private struct SelectedMeetingApplication {
+    let bundle: String
+    let processes: Set<AudioObjectID>
+    private var pollAt: Double = 0
+    private(set) var changed = false
+    private(set) var activeSince: Double?
+
+    init(bundle: String, processes: [MeetingPlaybackProcess], now: Double) {
+        self.bundle = bundle
+        self.processes = Set(processes.map(\.object))
+        activeSince = processes.contains(where: \.playing) ? now : nil
+        pollAt = now + 2
+    }
+
+    mutating func refresh(at now: Double, hostPID: pid_t?) {
+        guard now >= pollAt else { return }
+        pollAt = now + 2
+        guard let current = meetingPlaybackProcesses(hostPID: hostPID)?.filter({ $0.bundle == bundle }) else { return }
+        changed = Set(current.map(\.object)) != processes
+        activeSince = current.contains(where: \.playing) ? activeSince ?? now : nil
+    }
+}
+
+struct MeetingOutputPreference {
+    let path: String?
+    private var current: String?
+    private var pollAt = -Double.infinity
+
+    init(path: String?) { self.path = path }
+
+    mutating func read(at now: Double = hostSeconds()) -> String? {
+        guard let path, now >= pollAt else { return current }
+        pollAt = now + 1
+        // Atomic replacement may leave a previously opened file behind. Use only complete values.
+        guard let file = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else { return current }
+        defer { try? file.close() }
+        guard let bytes = try? file.read(upToCount: 8193), bytes.count <= 8192,
+              let text = String(data: bytes, encoding: .utf8) else { return current }
+        let lines = text.components(separatedBy: "\n")
+        guard lines.count == 4, lines[0] == "0" || lines[0] == "1", lines[3].isEmpty,
+              !lines[1].contains("\0"), !lines[1].contains("\r") else { return current }
+        current = lines[0] == "1" && !lines[1].isEmpty ? lines[1] : nil
+        return current
+    }
+}
+
+private struct SelectedMeetingOutput {
+    let device: MeetingOutputDevice
+    private var pollAt = -Double.infinity
+    private(set) var missing = false
+    private(set) var activeSince: Double?
+
+    init(device: MeetingOutputDevice) { self.device = device }
+
+    mutating func refresh(at now: Double) {
+        guard now >= pollAt else { return }
+        pollAt = now + 2
+        if let devices = meetingOutputDevices(),
+           !devices.contains(where: { $0.device == device.device && $0.uid == device.uid }) {
+            missing = true
+            return
+        }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout.size(ofValue: running))
+        if AudioObjectGetPropertyData(device.device, &address, 0, nil, &size, &running) == noErr {
+            activeSince = running == 0 ? nil : activeSince ?? now
+        }
+    }
+}
+
 // Startup hands ownership to the stop worker. The audio callback doesn't access these handles.
+private enum MeetingTapRoute {
+    case all, device(String), application([AudioObjectID])
+}
+
+func meetingTapFormat(_ stream: AudioStreamBasicDescription) -> AVAudioFormat? {
+    var stream = stream
+    let channels = stream.mChannelsPerFrame
+    guard stream.mFormatID == kAudioFormatLinearPCM, (1...32).contains(channels),
+          stream.mBytesPerFrame > 0, stream.mSampleRate.isFinite, stream.mSampleRate > 0 else { return nil }
+    if channels > 2 {
+        guard let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | channels) else { return nil }
+        return AVAudioFormat(streamDescription: &stream, channelLayout: layout)
+    }
+    return AVAudioFormat(streamDescription: &stream)
+}
+
 private final class MeetingAudioTap: @unchecked Sendable {
     private var tap: AudioObjectID = 0
     private var device: AudioObjectID = 0
@@ -85,13 +274,22 @@ private final class MeetingAudioTap: @unchecked Sendable {
                                           UInt32(MemoryLayout.size(ofValue: pid)), &pid, &size, &id) == noErr && id != 0 ? id : nil
     }
 
-    init(hostPID: pid_t?, deliver: @escaping (UnsafePointer<AudioBufferList>, AudioTimeStamp, AVAudioFormat) -> Void) throws {
+    init(hostPID: pid_t?, route: MeetingTapRoute,
+         deliver: @escaping (UnsafePointer<AudioBufferList>, AudioTimeStamp, AVAudioFormat) -> Void) throws {
         let excluded = [getpid(), getppid(), hostPID].compactMap { $0 }.compactMap(Self.audioProcess)
-        let description = CATapDescription(monoGlobalTapButExcludeProcesses: excluded)
+        let description: CATapDescription
+        switch route {
+        case let .device(outputUID):
+            description = CATapDescription(excludingProcesses: excluded, deviceUID: outputUID, stream: 0)
+        case let .application(processes):
+            description = CATapDescription(monoMixdownOfProcesses: processes)
+        case .all:
+            description = CATapDescription(monoGlobalTapButExcludeProcesses: excluded)
+        }
         description.name = "Jaro Meeting Audio"
         description.isPrivate = true
         description.muteBehavior = .unmuted
-        if #available(macOS 26.0, *), let bundle = captureHostBundleID() {
+        if #available(macOS 26.0, *), case .all = route, let bundle = captureHostBundleID() {
             description.bundleIDs = [bundle]
             description.isProcessRestoreEnabled = true
         }
@@ -102,8 +300,7 @@ private final class MeetingAudioTap: @unchecked Sendable {
             var asbd = AudioStreamBasicDescription()
             var size = UInt32(MemoryLayout.size(ofValue: asbd))
             try checkAudioTap(AudioObjectGetPropertyData(tap, &address, 0, nil, &size, &asbd), "get the tap format")
-            guard let format = AVAudioFormat(streamDescription: &asbd), format.commonFormat == .pcmFormatFloat32,
-                  format.channelCount == 1, format.sampleRate.isFinite, format.sampleRate > 0 else {
+            guard let format = meetingTapFormat(asbd) else {
                 throw CaptureError("Mac audio returned an unsupported process tap format.")
             }
             let aggregate: [String: Any] = [
@@ -116,7 +313,18 @@ private final class MeetingAudioTap: @unchecked Sendable {
                     kAudioSubTapDriftCompensationKey: true,
                 ]],
             ]
-            try checkAudioTap(AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &device), "create a tap device")
+            var aggregateStatus: OSStatus?
+            if case let .device(outputUID) = route {
+                var clocked = aggregate
+                clocked[kAudioAggregateDeviceMainSubDeviceKey] = outputUID
+                clocked[kAudioAggregateDeviceClockDeviceKey] = outputUID
+                aggregateStatus = AudioHardwareCreateAggregateDevice(clocked as CFDictionary, &device)
+            }
+            if aggregateStatus != noErr {
+                // The tap still names the selected device if Core Audio refuses the extra clock binding.
+                if device != 0 { AudioHardwareDestroyAggregateDevice(device); device = 0 }
+                try checkAudioTap(AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &device), "create a tap device")
+            }
             try checkAudioTap(AudioDeviceCreateIOProcIDWithBlock(&callback, device, nil) { _, input, time, _, _ in
                 deliver(input, time.pointee, format)
             }, "attach the tap callback")
@@ -143,7 +351,7 @@ private final class MeetingAudioTap: @unchecked Sendable {
 }
 
 private func defaultOutputUID() -> String? {
-    defaultAudioDevice(kAudioHardwarePropertyDefaultOutputDevice).flatMap { audioDeviceString(kAudioDevicePropertyDeviceUID, of: $0) }
+    defaultMeetingOutput().flatMap { audioDeviceString(kAudioDevicePropertyDeviceUID, of: $0) }
 }
 
 // Only the process tap binds to the default output. Check it from the supervisor, outside audio callbacks.
@@ -180,12 +388,13 @@ struct MeetingSystemAudioHealth {
 
     init(openedAt: Double) { self.openedAt = openedAt }
 
-    func readiness(for backend: MeetingSystemAudioMode, at now: Double) -> MeetingSystemAudioReadiness {
+    func readiness(for backend: MeetingSystemAudioMode, at now: Double,
+                   scoped: Bool = false, expectedSince: Double? = nil) -> MeetingSystemAudioReadiness {
         if permissionDenied { return .permissionDenied }
-        if failed || (zeroFramesAfterSignal ?? 0) >= Self.silenceLimit { return .failed }
+        if failed || (!scoped && (zeroFramesAfterSignal ?? 0) >= Self.silenceLimit) { return .failed }
         // ScreenCaptureKit can pause audio callbacks while the Mac is quiet.
-        if backend == .screen { return .ready }
-        if now - (lastPacketAt ?? openedAt) >= 3 { return .failed }
+        if backend == .screen || (scoped && expectedSince == nil) { return .ready }
+        if now - max(lastPacketAt ?? openedAt, expectedSince ?? openedAt) >= 3 { return .failed }
         return lastPacketAt == nil ? .waiting : .ready
     }
 
@@ -207,7 +416,7 @@ protocol MeetingSystemAudioConnection {
     func stop() async
 }
 
-typealias MeetingSystemAudioOpener = (MeetingSystemAudioMode, pid_t?, @escaping ([Float], Double) -> Void) async throws
+typealias MeetingSystemAudioOpener = (MeetingSystemAudioMode, pid_t?, String?, @escaping ([Float], Double) -> Void) async throws
     -> any MeetingSystemAudioConnection
 
 private final class MeetingSystemAudioSlots: @unchecked Sendable {
@@ -259,7 +468,7 @@ private final class MeetingSystemAudioOpen: @unchecked Sendable {
         lock.withLock { if case .active = state { work() } }
     }
 
-    func run(backend: MeetingSystemAudioMode, hostPID: pid_t?, timeout: Duration,
+    func run(backend: MeetingSystemAudioMode, hostPID: pid_t?, sourceID: String?, timeout: Duration,
              open: @escaping MeetingSystemAudioOpener,
              receive: @escaping ([Float], Double) -> Void) async -> MeetingSystemAudioOpenResult {
         let slots = MeetingSystemAudioSlots.shared
@@ -283,7 +492,7 @@ private final class MeetingSystemAudioOpen: @unchecked Sendable {
                 // the backend slot until a late connection has been stopped.
                 Task.detached {
                     do {
-                        let source = try await open(backend, hostPID) { samples, time in
+                        let source = try await open(backend, hostPID, sourceID) { samples, time in
                             self.deliver { receive(samples, time) }
                         }
                         if ContinuousClock.now < deadline && self.resolve(.connected(source)) { return }
@@ -315,19 +524,42 @@ private final class MeetingSystemAudioSource: NSObject, SCStreamDelegate, SCStre
     private var screen: SCStream?
     private var tap: MeetingAudioTap?
     private var outputRoute: MeetingOutputRoute?
+    private var selectedOutput: SelectedMeetingOutput?
+    private var selectedApplication: SelectedMeetingApplication?
+    private var hostPID: pid_t?
 
     init(backend: MeetingSystemAudioMode, receive: @escaping ([Float], Double) -> Void) {
         self.backend = backend
         self.receive = receive
     }
 
-    func start(hostPID: pid_t?) async throws {
+    func start(hostPID: pid_t?, sourceID: String?) async throws {
         if backend == .tap {
-            outputRoute = MeetingOutputRoute(at: hostSeconds(), uid: defaultOutputUID())
+            self.hostPID = hostPID
+            let route: MeetingTapRoute
+            if let sourceID, sourceID.hasPrefix("app:") {
+                let bundle = String(sourceID.dropFirst(4))
+                guard let processes = meetingPlaybackProcesses(hostPID: hostPID)?.filter({ $0.bundle == bundle }),
+                      !processes.isEmpty else {
+                    throw CaptureError("The selected app has no Mac audio source.")
+                }
+                let app = SelectedMeetingApplication(bundle: bundle, processes: processes, now: hostSeconds())
+                route = .application(app.processes.sorted())
+                selectedApplication = app
+            } else if let sourceID {
+                guard let output = meetingOutputDevices()?.first(where: { $0.uid == sourceID }) else {
+                    throw CaptureError("The selected Mac audio output is unavailable.")
+                }
+                selectedOutput = SelectedMeetingOutput(device: output)
+                route = .device(output.uid)
+            } else {
+                outputRoute = MeetingOutputRoute(at: hostSeconds(), uid: defaultOutputUID())
+                route = .all
+            }
             tap = try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     continuation.resume(with: Result {
-                        try MeetingAudioTap(hostPID: hostPID) { [weak self] input, time, format in
+                        try MeetingAudioTap(hostPID: hostPID, route: route) { [weak self] input, time, format in
                             self?.receiveTap(input, at: time, format: format)
                         }
                     })
@@ -359,7 +591,13 @@ private final class MeetingSystemAudioSource: NSObject, SCStreamDelegate, SCStre
     var readiness: MeetingSystemAudioReadiness {
         let now = hostSeconds()
         if outputRoute?.changed(at: now, read: defaultOutputUID) == true { return .failed }
-        return healthLock.withLock { health.readiness(for: backend, at: now) }
+        selectedOutput?.refresh(at: now)
+        selectedApplication?.refresh(at: now, hostPID: hostPID)
+        if selectedOutput?.missing == true || selectedApplication?.changed == true { return .failed }
+        return healthLock.withLock {
+            health.readiness(for: backend, at: now, scoped: selectedOutput != nil || selectedApplication != nil,
+                             expectedSince: selectedOutput?.activeSince ?? selectedApplication?.activeSince)
+        }
     }
 
     private func fail() { healthLock.withLock { health.failed = true } }
@@ -370,20 +608,33 @@ private final class MeetingSystemAudioSource: NSObject, SCStreamDelegate, SCStre
     }
 
     private func receiveTap(_ input: UnsafePointer<AudioBufferList>, at time: AudioTimeStamp, format: AVAudioFormat) {
-        guard input.pointee.mNumberBuffers > 0 else { return }
-        let buffer = input.pointee.mBuffers
-        let count = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size
-        guard count > 0, count <= 65_536, let data = buffer.mData else { return }
+        let source = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
+        let bytesPerFrame = Int(format.streamDescription.pointee.mBytesPerFrame)
+        let count = Int(source.first?.mDataByteSize ?? 0) / bytesPerFrame
+        guard count > 0, count <= 65_536 else { return }
         guard pending.wait(timeout: .now()) == .success else { return }
-        let floats = Array(UnsafeBufferPointer(start: data.assumingMemoryBound(to: Float.self), count: count))
+        guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)) else {
+            pending.signal()
+            fail()
+            return
+        }
+        pcm.frameLength = AVAudioFrameCount(count)
+        let destination = UnsafeMutableAudioBufferListPointer(pcm.mutableAudioBufferList)
+        let byteCount = count * bytesPerFrame
+        guard source.count == destination.count,
+              source.allSatisfy({ $0.mData != nil && $0.mDataByteSize >= byteCount }),
+              destination.allSatisfy({ $0.mData != nil && $0.mDataByteSize >= byteCount }) else {
+            pending.signal()
+            fail()
+            return
+        }
+        for index in source.indices {
+            destination[index].mData!.copyMemory(from: source[index].mData!, byteCount: byteCount)
+        }
         let capturedAt = time.mFlags.contains(.hostTimeValid)
             ? AVAudioTime.seconds(forHostTime: time.mHostTime) : hostSeconds() - Double(count) / format.sampleRate
         queue.async {
             defer { self.pending.signal() }
-            guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count)),
-                  let samples = pcm.floatChannelData else { self.fail(); return }
-            pcm.frameLength = AVAudioFrameCount(count)
-            floats.withUnsafeBufferPointer { samples[0].update(from: $0.baseAddress!, count: count) }
             do { try self.converter.append(pcm, at: capturedAt, emit: self.forward) }
             catch { self.fail() }
         }
@@ -404,11 +655,11 @@ private final class MeetingSystemAudioSource: NSObject, SCStreamDelegate, SCStre
     }
 }
 
-func openMeetingSystemAudio(_ backend: MeetingSystemAudioMode, hostPID: pid_t?,
+func openMeetingSystemAudio(_ backend: MeetingSystemAudioMode, hostPID: pid_t?, sourceID: String?,
                             receive: @escaping ([Float], Double) -> Void) async throws -> any MeetingSystemAudioConnection {
     let source = MeetingSystemAudioSource(backend: backend, receive: receive)
     do {
-        try await source.start(hostPID: hostPID)
+        try await source.start(hostPID: hostPID, sourceID: sourceID)
         return source
     } catch {
         await source.stop()
@@ -442,6 +693,7 @@ func superviseMeetingSystemAudio(mode: MeetingSystemAudioMode, hostPID: pid_t?,
                                  receive: @escaping (UUID, [Float], Double) -> Void,
                                  change: (Bool, MeetingSystemAudioMode?) -> Void,
                                  permissionDenied: () -> Void = {},
+                                 selectedSourceID: @escaping () -> String? = { nil },
                                  open: @escaping MeetingSystemAudioOpener = openMeetingSystemAudio,
                                  openTimeout: Duration = .seconds(3),
                                  pause: (Duration) async -> Bool = { duration in
@@ -453,31 +705,42 @@ func superviseMeetingSystemAudio(mode: MeetingSystemAudioMode, hostPID: pid_t?,
                                      = waitForMeetingSystemAudioRetry) async {
     var delay = 1
     var unavailable = false
+    var deniedOutput: String?
     let slots = MeetingSystemAudioSlots.shared
     func reportUnavailable() {
         if !unavailable { change(false, nil); unavailable = true }
     }
-    while !Task.isCancelled {
+    captureLoop: while !Task.isCancelled {
+        let selected = selectedSourceID()
+        if deniedOutput != selected { deniedOutput = nil }
         let consoleWasAvailable = consoleAvailable()
         var blocked = [MeetingSystemAudioMode]()
-        for backend in mode.backends {
+        // A ScreenCaptureKit fallback would record other devices too.
+        for backend in selected == nil ? mode.backends : [.tap] {
             if slots.isReserved(backend) {
                 blocked.append(backend)
                 continue
             }
             let id = UUID()
             let attempt = MeetingSystemAudioOpen()
-            let result = await attempt.run(backend: backend, hostPID: hostPID, timeout: openTimeout, open: open,
+            let result = await attempt.run(backend: backend, hostPID: hostPID, sourceID: selected,
+                                           timeout: openTimeout, open: open,
                                            receive: { samples, time in receive(id, samples, time) })
             guard case let .connected(source) = result else {
                 if Task.isCancelled { return }
-                if case .permissionDenied = result { permissionDenied(); return }
+                if selectedSourceID() != selected { delay = 1; continue captureLoop }
+                if case .permissionDenied = result {
+                    if selected == nil { permissionDenied(); return }
+                    if deniedOutput != selected { permissionDenied(); deniedOutput = selected }
+                    unavailable = true
+                    break
+                }
                 reportUnavailable()
                 continue
             }
             var readyAt: Double?
             var failure: MeetingSystemAudioReadiness?
-            while !Task.isCancelled {
+            while !Task.isCancelled && selectedSourceID() == selected {
                 let readiness = source.readiness
                 if readiness == .failed || readiness == .permissionDenied {
                     failure = readiness
@@ -487,10 +750,12 @@ func superviseMeetingSystemAudio(mode: MeetingSystemAudioMode, hostPID: pid_t?,
                     readyAt = hostSeconds()
                     change(true, backend)
                     unavailable = false
+                    deniedOutput = nil
                 }
                 if !(await pause(.milliseconds(250))) { break }
             }
-            if failure == nil || Task.isCancelled {
+            let selectionChanged = selectedSourceID() != selected
+            if (failure == nil && !selectionChanged) || Task.isCancelled {
                 await source.stop()
                 attempt.retire()
                 slots.release(backend)
@@ -502,18 +767,28 @@ func superviseMeetingSystemAudio(mode: MeetingSystemAudioMode, hostPID: pid_t?,
                 await source.stop()
                 slots.release(backend)
             }
-            if failure == .permissionDenied { permissionDenied(); return }
+            if selectionChanged {
+                reportUnavailable()
+                delay = 1
+                continue captureLoop
+            }
+            if failure == .permissionDenied {
+                if selected == nil { permissionDenied(); return }
+                if deniedOutput != selected { permissionDenied(); deniedOutput = selected }
+                unavailable = true
+                break
+            }
             reportUnavailable()
             if stable { delay = 1 }
         }
         reportUnavailable()
-        let retry = await waitForRetry(.seconds(delay)) {
-            (!consoleWasAvailable && consoleAvailable()) || blocked.contains { !slots.isReserved($0) }
+        let retry = await waitForRetry(.seconds(selected == nil ? delay : min(delay, 2))) {
+            selectedSourceID() != selected || (!consoleWasAvailable && consoleAvailable()) || blocked.contains { !slots.isReserved($0) }
         }
         switch retry {
         case .cancelled: return
         case .available:
-            if !consoleWasAvailable && consoleAvailable() { delay = 1 }
+            if selectedSourceID() != selected || (!consoleWasAvailable && consoleAvailable()) { delay = 1 }
         case .elapsed:
             delay = min(30, delay * 2)
         }

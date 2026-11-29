@@ -18,6 +18,16 @@ import ai.jard.jaro.speech.SpeechEdges
 import ai.jard.jaro.speech.speechSpan
 
 class InsertionTest {
+    @Test fun heldDeleteUsesTheChosenGapAndStopsAcceleratingAtTheFloor() {
+        val gaps = generateSequence(HeldDeleteWords.DEFAULT_DELAY.toLong()) {
+            HeldDeleteWords.nextGap(it, HeldDeleteWords.DEFAULT_ACCELERATION)
+        }
+        assertEquals(listOf(500L, 400L, 320L, 256L, 205L), gaps.take(5).toList())
+        assertEquals(90L, gaps.elementAt(30))
+        assertEquals(800L, HeldDeleteWords.nextGap(800, 0))
+        assertEquals(100L, HeldDeleteWords.nextGap(200, 50))
+    }
+
     @Test fun hiddenKeyboardMayFinishOnlyIntoItsOwnConnectedNonPasswordField() {
         val field = DictationField()
         field.start()
@@ -238,6 +248,9 @@ class InsertionTest {
         assertEquals(listOf(4, 9, 14), DeleteSlide.wordLengths("far away from home").take(3))
         assertEquals(listOf(7, 14), DeleteSlide.wordLengths("Hello, world. ").toList())
         assertEquals(listOf(6), DeleteSlide.wordLengths("don't ").toList())
+        assertEquals(listOf("👨‍👩‍👧‍👦 ".length, "Family 👨‍👩‍👧‍👦 ".length),
+            DeleteSlide.wordLengths("Family 👨‍👩‍👧‍👦 ").toList())
+        assertEquals(listOf("🇯🇵!".length), DeleteSlide.wordLengths("🇯🇵!").toList())
         val delete = DeleteGesture(start = 140f, step = 95f, cancel = 84f, stillSlop = 21f)
         delete.down(1000f)
         assertEquals(0, delete.move(940f)); assertEquals(true, delete.tap)
@@ -436,6 +449,17 @@ class InsertionTest {
         assertEquals(false, SpaceRules.separates("\nfox"))
         assertEquals(false, SpaceRules.separates("fox"))
         assertEquals(false, SpaceRules.separates(null))
+    }
+    @Test fun closingDoubleQuoteTakesOneSpaceWithinAnOpenQuote() {
+        assertEquals(true, SpaceRules.closingQuoteTakesSpace("Say \"hello "))
+        assertEquals(true, SpaceRules.closingQuoteTakesSpace("Say “hello "))
+        assertEquals(false, SpaceRules.closingQuoteTakesSpace("Say hello "))
+        assertEquals(false, SpaceRules.closingQuoteTakesSpace("Say “hello” "))
+        assertEquals(false, SpaceRules.closingQuoteTakesSpace("Say \"hello\" again "))
+        assertEquals(false, SpaceRules.closingQuoteTakesSpace("Say \" "))
+        assertEquals(false, SpaceRules.closingQuoteTakesSpace("Say “hello  "))
+        assertEquals(false, SpaceRules.closingQuoteTakesSpace("Say \"hello\nworld "))
+        assertEquals(false, SpaceRules.closingQuoteTakesSpace("Say “hello\rworld "))
     }
     // iOS CleanupTaggerTests' English examples and its hand-written set, met with rules (no tagger).
     @Test fun englishCleanupRulesMeetTheTaggersExamples() {
