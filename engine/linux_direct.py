@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install and restart signed per-user Jaro releases on Linux amd64."""
+"""Install and restart signed per-user Jaro releases on Linux amd64 and arm64."""
 
 import argparse
 import base64
@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import signal
@@ -21,8 +22,9 @@ import time
 
 
 KIND = "linux-direct"
-ARCHIVE = "Jaro-linux-x64.tar.gz"
-MANIFEST = "Jaro-linux-x64.update.json"
+MACHINE_ARCHITECTURES = {"x86_64": "amd64", "aarch64": "arm64"}
+HOST_ARCHITECTURE = MACHINE_ARCHITECTURES.get(platform.machine()) if sys.platform == "linux" else None
+ARCHITECTURE_LABELS = {"amd64": "x64", "arm64": "arm64"}
 PUBLISHER = "dxMjVxu9nD8oMW/Cx+DNTJ2sYv8JS8z95lJkz63hBMM="
 VERSION = r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){2}"
 MAX_ARCHIVE = 1024 ** 3
@@ -40,6 +42,14 @@ WINDOW_STARTUP_SECONDS = 30
 # The workspace first waits up to 60 seconds for the engine, then opens its window.
 UPDATE_STARTUP_SECONDS = 110
 PROBE_STOP_SECONDS = 8
+
+
+def asset_names(architecture):
+    prefix = f"Jaro-linux-{ARCHITECTURE_LABELS[architecture]}"
+    return f"{prefix}.tar.gz", f"{prefix}.update.json"
+
+
+ARCHIVE, MANIFEST = asset_names(HOST_ARCHITECTURE or "amd64")
 
 
 def system_python(payload=None):
@@ -63,11 +73,12 @@ def system_python(payload=None):
     return sys.executable
 
 
-def signed_message(version, size, digest):
-    return f"jaro.linux-x64.v1\n{version}\n{size}\n{digest}\n".encode("ascii")
+def signed_message(version, size, digest, *, architecture=None):
+    label = ARCHITECTURE_LABELS[architecture or HOST_ARCHITECTURE or "amd64"]
+    return f"jaro.linux-{label}.v1\n{version}\n{size}\n{digest}\n".encode("ascii")
 
 
-def verify_manifest(raw, publisher):
+def verify_manifest(raw, publisher, *, architecture=None):
     if len(raw) > MAX_MANIFEST:
         raise ValueError("The update manifest is too large.")
     data = json.loads(raw)
@@ -83,7 +94,7 @@ def verify_manifest(raw, publisher):
     signature = base64.b64decode(data["signature"], validate=True)
     if len(public) != 32 or len(signature) != 64:
         raise ValueError("Invalid update signature or publisher key.")
-    payload = signed_message(version, size, digest)
+    payload = signed_message(version, size, digest, architecture=architecture)
     try:
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -490,9 +501,9 @@ def ensure_kde_shortcuts_entry(root):
                         f"StartupWMClass={APP_ID}\n")
 
 
-def read_manifest(path, publisher):
+def read_manifest(path, publisher, *, architecture=None):
     with path.open("rb") as file:
-        return verify_manifest(file.read(MAX_MANIFEST + 1), publisher)
+        return verify_manifest(file.read(MAX_MANIFEST + 1), publisher, architecture=architecture)
 
 
 def bootstrap(root, archive, manifest, publisher):
@@ -653,8 +664,8 @@ def apply_update_locked(root, staging, environment):
 
 
 def main():
-    if os.getuid() == 0 or sys.platform != "linux" or os.uname().machine != "x86_64":
-        raise ValueError("Use this installer as a regular user on Linux x86_64.")
+    if sys.platform != "linux" or HOST_ARCHITECTURE is None or os.getuid() == 0:
+        raise ValueError("Use this installer as a regular user on x64 or ARM64 Linux.")
     name = Path(sys.argv[0]).name
     if name in ("jaro", "jardctl"):
         launch(Path(__file__).resolve().parent, name, sys.argv[1:])

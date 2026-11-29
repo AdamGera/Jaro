@@ -192,7 +192,7 @@ If GitHub temporarily limits update checks, Jaro waits for the limit to reset an
 
 ## Direct installation with Restart to Update
 
-On Debian 13 amd64, install the system packages listed in the Debian build's dependencies, plus `openssl`. Download `Jaro-linux-install.py`, `Jaro-linux-x64.tar.gz`, and `Jaro-linux-x64.update.json` from the same trusted Jaro release. Run the installer as your everyday user.
+On Debian 13, install the system packages listed in the Debian build's dependencies, plus `openssl`. Download `Jaro-linux-install.py` and the archive and manifest for your CPU from the same trusted Jaro release. The filenames use `linux-x64` for Debian `amd64` and `linux-arm64` for Debian `arm64`. Run the installer as your everyday user.
 
 ```sh
 python3.13 Jaro-linux-install.py Jaro-linux-x64.tar.gz Jaro-linux-x64.update.json
@@ -209,11 +209,11 @@ On builds that support startup verification, **Restart to Update** waits for the
 To build the direct release on Debian, use the release team's Native SDK update seed or Ed25519 PEM key. A custom publisher can supply its trusted public key with `--publisher-key` at build and initial install.
 
 ```sh
-python3.13 desktop/portable/linux/direct_package.py path/to/jaro_<version>_amd64.deb \
+python3.13 desktop/portable/linux/direct_package.py path/to/jaro_<version>_<arch>.deb \
   --signing-key "$JARO_RELEASE_KEY_FILE" --out desktop/out/portable/linux/direct
 ```
 
-Publish all three outputs on the same stable GitHub release. The bundled installer expects the archive and the signed manifest from that release.
+Publish the archive and signed manifest for each architecture on the same stable GitHub release with the shared installer script. The updater selects the pair for the running CPU. Each signature covers its own architecture.
 Jaro gets the archive checksum from the signed manifest, including when the GitHub release API omits its checksum. It checks the signed manifest again before restarting.
 
 To remove a direct install, quit Jaro, then run `python3.13 Jaro-linux-install.py uninstall`. This removes the application and its desktop and login entries. The recording library and model downloads remain available for a reinstall.

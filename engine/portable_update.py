@@ -62,10 +62,12 @@ def release_for(data, kind, architecture="amd64"):
         raise ValueError("Invalid stable release.")
     version = tag[1:]
     assets = data["assets"]
-    if kind == linux_direct.KIND and not any(
-        item.get("name") == linux_direct.MANIFEST and item.get("state") == "uploaded" for item in assets
-    ):
-        return version, None
+    if kind == linux_direct.KIND:
+        if architecture not in linux_direct.ARCHITECTURE_LABELS:
+            return version, None
+        archive, manifest = linux_direct.asset_names(architecture)
+        if not any(item.get("name") == manifest and item.get("state") == "uploaded" for item in assets):
+            return version, None
     result = []
     for item in assets:
         name = item.get("name")
@@ -76,7 +78,7 @@ def release_for(data, kind, architecture="amd64"):
                 continue
             revision = 0
         elif kind == linux_direct.KIND:
-            if name != linux_direct.ARCHIVE:
+            if name != archive:
                 continue
             revision = 0
         elif kind in ("debian", "ubuntu"):
@@ -133,7 +135,7 @@ async def release_json(client, url):
 
 
 async def latest_release(kind):
-    architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(platform.machine())
+    architecture = linux_direct.MACHINE_ARCHITECTURES.get(platform.machine())
     async with asyncio.timeout(15), httpx.AsyncClient(timeout=10, trust_env=False) as client:
         version, offer = release_for(await release_json(client, FEED), kind, architecture)
         if offer:
@@ -189,6 +191,8 @@ async def installer_bytes(client, url, *, offset=0, size=None):
 
 
 async def signed_linux_release(release, publisher):
+    if release.name != linux_direct.ARCHIVE:
+        raise ValueError("The update does not match this Linux architecture.")
     url = f"{RELEASES}/download/v{release.version}/{linux_direct.MANIFEST}"
     content = bytearray()
     async with asyncio.timeout(15), httpx.AsyncClient(timeout=10, trust_env=False) as client:

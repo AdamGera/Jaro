@@ -500,12 +500,25 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             release_for({**data, "prerelease": True}, "windows")
 
-        archive = {"name": linux_direct.ARCHIVE, "size": 200, "state": "uploaded"}
-        manifest = {**assets[0], "name": linux_direct.MANIFEST}
+        archive = {"name": "Jaro-linux-x64.tar.gz", "size": 200, "state": "uploaded"}
+        manifest = {**assets[0], "name": "Jaro-linux-x64.update.json"}
         self.assertEqual(release_for({**data, "assets": [*assets, archive]}, linux_direct.KIND), ("0.0.10", None))
         linux_offer = release_for({**data, "assets": [*assets, manifest, archive]}, linux_direct.KIND)[1]
-        self.assertEqual(linux_offer.name, linux_direct.ARCHIVE)
+        self.assertEqual(linux_offer.name, archive["name"])
         self.assertEqual(linux_offer.digest, "")
+
+    def test_signed_linux_offer_requires_the_manifest_for_its_architecture(self):
+        x64_archive = {"name": "Jaro-linux-x64.tar.gz", "size": 100, "state": "uploaded"}
+        arm_archive = {"name": "Jaro-linux-arm64.tar.gz", "size": 200, "state": "uploaded"}
+        x64_manifest = {"name": "Jaro-linux-x64.update.json", "state": "uploaded"}
+        arm_manifest = {"name": "Jaro-linux-arm64.update.json", "state": "uploaded"}
+        data = {"tag_name": "v0.0.16", "assets": [x64_archive, arm_archive, x64_manifest]}
+
+        self.assertEqual(release_for(data, linux_direct.KIND, "arm64"), ("0.0.16", None))
+        data["assets"].append(arm_manifest)
+        self.assertEqual(release_for(data, linux_direct.KIND, "arm64")[1].name, arm_archive["name"])
+        self.assertEqual(release_for(data, linux_direct.KIND, "amd64")[1].name, x64_archive["name"])
+        self.assertEqual(release_for(data, linux_direct.KIND, None), ("0.0.16", None))
 
     @unittest.skipUnless(sys.platform == "linux" and Path("/usr/bin/openssl").is_file(), "Linux update runtime")
     async def test_signed_linux_update_stages_applies_and_recovers(self):
@@ -516,9 +529,9 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
             public = subprocess.check_output(["/usr/bin/openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"])
             publisher = base64.b64encode(public[-32:]).decode("ascii")
 
-            def signed_proof(version, size, digest):
+            def signed_proof(version, size, digest, *, architecture=None):
                 message = work / "message"
-                message.write_bytes(linux_direct.signed_message(version, size, digest))
+                message.write_bytes(linux_direct.signed_message(version, size, digest, architecture=architecture))
                 signature = subprocess.check_output(["/usr/bin/openssl", "pkeyutl", "-sign", "-rawin",
                                                      "-inkey", key, "-in", message])
                 return json.dumps({"version": version, "size": size, "sha256": digest,
@@ -553,7 +566,12 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                 manifest.write_bytes(signed_proof(version, size, digest))
                 return archive, manifest, Release(version, archive.name, 0, size, digest)
 
-            archive, manifest, _ = bundle("0.0.9")
+            archive, manifest, offer = bundle("0.0.9")
+            other_arch = "amd64" if linux_direct.HOST_ARCHITECTURE == "arm64" else "arm64"
+            other_proof = signed_proof(offer.version, offer.size, offer.digest, architecture=other_arch)
+            self.assertEqual(linux_direct.verify_manifest(other_proof, publisher, architecture=other_arch)["version"], "0.0.9")
+            with self.assertRaisesRegex(ValueError, "signature"):
+                linux_direct.verify_manifest(other_proof, publisher)
             root = work / "jaro-app"
             linux_direct.bootstrap(root, archive, manifest, publisher)
             self.assertEqual(linux_direct.active_version(root).name, "0.0.9")
