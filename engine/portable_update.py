@@ -370,6 +370,7 @@ class PortableUpdater:
         self.offer = None
         self.ready = False
         self.release_retry_at = 0
+        self.check_timeout: asyncio.Timeout | None = None
         self.operation = asyncio.Lock()
         self.check_requested = asyncio.Event()
         self.changed = asyncio.Event()
@@ -400,13 +401,16 @@ class PortableUpdater:
             self.check_requested.set()
 
     async def watch(self):
-        delay = STARTUP_DELAY
+        delay = max(0, self.release_retry_at - time.monotonic()) if self.release_retry_at else STARTUP_DELAY
         while True:
             try:
-                async with asyncio.timeout(delay):
+                async with asyncio.timeout(delay) as timeout:
+                    self.check_timeout = timeout
                     await self.check_requested.wait()
             except TimeoutError:
                 pass
+            finally:
+                self.check_timeout = None
             manual = self.check_requested.is_set()
             self.check_requested.clear()
             if not updates_disabled(self.kind):
@@ -442,6 +446,10 @@ class PortableUpdater:
             version, offer = await latest_release(self.kind)
         except ReleaseRateLimited as error:
             self.release_retry_at = time.monotonic() + error.delay
+            # A workspace or tray check can set the retry while the watcher
+            # is still waiting for its usual scheduled check.
+            if (timeout := self.check_timeout) is not None and not timeout.expired():
+                timeout.reschedule(asyncio.get_running_loop().time() + error.delay)
             raise
         manifest = None
         if (self.kind == linux_direct.KIND and self.staging and self.publisher and offer

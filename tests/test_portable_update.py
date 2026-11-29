@@ -256,6 +256,50 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                 watcher.cancel()
                 await asyncio.gather(watcher, return_exceptions=True)
 
+    async def test_manual_update_check_reschedules_the_sleeping_watcher(self):
+        origin = "http://127.0.0.1:43721"
+        app = FastAPI()
+        record = {"port": 43721}
+        configure_workspace(app, record, origin)
+        endpoint = "/api/portable/updates/check"
+        app.post("/api/portable/updates/{action}")(portable_update_action)
+        app.state.portable_updater = updater = PortableUpdater("0.0.15", "debian")
+        retry_delay = .25
+        checks = []
+        loop = asyncio.get_running_loop()
+
+        async def feed(kind):
+            self.assertEqual(kind, "debian")
+            checks.append(loop.time())
+            if len(checks) == 2:
+                raise ReleaseRateLimited(retry_delay)
+            return "0.0.15", None
+
+        with (patch("server.URL", origin), patch("portable_update.STARTUP_DELAY", 0),
+              patch("portable_update.latest_release", side_effect=feed)):
+            watcher = asyncio.create_task(updater.watch())
+            try:
+                async with asyncio.timeout(2):
+                    while updater.status()["phase"] != "current":
+                        await updater.changed.wait()
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+                        bootstrap = await client.post(BOOTSTRAP, headers={
+                            "Origin": origin, "X-Jaro-Workspace-Key": record["workspaceKey"],
+                        })
+                        bootstrap.raise_for_status()
+                        for _ in range(2):
+                            result = await client.post(endpoint, headers={"Origin": origin}, params={"client": str(uuid4())})
+                            self.assertEqual(result.raise_for_status().json()["message"], RATE_LIMIT_MESSAGE)
+                    self.assertEqual(len(checks), 2)
+                    while updater.status()["phase"] != "current":
+                        await updater.changed.wait()
+                self.assertEqual(len(checks), 3)
+                self.assertGreaterEqual(checks[-1] - checks[-2], retry_delay)
+                self.assertFalse(updater.status()["manualCheck"])
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+
     def test_linux_direct_does_not_fall_back_to_a_different_python_abi(self):
         with TemporaryDirectory() as directory:
             payload = Path(directory)
