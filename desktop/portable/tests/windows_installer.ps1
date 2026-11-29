@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory)] [string]$Publisher,
     [Parameter(Mandatory)] [string]$ModelSource,
     [Parameter(Mandatory)] [string]$SpeechFixture,
-    [Parameter(Mandatory)] [string]$ExpectedTranscript
+    [Parameter(Mandatory)] [string]$ExpectedTranscript,
+    [string]$IntermediateInstaller
 )
 
 $ErrorActionPreference = 'Stop'
@@ -198,31 +199,38 @@ function New-UpdateStage {
     return $expanded.ToString()
 }
 
-function Invoke-SignedUpgrade([string]$PreviousVersion, [switch]$RejectChecksum) {
-    $payload = Join-Path $app "versions\$PreviousVersion"
-    $python = Join-Path $payload 'python\python.exe'
-    $workerScript = Join-Path $payload 'engine\portable_update.py'
-    $stage = New-UpdateStage
-    $stagedInstaller = Join-Path $stage 'installer.exe'
-    Copy-Item -LiteralPath $installerPath -Destination $stagedInstaller
-    $digest = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
-    $step = 'upgrade'
-    $expectedVersion = $Version
+function Write-UpdateIntent([string]$Stage, [string]$Source, [string]$TargetVersion, [switch]$RejectChecksum) {
+    Copy-Item -LiteralPath $Source -Destination (Join-Path $Stage 'installer.exe')
+    $digest = (Get-FileHash -LiteralPath $Source -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($RejectChecksum) {
         # Exercise rejection without modifying either signed installer.
         $firstDigit = if ($digest[0] -eq '0') { '1' } else { '0' }
         $digest = $firstDigit + $digest.Substring(1)
-        $step = 'reject-checksum'
-        $expectedVersion = $PreviousVersion
     }
-    $handoff = @{ version = $Version; digest = $digest } | ConvertTo-Json -Compress
-    [IO.File]::WriteAllText((Join-Path $stage 'restart.json'), $handoff, [Text.Encoding]::ASCII)
+    $handoff = @{ version = $TargetVersion; digest = $digest } | ConvertTo-Json -Compress
+    [IO.File]::WriteAllText((Join-Path $Stage 'restart.json'), $handoff, [Text.Encoding]::ASCII)
+}
+
+function Invoke-SignedUpgrade([string]$PreviousVersion, [string]$Source, [string]$TargetVersion,
+                              [switch]$RejectChecksum, [switch]$KeepWorkspaceOpen) {
+    $payload = Join-Path $app "versions\$PreviousVersion"
+    $python = Join-Path $payload 'python\python.exe'
+    $workerScript = Join-Path $payload 'engine\portable_update.py'
+    $stage = New-UpdateStage
+    Write-UpdateIntent $stage $Source $TargetVersion -RejectChecksum:$RejectChecksum
+    $step = if ($RejectChecksum) { 'reject-checksum' } else { 'upgrade' }
+    $expectedVersion = if ($RejectChecksum) { $PreviousVersion } else { $TargetVersion }
 
     $previousLibrary = $env:RUMBLE_DATA_DIR
     $previousModel = $env:JARD_MODEL_DIR
+    $previousProxy = $env:HTTPS_PROXY
+    $previousNoProxy = $env:NO_PROXY
     try {
         $env:RUMBLE_DATA_DIR = $library
         $env:JARD_MODEL_DIR = $null
+        # Keep the background release check from replacing the fixture installer.
+        $env:HTTPS_PROXY = 'http://127.0.0.1:1'
+        $env:NO_PROXY = 'localhost,127.0.0.1'
         $started = & $cli start --json
         Assert-Check ($LASTEXITCODE -eq 0 -and ($started | ConvertFrom-Json).status -eq 'running') 'The previous WebView2 workspace did not connect'
         $running = @(Get-Process -Name 'Jaro' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $launcher })
@@ -230,29 +238,69 @@ function Invoke-SignedUpgrade([string]$PreviousVersion, [switch]$RejectChecksum)
         Assert-WorkspaceSpeech 'Previous'
 
         $worker = Start-Process -FilePath $python -ArgumentList @(
-            '-B', ('"' + $workerScript + '"'), ('"' + $stage + '"'), $running[0].Id.ToString()
+            '-B', '-X', 'utf8', ('"' + $workerScript + '"'), ('"' + $stage + '"'), $running[0].Id.ToString()
         ) -RedirectStandardOutput (Join-Path $logs "$step-stdout.log") `
             -RedirectStandardError (Join-Path $logs "$step-stderr.log") -PassThru
         $null = & $cli quit --json
         Assert-Check ($LASTEXITCODE -eq 0) 'The previous workspace refused to quit'
         Assert-Check ($worker.WaitForExit(450000) -and $worker.ExitCode -eq 0) 'The installed update worker failed or timed out'
         Assert-Installed $expectedVersion
-        $newPayload = Join-Path $app "versions\$Version"
+        $newPayload = Join-Path $app "versions\$TargetVersion"
         if ($RejectChecksum) {
             Assert-Check (-not (Test-Path -LiteralPath $newPayload)) 'The worker staged a payload after rejecting its checksum'
         } else {
             Assert-Check (Test-Path -LiteralPath (Join-Path $newPayload 'portable-startup-v1')) 'The new payload does not require a workspace startup receipt'
+            if ($KeepWorkspaceOpen) {
+                Assert-Check (Test-Path -LiteralPath (Join-Path $newPayload 'windows-owned-startup-v1')) 'The intermediate installer needs startup process ownership'
+            }
         }
         Assert-Check (-not (Test-Path -LiteralPath $trial) -and
             -not (Test-Path -LiteralPath $stage)) 'The update did not retire its startup trial and staging files'
         $reopened = @(Get-Process -Name 'Jaro' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $launcher })
         Assert-Check ($reopened.Count -eq 1 -and $reopened[0].Id -ne $running[0].Id) 'The update worker did not reopen exactly one workspace'
         Assert-WorkspaceSpeech $step
-        $null = & $cli quit --json
-        Assert-Check ($LASTEXITCODE -eq 0 -and $reopened[0].WaitForExit(30000)) 'The reopened workspace did not quit cleanly'
+        if (-not $KeepWorkspaceOpen) {
+            $null = & $cli quit --json
+            Assert-Check ($LASTEXITCODE -eq 0 -and $reopened[0].WaitForExit(30000)) 'The reopened workspace did not quit cleanly'
+        }
     } finally {
         $env:RUMBLE_DATA_DIR = $previousLibrary
         $env:JARD_MODEL_DIR = $previousModel
+        $env:HTTPS_PROXY = $previousProxy
+        $env:NO_PROXY = $previousNoProxy
+    }
+}
+
+function Get-UpdateStages {
+    Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter 'jaro-update-*' |
+        Select-Object -ExpandProperty FullName
+}
+
+function Invoke-ChainedUpgrade([string]$Stage) {
+    $previousLibrary = $env:RUMBLE_DATA_DIR
+    try {
+        $env:RUMBLE_DATA_DIR = $library
+        $running = @(Get-Process -Name 'Jaro' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $launcher })
+        Assert-Check ($running.Count -eq 1) 'Expected the workspace started by the first update worker'
+        # Seed the handoff in the live app's own staging directory. Its launcher
+        # must start a worker that survives the startup job closing on quit.
+        Write-UpdateIntent $Stage $installerPath $Version
+        $null = & $cli quit --json
+        Assert-Check ($LASTEXITCODE -eq 0 -and $running[0].WaitForExit(30000)) 'The intermediate workspace did not quit cleanly'
+        $deadline = [DateTime]::UtcNow.AddSeconds(450)
+        while ((Test-Path -LiteralPath $Stage) -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 500
+        }
+        Assert-Check (-not (Test-Path -LiteralPath $trial) -and
+            -not (Test-Path -LiteralPath $Stage)) 'The chained update left its startup trial or staging files'
+        Assert-Installed $Version
+        Assert-WorkspaceSpeech 'Chained update'
+        $reopened = @(Get-Process -Name 'Jaro' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $launcher })
+        Assert-Check ($reopened.Count -eq 1 -and $reopened[0].Id -ne $running[0].Id) 'The chained update did not reopen exactly one workspace'
+        $null = & $cli quit --json
+        Assert-Check ($LASTEXITCODE -eq 0 -and $reopened[0].WaitForExit(30000)) 'The final workspace did not quit cleanly'
+    } finally {
+        $env:RUMBLE_DATA_DIR = $previousLibrary
     }
 }
 
@@ -271,6 +319,18 @@ $previousVersion = $Matches[1]
 Assert-Check ([version]$previousVersion -lt [version]$Version) 'The previous installer must have a lower version'
 Assert-Signed $previousPath
 Assert-Signed $installerPath
+$upgradePath = $installerPath
+$upgradeVersion = $Version
+$rollbackVersion = $previousVersion
+if ($IntermediateInstaller) {
+    $upgradePath = (Resolve-Path -LiteralPath $IntermediateInstaller).Path
+    Assert-Check ([IO.Path]::GetFileName($upgradePath) -match '^Jaro-Setup-(\d+\.\d+\.\d+)-windows-x64\.exe$') 'Expected a Windows x64 intermediate installer'
+    $upgradeVersion = $Matches[1]
+    Assert-Check ([version]$previousVersion -lt [version]$upgradeVersion -and
+        [version]$upgradeVersion -lt [version]$Version) 'The intermediate version must be between the previous and final versions'
+    Assert-Signed $upgradePath
+    $rollbackVersion = $upgradeVersion
+}
 $null = New-Item -ItemType Directory -Path $logs, $library
 $originalPath = [string](Read-UserPath)
 Assert-Check ((Invoke-Setup $previousPath 'install-previous') -eq 0) 'Previous version install failed'
@@ -281,9 +341,20 @@ $modelHash = (Get-FileHash -LiteralPath $model).Hash
 $recording = New-TestLibrary $previousVersion
 $audioHash = (Get-FileHash -LiteralPath $recording.audio).Hash
 Assert-TestLibrary $recording $audioHash $modelHash
-Invoke-SignedUpgrade $previousVersion -RejectChecksum
+Invoke-SignedUpgrade $previousVersion $upgradePath $upgradeVersion -RejectChecksum
 Assert-TestLibrary $recording $audioHash $modelHash
-Invoke-SignedUpgrade $previousVersion
+if ($IntermediateInstaller) {
+    $oldStages = @(Get-UpdateStages)
+    Invoke-SignedUpgrade $previousVersion $upgradePath $upgradeVersion -KeepWorkspaceOpen
+    $newStages = @(Get-UpdateStages | Where-Object { $_ -notin $oldStages })
+    Assert-Check ($newStages.Count -eq 1) 'Expected one staging directory owned by the running intermediate workspace'
+    $null = Assert-SignedInstallation $upgradeVersion
+    Assert-TestLibrary $recording $audioHash $modelHash
+    Invoke-ChainedUpgrade $newStages[0]
+    Write-Output "Verified a second restart from the running Jaro $upgradeVersion workspace to $Version."
+} else {
+    Invoke-SignedUpgrade $previousVersion $upgradePath $upgradeVersion
+}
 $uninstaller = Assert-SignedInstallation $Version
 Assert-TestLibrary $recording $audioHash $modelHash
 Assert-Check (((Read-UserPath) -split ';') -contains $bin) 'Setup did not add Jaro to the user PATH'
@@ -308,7 +379,7 @@ try {
 
     $null = New-Item -ItemType Directory -Path $stage
     [IO.File]::WriteAllText((Join-Path $stage 'startup.ready'), "ready`n", [Text.Encoding]::ASCII)
-    $record = @($previousVersion, $Version, $digest, $stage, '') -join [char]10
+    $record = @($rollbackVersion, $Version, $digest, $stage, '') -join [char]10
     [IO.File]::WriteAllText($trial, $record, [Text.UTF8Encoding]::new($false))
     Remove-Item -LiteralPath $pointer
     $null = & $cli sessions list --json

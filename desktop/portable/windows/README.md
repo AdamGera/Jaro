@@ -221,8 +221,11 @@ On a clean Windows 11 x64 test profile with WebView2 and the x64 Visual C++ runt
 
 Before the valid upgrade, the smoke test gives the update worker an incorrect checksum for a copy of the installer. It verifies that the previous workspace reopens, the library and model survive, and the staged update is removed.
 
+For release verification, also supply a signed `-IntermediateInstaller` with a version between the previous installer and the release candidate. The smoke test upgrades to that version and leaves its workspace open. It then seeds the final installer in that workspace’s staging directory and quits through the CLI. This verifies that the intermediate launcher starts the next updater and that the updater survives the launcher’s exit. The smoke test uses local installers and starts at the staged handoff.
+
 ```powershell
-.\desktop\portable\tests\windows_installer.ps1 -PreviousInstaller $previousInstaller -Installer $installer `
+.\desktop\portable\tests\windows_installer.ps1 -PreviousInstaller $previousInstaller `
+    -IntermediateInstaller $intermediateInstaller -Installer $installer `
     -Version $version -Publisher $publisherSubject -ModelSource $modelDirectory `
     -SpeechFixture $speechWav -ExpectedTranscript $spokenWords
 ```
