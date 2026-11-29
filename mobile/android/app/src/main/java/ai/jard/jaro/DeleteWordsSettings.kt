@@ -60,7 +60,11 @@ private fun DeleteSlider(label: String, description: String, value: Int, range: 
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Slider(
-            value = value.toFloat(), onValueChange = { change(it.roundToInt().coerceIn(range)) },
+            value = value.toFloat(),
+            onValueChange = {
+                val index = ((it.coerceIn(range.first.toFloat(), range.last.toFloat()) - range.first) / step).roundToInt()
+                change(range.first + index * step)
+            },
             onValueChangeFinished = save, valueRange = range.first.toFloat()..range.last.toFloat(),
             steps = (range.last - range.first) / step - 1,
             colors = SliderDefaults.colors(thumbColor = ink, activeTrackColor = ink, inactiveTrackColor = track,

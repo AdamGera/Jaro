@@ -24,6 +24,13 @@ class FastCoreMaskTest {
         }
     }
 
+    @Test fun threadLimitUsesTopologyWhenCapacityCannotDistinguishCores() {
+        assertEquals(4, speechThreadLimit(fastCoreMask(List(8) { 1024 }), runtimeCount = 1, topologyCount = 8))
+        assertEquals(2, speechThreadLimit(0b11000000L, runtimeCount = 1, topologyCount = 8))
+        assertEquals(2, speechThreadLimit(0L, 2))
+        assertEquals(1, speechThreadLimit(0L, 0))
+    }
+
     @Test fun usesTheHighestBitForCpu63() {
         assertEquals(Long.MIN_VALUE, fastCoreMask(List(64) { if (it == 63) 1024 else 100 }))
     }

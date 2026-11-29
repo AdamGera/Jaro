@@ -47,15 +47,17 @@ internal object SpeechModel {
     /** One thread per fast core, at most four: the work is split evenly, so a slow core holds up the
      * rest. A core is fast with at least half the strongest core's capacity as the kernel rates it
      * (cpu_capacity: 2 of 8 on a Snapdragon 695, all 8 on an 8 Elite); unrated cores all count. */
+    private val cpus: Set<Int> by lazy {
+        runCatching { File("/sys/devices/system/cpu/possible").readText() }.getOrNull()
+            ?.let(::possibleCpus).orEmpty()
+    }
     private val whisperCores: Long by lazy {
-        val topology = runCatching { File("/sys/devices/system/cpu/possible").readText() }.getOrNull()
-        val cpus = topology?.let(::possibleCpus).orEmpty()
         fastCoreMask(cpus.associateWith {
             runCatching { File("/sys/devices/system/cpu/cpu$it/cpu_capacity").readText().trim().toInt() }.getOrNull()
         })
     }
     private val threads: Int by lazy {
-        (if (whisperCores == 0L) Runtime.getRuntime().availableProcessors() else whisperCores.countOneBits()).coerceIn(1, 4)
+        speechThreadLimit(whisperCores, Runtime.getRuntime().availableProcessors())
     }
 
     @Synchronized fun prepare(app: Context, options: SpeechOptions) {
@@ -134,7 +136,8 @@ internal object SpeechModel {
     }
 
     private fun open(app: Context, path: String?): Boolean {
-        handle = Whisper.load(app.assets, path, threads, whisperCores)
+        val whisperThreads = speechThreadLimit(whisperCores, threads, cpus.size)
+        handle = Whisper.load(app.assets, path, whisperThreads, whisperCores)
         loaded = if (handle != 0L) path ?: "" else null
         return handle != 0L
     }
@@ -229,6 +232,12 @@ internal fun fastCoreMask(capacities: Map<Int, Int?>): Long {
     val fast = rated.filterValues { it.toLong() * 2 >= strongest }.keys
     return if (fast.size == rated.size) 0L else fast.fold(0L) { mask, cpu -> mask or (1L shl cpu) }
 }
+
+// The process can report a temporary affinity count. The native Whisper pool checks current
+// affinity again on each decode and uses at most the number of CPUs the kernel grants.
+internal fun speechThreadLimit(fastCores: Long, runtimeCount: Int, topologyCount: Int = 0): Int =
+    (fastCores.countOneBits().takeIf { it > 0 } ?: topologyCount.takeIf { it > 0 } ?: runtimeCount)
+        .coerceIn(1, 4)
 
 internal object Whisper {
     init { System.loadLibrary("jarospeech") }
