@@ -460,10 +460,13 @@ internal class KeyboardEngine(
         }
     }
 
-    private fun learnKept(text: String) {
-        val w = word ?: return
-        val kept = keptWord ?: return
-        if (kept.matches(text, w.token, w.decoder.model.language)) learn(w, kept.word, kept.before)
+    private fun commitWordEnd(value: String, before: String) {
+        // An in-process editor can report its selection from inside commit and reset our typing state.
+        val w = word
+        val kept = keptWord?.takeIf {
+            ordinaryField && learnsTyping && it.matches(before, w?.token, w?.decoder?.model?.language)
+        }
+        if (target.commit(value) && w != null && kept != null) learn(w, kept.word, kept.before)
     }
 
     private fun learn(w: TypingWord, typed: String, before: String) {
@@ -534,7 +537,7 @@ internal class KeyboardEngine(
                 }
             }
         }
-        if (target.commit(" ")) learnKept(b)
+        commitWordEnd(" ", b)
         resetTyping(); afterSpace(now)
     }
     private fun afterSpace(now: Long, corrected: Boolean = false) {
@@ -580,7 +583,7 @@ internal class KeyboardEngine(
             if (replacement != null) {
                 val moveSpace = replacement.endsWith(' ')
                 val next = if (moveSpace) target.after(1) else null
-                val insertSpace = moveSpace && next != "\n" && !SpaceRules.separates(next)
+                val insertSpace = moveSpace && !SpaceRules.separates(next)
                 clearSpaces()
                 if (replace(" ", if (insertSpace) "$value " else value)) {
                     resetTyping()
@@ -604,7 +607,7 @@ internal class KeyboardEngine(
                     replace(fix.original, fix.replacement + value)) { resetTyping(); showPredictions(before()); inputDone(); return }
             }
         }
-        if (target.commit(value) && mark) learnKept(b)
+        if (mark) commitWordEnd(value, b) else target.commit(value)
         resetTyping(); showPredictions(if (w != null) before() else null)
         inputDone()
     }
