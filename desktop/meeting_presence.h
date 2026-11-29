@@ -2,6 +2,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+BOOL JardMeetingIsBrowser(NSString * _Nullable bundle);
+
 @interface JardCall : NSObject
 @property(nonatomic, copy) NSString *provider;
 @property(nonatomic, copy) NSString *application;

@@ -2430,6 +2430,7 @@ int main(int argc, const char *argv[]) {
         } changed:^(NSDictionary *status) {
             [weakApp meetingChanged:status];
         }];
+        app.meetings.sessionLockedOrAsleep = ^BOOL{ return [weakApp.systemDictation sessionLockedOrAsleep]; };
         app.meetings.showSystemAudioSettings = ^{ [weakApp.meetingAudioAccess showSettings]; };
         app.meetings.openWorkspace = ^{
             JardHost *owner = weakApp;

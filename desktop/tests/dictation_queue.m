@@ -2378,11 +2378,13 @@ static void testWarmMicrophoneWhenAway(void) {
         [dictation workspaceReady];
         assert(!warm.count && !dictation.dictationKeyEnabled && ![dictation canStartCommandCapture]);
         assert(![dictation annotationRoutingDisplayAvailable]);
+        assert(dictation.sessionLockedOrAsleep == lockedAtLaunch.boolValue);
 
         notify(dictation, lockedAtLaunch.boolValue ? NSWorkspaceScreensDidWakeNotification : @"com.apple.screenIsUnlocked");
         assert(!warm.count && !dictation.dictationKeyEnabled);
         notify(dictation, lockedAtLaunch.boolValue ? @"com.apple.screenIsUnlocked" : NSWorkspaceScreensDidWakeNotification);
         assert(warm.count == 1 && [warm.lastObject[@"keep"] boolValue] && dictation.dictationKeyEnabled);
+        assert(!dictation.sessionLockedOrAsleep);
         NSString *first = warm.lastObject[@"request"];
 
         [dictation setAnnotationActive:YES microphoneShared:YES];
@@ -2392,11 +2394,14 @@ static void testWarmMicrophoneWhenAway(void) {
 
         notify(dictation, @"com.apple.screenIsLocked");
         assert(warm.count == 2 && ![warm.lastObject[@"keep"] boolValue] && !dictation.dictationKeyEnabled);
+        assert(dictation.sessionLockedOrAsleep);
         notify(dictation, NSWorkspaceScreensDidSleepNotification);
         notify(dictation, NSWorkspaceWillSleepNotification);
         notify(dictation, NSWorkspaceSessionDidResignActiveNotification);
         notify(dictation, @"com.apple.screenIsUnlocked");
+        assert(dictation.sessionLockedOrAsleep);
         notify(dictation, NSWorkspaceDidWakeNotification);
+        assert(!dictation.sessionLockedOrAsleep && dictation.sessionUnavailable);
         notify(dictation, NSWorkspaceSessionDidBecomeActiveNotification);
         assert(warm.count == 2 && !dictation.dictationKeyEnabled);
         notify(dictation, NSWorkspaceScreensDidWakeNotification);

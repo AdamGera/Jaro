@@ -492,10 +492,13 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
 - (void)observeActiveCalls:(NSArray<JardCall *> *)calls now:(NSTimeInterval)now {
     if (!self.activeCall || !self.recording) return;
     BOOL automatic = self.automaticRecording && self.autoStop;
+    BOOL (^lockedOrAsleep)(void) = self.sessionLockedOrAsleep;
+    // A locked browser can keep its output stream open after the call ends.
+    BOOL countPlayback = automatic && !(lockedOrAsleep && JardMeetingIsBrowser(self.activeCall.application) && lockedOrAsleep());
     BOOL present = NO, confirmedCurrent = NO;
     JardCall *other = nil;
     for (JardCall *call in calls) {
-        if (!call.inputActive && !automatic) continue;
+        if (!call.inputActive && !countPlayback) continue;
         if ([self.activeCall matchesObservation:call]) {
             present = YES;
             if (!call.unverifiedPage && ([self.activeCall.identity isEqual:call.identity] || call.googleMeetCode)) confirmedCurrent = YES;

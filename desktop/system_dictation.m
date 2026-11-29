@@ -1686,8 +1686,12 @@ static BOOL JardPrivateHistoryFile(NSURL *url) {
     [self refresh];
 }
 
+- (BOOL)sessionLockedOrAsleep {
+    return self.systemAsleep || self.screenLocked;
+}
+
 - (BOOL)sessionUnavailable {
-    return self.systemAsleep || self.displayAsleep || self.screenLocked || self.inactiveSession;
+    return self.sessionLockedOrAsleep || self.displayAsleep || self.inactiveSession;
 }
 
 - (void)activationChanged:(NSNotification *)notification {

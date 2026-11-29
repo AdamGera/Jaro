@@ -312,6 +312,52 @@ static void exerciseAutoStop(BOOL manualStop) {
     [defaults setObject:previous forKey:@"JardLastMeetingSession"];
 }
 
+static void exerciseLockedCallEnd(BOOL browser) {
+    JardCall *call = browser ? JardMeetingBrowserCall([NSURL URLWithString:@"https://meet.google.com/abc-defg-hij"],
+        @"com.google.chrome") : JardMeetingDirectCall(@"us.zoom.xos");
+    __block NSString *identifier;
+    __block NSUInteger stops = 0;
+    __block BOOL locked = NO;
+    TestMeetings *meeting = [[TestMeetings alloc] initWithManaged:NO start:^(NSDictionary *options, BOOL prompt, JardDictationReply reply) {
+        assert(!prompt && [options[@"meetingApplication"] isEqual:call.captureApplication]);
+        identifier = options[@"meeting"];
+        reply(@{}, nil);
+    } send:^(NSString *command, NSDictionary *options, JardDictationReply reply) {
+        assert([command isEqual:@"jard.stopMeeting"] && [options[@"meeting"] isEqual:identifier]);
+        stops++;
+        reply(nil, nil);
+    } changed:nil];
+    meeting.sessionLockedOrAsleep = ^BOOL{ return locked; };
+    [meeting.policies removeAllObjects];
+    meeting.policies[call.provider] = @{@"label": call.label, @"policy": @"auto"};
+    meeting.autoStop = YES;
+    NSDate *date = NSDate.date;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    [meeting observeCalls:@[call] now:now date:date];
+    [meeting observeCalls:@[call] now:now + 2 date:date];
+    assert(identifier);
+    [meeting handleCapture:@{@"meeting": identifier, @"event": @"started"}];
+
+    locked = YES;
+    [meeting observeCalls:@[call] now:now + 5 date:date];
+    assert([[meeting status][@"phase"] isEqual:@"recording"]);
+    call.inputActive = NO;
+    [meeting observeCalls:@[call] now:now + 8 date:date];
+    assert([[meeting status][@"phase"] isEqual:browser ? @"callEnded" : @"recording"]);
+    locked = NO;
+    [meeting observeCalls:@[call] now:now + 9 date:date];
+    assert([[meeting status][@"phase"] isEqual:@"recording"] && stops == 0);
+
+    locked = YES;
+    [meeting observeCalls:@[call] now:now + 12 date:date];
+    [meeting observeCalls:@[call] now:now + 41 date:date];
+    assert(stops == 0);
+    [meeting observeCalls:@[call] now:now + 42 date:date];
+    assert(stops == (browser ? 1 : 0));
+    assert([[meeting status][@"phase"] isEqual:browser ? @"stopping" : @"recording"]);
+    [meeting shutdown];
+}
+
 static void exerciseBrowserTitles(void) {
     NSString *arc = @"company.thebrowser.browser";
     JardCall *address = JardMeetingBrowserCall([NSURL URLWithString:@"https://meet.google.com/meet/abc-defg-hij?authuser=1"], arc);
@@ -561,6 +607,8 @@ int main(void) {
         exerciseOfferLifecycle();
         exerciseAutoStop(NO);
         exerciseAutoStop(YES);
+        exerciseLockedCallEnd(YES);
+        exerciseLockedCallEnd(NO);
         exerciseProviderSettings();
         JardCall *zoom = JardMeetingDirectCall(@"us.zoom.CptHost");
         assert([zoom.identity isEqual:JardMeetingDirectCall(@"us.zoom.xos.helper").identity]);

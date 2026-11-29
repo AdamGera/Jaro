@@ -9,6 +9,7 @@ typedef void (^JardMeetingStart)(NSDictionary *options, BOOL requestPermissions,
 @property(nonatomic, readonly, getter=isManaged) BOOL managed;
 @property(nonatomic, copy) void (^showSystemAudioSettings)(void);
 @property(nonatomic, copy) void (^openWorkspace)(void);
+@property(nonatomic, copy) BOOL (^sessionLockedOrAsleep)(void);
 - (instancetype)initWithManaged:(BOOL)managed start:(JardMeetingStart)start send:(JardDictationSend)send
                         changed:(void (^)(NSDictionary *))changed;
 - (void)workspaceReady;

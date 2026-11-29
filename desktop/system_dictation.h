@@ -31,6 +31,7 @@ BOOL JardShowDockIconEnabled(void);
 - (void)stopSoundPreview;
 - (BOOL)keepsRunning;
 - (BOOL)quietAtLogin;
+- (BOOL)sessionLockedOrAsleep;
 - (BOOL)sessionUnavailable;
 - (BOOL)hasActivity;
 - (BOOL)sharesMicrophone;

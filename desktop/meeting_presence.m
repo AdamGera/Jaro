@@ -157,7 +157,7 @@ JardCall *JardMeetingUnnamedBrowser(NSString *application, NSString *name) {
     return call;
 }
 
-static BOOL browser(NSString *bundle) {
+BOOL JardMeetingIsBrowser(NSString *bundle) {
     if (JardSupportsBrowserTabAccess(bundle)) return YES;
     NSArray *browsers = @[@"com.apple.safari", @"com.google.chrome", @"org.mozilla.firefox", @"com.microsoft.edgemac",
         @"com.brave.browser", @"company.thebrowser.browser", @"com.vivaldi.vivaldi", @"com.operasoftware.opera",
@@ -173,7 +173,7 @@ static BOOL browserHelper(NSString *bundle) {
 }
 
 JardCall *JardMeetingBrowserTitleCall(NSString *title, NSString *application) {
-    if (!browser(application) || ![title isKindOfClass:NSString.class] || title.length > 512) return nil;
+    if (!JardMeetingIsBrowser(application) || ![title isKindOfClass:NSString.class] || title.length > 512) return nil;
     NSCharacterSet *whitespace = NSCharacterSet.whitespaceAndNewlineCharacterSet;
     NSString *page = [title stringByTrimmingCharactersInSet:whitespace];
     for (NSString *suffix in @[@" - Audio playing - Brave", @" - Brave", @" - Brave Browser", @" - Google Chrome",
@@ -254,7 +254,7 @@ static JardCall *accessibleBrowserCall(pid_t pid, NSString *application) {
 
 static JardCall *browserCallForApplication(NSRunningApplication *application) {
     NSString *bundle = application.bundleIdentifier.lowercaseString;
-    if (!browser(bundle) || application.terminated || application.processIdentifier <= 0) return nil;
+    if (!JardMeetingIsBrowser(bundle) || application.terminated || application.processIdentifier <= 0) return nil;
     BOOL readAddress;
     NSURL *address = JardBrowserTabURL(application, .25, &readAddress);
     // A readable active tab decides the call, even if another open window is still on a call page.
@@ -282,7 +282,7 @@ static NSString *orphanBrowserBundle(NSString *reported, NSString *name) {
     }
     if ([bundle isEqual:@"org.mozilla.plugincontainer"]) return @"org.mozilla.firefox";
     if ([bundle isEqual:@"app.zen-browser.plugincontainer"]) return @"app.zen-browser.zen";
-    return browser(bundle) ? bundle : nil;
+    return JardMeetingIsBrowser(bundle) ? bundle : nil;
 }
 
 static NSRunningApplication *runningBrowserForHelper(NSString *bundle, NSArray<NSRunningApplication *> *applications) {
@@ -296,7 +296,7 @@ static NSRunningApplication *runningBrowserForHelper(NSString *bundle, NSArray<N
     for (NSRunningApplication *app in applications) {
         if (app.terminated || app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
         NSString *candidate = app.bundleIdentifier.lowercaseString;
-        if (!browser(candidate) || browserHelper(candidate) || candidate.length <= length ||
+        if (!JardMeetingIsBrowser(candidate) || browserHelper(candidate) || candidate.length <= length ||
             (scriptable && ![candidate isEqual:scriptable])) continue;
         if ([bundle isEqual:candidate] || [bundle hasPrefix:[candidate stringByAppendingString:@"."]]) {
             matched = app;
@@ -354,7 +354,8 @@ NSArray<JardCall *> *JardActiveCalls(NSString *outputApplication) {
             }
             call = JardMeetingDirectCall(bundle);
             if (call) break;
-            if (!browser(bundle) || browserHelper(bundle) || app.terminated || app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+            if (!JardMeetingIsBrowser(bundle) || browserHelper(bundle) || app.terminated ||
+                app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
             if (!input && ![bundle isEqual:outputApplication]) break;
             call = browserObservation(app, browserCalls);
             break;
