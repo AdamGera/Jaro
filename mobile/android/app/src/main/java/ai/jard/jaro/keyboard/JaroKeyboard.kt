@@ -71,8 +71,7 @@ class JaroKeyboard : InputMethodService() {
     /** The options the dictation in flight started with: its language decides mid-sentence case. */
     internal val feedback by lazy { TypingPreferences(this) }
     internal val layoutLanguage get() = feedback.layout ?: preferences.spoken.layout ?: Spoken.English
-    /** The keys' typing model, or none when the layout is only English's stand-in for a dictation language
-     * without one: English keys and accents, but no English next words or autocorrections for its text. */
+    /** The keys' typing model, if the selected language has one. */
     internal val typingLanguage get() = typingLayout(feedback.layout, preferences.spoken)?.layoutCode
     // Android's personal dictionary is read off the main thread, and again whenever it changes.
     private val words = Executors.newSingleThreadExecutor { Thread(it, "Jaro personal words") }
@@ -84,7 +83,7 @@ class JaroKeyboard : InputMethodService() {
         KeyboardEngine(InputConnectionTarget(this), feedback, { layoutLanguage }, { typingLanguage },
             { SpatialDecoder(TypingModel.asset(assets, it)) },
             readPersonal = { PersonalWords.read(contentResolver, it) }, background = words,
-            emoji = EmojiWords(assets, words), learnWord = ::learnWord)
+            emoji = EmojiWords(assets, words), learnWord = ::learnWord, swipeUnavailable = ::showSwipeUnavailable)
     }
     private val typingChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == TypingPreferences.SUGGEST_SWEAR_WORDS) engine.swearWordsChanged()
@@ -112,6 +111,13 @@ class JaroKeyboard : InputMethodService() {
         else clipboard.removePrimaryClipChangedListener(clipboardChanged)
     }
     internal val previewAllowed get() = !engine.secure
+
+    private fun showSwipeUnavailable() {
+        val layout = feedback.layout ?: preferences.spoken.layout
+        val language = layout?.label ?: preferences.spoken.label
+        view?.notice(StripNotice(getString(R.string.keyboard_note_swipe, language),
+            getString(R.string.keyboard_note_dismiss), tap = {}, dismiss = {}))
+    }
 
     private var learnedNoticeGeneration = 0L
     private var learnedNotice: StripNotice? = null
@@ -195,6 +201,7 @@ class JaroKeyboard : InputMethodService() {
         super.onStartInput(attribute, restarting)
         clearInlineSuggestions()
         invalidateLearnedNotice()
+        view?.notice(null)
         view?.cancelGestures()
         typeChanged = restarting && fieldType != attribute.inputType to attribute.imeOptions
         fieldType = attribute.inputType to attribute.imeOptions

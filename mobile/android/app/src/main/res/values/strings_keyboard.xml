@@ -9,6 +9,8 @@
     <string name="keyboard_note_transcribe">Couldn’t transcribe. Try again.</string>
     <string name="keyboard_note_no_speech">No speech heard</string>
     <string name="keyboard_note_model">Speech model unavailable</string>
+    <string name="keyboard_note_swipe">No swipes in %1$s</string>
+    <string name="keyboard_note_dismiss">Dismiss</string>
     <string name="keyboard_note_learned_word">Undo adding “%1$s”</string>
     <string name="keyboard_keep_learned_word">Keep word</string>
     <!-- A recording reached its 1-minute limit: its text is inserted with this note. -->

@@ -67,8 +67,7 @@ internal class KeyboardEngine(
     private val target: KeyboardTextTarget,
     private val feedback: TypingPreferences,
     private val layoutLanguage: () -> Spoken,
-    /** The typing model's language, or null when the keys are only English's stand-in for a dictation language
-     * with no layout: they keep English's keys and accents, but must not suggest or correct English words. */
+    /** The typing model's language, or null when the selected language has no model. */
     private val typingLanguage: () -> String?,
     private val loadDecoder: (String) -> SpatialDecoder,
     /** Reads Android's personal dictionary for a model; runs on [background]. */
@@ -79,6 +78,7 @@ internal class KeyboardEngine(
     private val clock: () -> Long = { SystemClock.uptimeMillis() },
     private val main: Handler = Handler(Looper.getMainLooper()),
     private val learnWord: ((String, String) -> Unit)? = null,
+    private val swipeUnavailable: () -> Unit = {},
 ) {
     private companion object {
         /** The fix and the decoder's readings wait for this pause in typing: working them out costs a
@@ -94,6 +94,8 @@ internal class KeyboardEngine(
     private var word: TypingWord? = null
     private var editor: EditorInfo? = null
     private var ordinaryField = false
+    private val literalLayout get() = !layoutLanguage().hasModel
+    private var showedSwipeNotice = false
     // A field that asks not to be learned from (IME_FLAG_NO_PERSONALIZED_LEARNING): suggestions stay, but
     // nothing typed there is remembered (an undone correction, an emoji pick).
     var learnsTyping = true
@@ -149,6 +151,7 @@ internal class KeyboardEngine(
         secure = field.secure
         ordinaryField = field.ordinary
         learnsTyping = field.learns
+        showedSwipeNotice = false
         resetTyping(); word = null; clearSpaces(); forgetSwipe()
         pad = Pad.of(attribute.inputType)
         symbols = pad != null
@@ -298,7 +301,7 @@ internal class KeyboardEngine(
             showPlane(); showSuggestions(active); return
         }
         resetTyping()
-        word = if (ordinaryField) {
+        word = if (ordinaryField && !literalLayout) {
             try {
                 TypingWord(models.getOrPut(language) { loadDecoder(language).also(::loadPersonal) }, feedback.spatial)
                     .also {
@@ -517,7 +520,8 @@ internal class KeyboardEngine(
                 return
             }
             pickedAnchor != null && pickedAnchor == b -> { clearSpaces(); spaceAnchor = b; spaceAt = now; showPredictions(b); return }
-            word != null && spaceAnchor == b && now - spaceAt <= SpaceRules.DOUBLE_SPACE_MS && SpaceRules.periodFits(b) -> {
+            (word != null || ordinaryField && literalLayout) && spaceAnchor == b &&
+                now - spaceAt <= SpaceRules.DOUBLE_SPACE_MS && SpaceRules.periodFits(b) -> {
                 clearSpaces()
                 if (replace(" ", ". ")) { resetTyping(); showPredictions(before()); inputDone(); return }
             }
@@ -790,15 +794,21 @@ internal class KeyboardEngine(
     /** What a swipe here is read with: the layout's reader and the word before. */
     class SwipeContext(val reader: SwipeReader, val previous: String?)
 
-    /** Whether a letter touch may become a swipe now: the setting on, on the letters page of an ordinary text field
-     * (not a password, address, URL or number, where Jaro reads no words), with its typing model loaded and not
-     * English's list standing in for a language without one. */
-    val swipes get() = feedback.swipe && !secure && word?.standIn == false && !symbols && pad == null && target.connected
+    /** Track swipes on the letters page of an ordinary text field, including layouts that need an unavailable notice. */
+    val tracksSwipe get() = feedback.swipe && ordinaryField && !symbols && pad == null && target.connected &&
+        (word != null || literalLayout)
 
     /** A letter touch became a swipe: its key no longer types. Null when it can't be one here. */
     fun beginSwipe(): SwipeContext? {
-        val w = word ?: return null
-        if (!swipes) return null
+        if (!tracksSwipe) return null
+        val w = word
+        if (w == null || w.standIn) {
+            if (!showedSwipeNotice) {
+                showedSwipeNotice = true
+                swipeUnavailable()
+            }
+            return null
+        }
         // A word delete took back stays remembered for this swipe; anything else ends the Undo dictation offer.
         if (dictated != null) offerUndo(null)
         continuation.clear(); cancelChip(); forgetSwipe()

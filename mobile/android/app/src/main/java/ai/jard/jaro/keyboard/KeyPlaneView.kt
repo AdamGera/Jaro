@@ -694,7 +694,7 @@ internal class KeyPlaneView(context: Context, private val ime: JaroKeyboard, pri
     /** A finger went down on a letter key: it may become a swipe. */
     private fun strokeBegan(k: KeyCap, e: MotionEvent) {
         if (swipe != null) finishSwipe()
-        if (!ime.engine.swipes || geometry() == null) { forgetStroke(); return }
+        if (!ime.engine.tracksSwipe || geometry() == null) { forgetStroke(); return }
         val row = k.parent as View
         stroke = SwipeStroke(e.getPointerId(e.actionIndex)).also { it.add(k.left + e.getX(e.actionIndex).toDouble(), row.top + e.getY(e.actionIndex).toDouble(), e.eventTime / 1000.0) }
         strokeKey = k
@@ -722,10 +722,15 @@ internal class KeyPlaneView(context: Context, private val ime: JaroKeyboard, pri
         val grid = geometry() ?: return active
         if (!active) {
             if (st.travelled() <= grid.pitchX || feedback.choosing) return false
-            val context = ime.engine.beginSwipe() ?: run { forgetStroke(); return false }
+            val context = ime.engine.beginSwipe()
+            k.isPressed = false
+            clearCallout()
+            if (context == null) {
+                forgetStroke()
+                return true
+            }
             swipe = context
             // The key no longer types: no pop-up, no accents, and another key going down ends the swipe first.
-            k.isPressed = false; clearCallout()
             roll.down(k) { finishSwipe() }
             trail.begin(List(st.count) { floatArrayOf(st.xs[it].toFloat(), (st.ys[it] + rows.top).toFloat()) })
             preview.next()

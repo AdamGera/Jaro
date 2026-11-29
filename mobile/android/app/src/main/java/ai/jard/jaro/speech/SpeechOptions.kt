@@ -34,8 +34,7 @@ internal enum class DictationLanguage(val code: String, val label: String, val l
     French("fr", "Français", Spoken.French), Italian("it", "Italiano", Spoken.Italian), Dutch("nl", "Nederlands", null),
     // Brazilian typing frequencies with Portuguese spellings in the validity list.
     Portuguese("pt", "Português", Spoken.Portuguese),
-    // No layouts of their own yet: Polish's letters are held on the English keys, and Russian has no
-    // Cyrillic keys, so a Russian speaker dictates here and types on another keyboard.
+    // Polish accents are on the English keys. Russian has its own keys and no typing model.
     Polish("pl", "Polski", null), Russian("ru", "Русский", Spoken.Russian);
 
     // The mobile runtime accepts English language names for Rumble2 Flash's supported languages.
@@ -67,7 +66,7 @@ internal enum class DictationLanguage(val code: String, val label: String, val l
 
 /** The layout whose typing model the keyboard reads: the one pinned in Keyboard › Keyboard layout, else the
  * dictation language's own. Null when the keys are only English's stand-in for a language with no layout
- * (Nederlands, Polski, Русский): English's next words and autocorrections are not that language's. */
+ * (Nederlands, Polski) or when the layout supports direct typing only (Русский). */
 internal fun typingLayout(pinned: Spoken?, spoken: DictationLanguage): Spoken? =
     (pinned ?: spoken.layout)?.takeIf { it.hasModel }
 
