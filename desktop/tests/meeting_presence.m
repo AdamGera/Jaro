@@ -128,6 +128,52 @@ static void exerciseCalendar(void) {
     [manual shutdown];
 }
 
+static void exercisePointCalendarEvent(void) {
+    NSDate *now = NSDate.date, *start = [now dateByAddingTimeInterval:-120];
+    NSString *url = @"https://meet.google.com/abc-defg-hij";
+    JardCalendarMeeting *event = JardCalendarOccurrence(@"point", @"Calendar check-in", @"work",
+        start, start, NO, @[@"Sam"], @[url]);
+    assert(event && [event.start isEqualToDate:event.end]);
+    assert(!JardCalendarOccurrence(@"inverted", @"Ignore", @"work", now, start, NO, @[@"Sam"], @[url]));
+    JardCall *call = JardMeetingBrowserCall(event.link, @"com.google.chrome");
+    JardCall *other = JardMeetingBrowserCall([NSURL URLWithString:@"https://meet.google.com/xyz-wxyz-xyz"], @"com.google.chrome");
+    assert(JardCalendarMatchRecording(@[event], call, now) == event);
+    assert(JardCalendarMatchRecording(@[event], call, [start dateByAddingTimeInterval:-900]) == event);
+    assert(!JardCalendarMatchRecording(@[event], call, [start dateByAddingTimeInterval:-901]));
+    assert(!JardCalendarMatchRecording(@[event], call, [start dateByAddingTimeInterval:900]));
+    assert(!JardCalendarMatchRecording(@[event], other, now));
+    JardCalendarMeeting *shortEvent = JardCalendarOccurrence(@"short", @"Brief meeting", @"work",
+        start, [start dateByAddingTimeInterval:30], NO, @[@"Sam"], @[]);
+    assert(!JardCalendarMatchRecording(@[shortEvent], nil, now));
+
+    TestCalendar *calendar = [[TestCalendar alloc] initWithChanged:nil];
+    calendar.requests = 1;
+    calendar.events = @[event];
+    NSArray *visible = [calendar statusAt:now][@"upcoming"];
+    assert(visible.count == 1 && [visible[0][@"start"] isEqual:visible[0][@"end"]]);
+    assert([[calendar statusAt:[start dateByAddingTimeInterval:900]][@"upcoming"] count] == 0);
+
+    __block NSDictionary *take = nil;
+    TestMeetings *meeting = [[TestMeetings alloc] initWithManaged:NO start:^(NSDictionary *options, BOOL prompt, JardDictationReply reply) {
+        assert(prompt); take = options; reply(@{}, nil);
+    } send:^(NSString *command, NSDictionary *options, JardDictationReply reply) { assert(NO); } changed:nil];
+    meeting.calendar = calendar;
+    [meeting pollCalendarAt:now];
+    assert([[meeting status][@"phase"] isEqual:@"reminder"]);
+    [meeting request:@{@"action": @"calendarEvent", @"id": event.identifier, @"choice": @"dismiss"}
+        reply:^(id result, NSString *error) { assert(!error); }];
+    [meeting pollCalendarAt:[now dateByAddingTimeInterval:20]];
+    assert([[meeting status][@"phase"] isEqual:@"idle"]);
+    [meeting request:@{@"action": @"calendarEvent", @"id": event.identifier, @"choice": @"joinRecord"}
+        reply:^(id result, NSString *error) {
+            assert(!error && [meeting.joined isEqual:event.link]);
+            assert([take[@"meetingCalendar"][@"title"] isEqual:event.title]);
+            assert([take[@"meetingCalendar"][@"attendees"] isEqual:event.attendees]);
+        }];
+    assert(take);
+    [meeting shutdown];
+}
+
 static void exerciseAutoStop(BOOL manualStop) {
     NSString *chrome = @"com.google.chrome";
     JardCall *original = JardMeetingBrowserCall([NSURL URLWithString:@"https://meet.google.com/abc-defg-hij"], chrome);
@@ -197,7 +243,9 @@ static void exerciseAutoStop(BOOL manualStop) {
     assert(stops == 0 && [[meeting status][@"phase"] isEqual:@"callEnded"]);
     if (manualStop) [meeting request:@{@"action": @"stop"} reply:^(id result, NSString *error) { assert(!error); }];
     else [meeting observeCalls:@[named] now:now + 90 date:date];
-    assert(stops == 1 && [[meeting status][@"phase"] isEqual:@"saving"]);
+    assert(stops == 1 && [[meeting status][@"phase"] isEqual:@"stopping"]);
+    [meeting handleCapture:@{@"meeting": identifier, @"event": @"finished"}];
+    assert([[meeting status][@"phase"] isEqual:@"saving"]);
     NSString *prior = identifier;
     original.inputActive = YES;
     for (NSUInteger second = 91; second < 100; ++second)
@@ -459,6 +507,7 @@ static void exerciseProviderSettings(void) {
 int main(void) {
     @autoreleasepool {
         exerciseCalendar();
+        exercisePointCalendarEvent();
         exerciseBrowserTitles();
         exerciseSwitchMemory();
         exerciseOfferLifecycle();
@@ -584,6 +633,8 @@ int main(void) {
         [meeting observed:@[zoom]];
         assert([[meeting status][@"phase"] isEqual:@"recording"]);
         [meeting request:@{@"action": @"stop"} reply:^(id result, NSString *error) { assert(!error); }];
+        assert([[meeting status][@"phase"] isEqual:@"stopping"]);
+        [meeting handleCapture:@{@"meeting": identifier, @"event": @"finished"}];
         assert([[meeting status][@"phase"] isEqual:@"saving"]);
         [meeting handleCapture:@{@"meeting": identifier, @"event": @"accepted", @"id": saved}];
         assert(!meeting.busy && [[meeting status][@"session"] isEqual:saved] && meeting.canPaste);

@@ -4,6 +4,7 @@
 @interface JardCalendarMeeting : NSObject
 @property(nonatomic, copy) NSString *identifier, *title, *calendar, *provider;
 @property(nonatomic, copy) NSDate *start, *end;
+@property(nonatomic, readonly) NSDate *availableUntil;
 @property(nonatomic, copy) NSURL *link;
 @property(nonatomic, copy) NSArray<NSString *> *attendees;
 @end

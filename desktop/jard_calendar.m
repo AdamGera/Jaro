@@ -5,8 +5,13 @@ static NSString *const connectedKey = @"JardCalendarConnected";
 static NSString *const remindersKey = @"JardCalendarReminders";
 static NSString *const leadKey = @"JardCalendarLead";
 static NSString *const exclusionsKey = @"JardCalendarExclusions";
+static const NSTimeInterval calendarMatchLead = 15 * 60;
 
 @implementation JardCalendarMeeting
+- (NSDate *)availableUntil {
+    // Keep a point event usable around its start while preserving the calendar's actual end.
+    return [self.end isEqualToDate:self.start] ? [self.start dateByAddingTimeInterval:calendarMatchLead] : self.end;
+}
 @end
 
 static BOOL calendarHost(NSString *host, NSString *domain) {
@@ -74,7 +79,7 @@ static NSString *calendarText(NSString *value, NSUInteger limit) {
 
 JardCalendarMeeting *JardCalendarOccurrence(NSString *key, NSString *title, NSString *calendar, NSDate *start, NSDate *end,
     BOOL excluded, NSArray<NSString *> *attendees, NSArray<NSString *> *fields) {
-    if (excluded || !key.length || !start || !end || [end compare:start] != NSOrderedDescending) return nil;
+    if (excluded || !key.length || !start || !end || [end compare:start] == NSOrderedAscending) return nil;
     NSString *provider = nil;
     NSURL *link = meetingLink(fields, &provider);
     NSMutableOrderedSet<NSString *> *people = NSMutableOrderedSet.orderedSet;
@@ -109,7 +114,7 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
     NSInteger priority = -1;
     for (JardCalendarMeeting *event in meetings) {
         NSTimeInterval untilStart = [event.start timeIntervalSinceDate:now];
-        if (untilStart > 15 * 60 || [event.end compare:now] != NSOrderedDescending) continue;
+        if (untilStart > calendarMatchLead || [event.availableUntil compare:now] != NSOrderedDescending) continue;
         BOOL linkedCall = call && event.provider;
         if (linkedCall && !JardCalendarMatchesCall(event, call)) continue;
         NSInteger rank = (linkedCall ? 2 : 0) + (untilStart <= 0 ? 1 : 0);
@@ -174,7 +179,7 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
     BOOL visible = self.connected && [access isEqual:@"granted"];
     NSMutableArray *upcoming = NSMutableArray.array, *calendars = NSMutableArray.array;
     for (JardCalendarMeeting *event in self.meetings) {
-        if ([event.end compare:now] != NSOrderedDescending) continue;
+        if ([event.availableUntil compare:now] != NSOrderedDescending) continue;
         [upcoming addObject:@{@"id": event.identifier, @"title": event.title, @"start": @(event.start.timeIntervalSince1970),
             @"end": @(event.end.timeIntervalSince1970), @"provider": event.provider ?: @"", @"canJoin": @(event.link != nil)}];
         if (upcoming.count == 3) break;
@@ -286,13 +291,13 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
                 [calendars addObject:@{@"id": calendar.calendarIdentifier, @"title": calendar.title ?: @"Calendar",
                     @"source": calendar.source.title ?: @""}];
             }
-            NSPredicate *window = [self.store predicateForEventsWithStartDate:[now dateByAddingTimeInterval:-300]
+            NSPredicate *window = [self.store predicateForEventsWithStartDate:[now dateByAddingTimeInterval:-calendarMatchLead]
                 endDate:[now dateByAddingTimeInterval:48 * 3600] calendars:nil];
             NSArray<EKEvent *> *events = [[self.store eventsMatchingPredicate:window]
                 sortedArrayUsingSelector:@selector(compareStartDateWithEvent:)];
             for (EKEvent *event in events) {
-                if (event.allDay || event.status == EKEventStatusCanceled || event.availability == EKEventAvailabilityFree ||
-                    [event.endDate compare:now] != NSOrderedDescending) continue;
+                if (event.allDay || event.status == EKEventStatusCanceled || event.availability == EKEventAvailabilityFree)
+                    continue;
                 NSMutableArray *names = NSMutableArray.array;
                 BOOL declined = NO;
                 for (EKParticipant *person in event.attendees) {
@@ -304,7 +309,8 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
                 JardCalendarMeeting *meeting = JardCalendarOccurrence(event.eventIdentifier ?: event.calendarItemIdentifier,
                     event.title, event.calendar.calendarIdentifier, event.startDate, event.endDate, declined, names,
                     @[event.URL.absoluteString ?: @"", event.location ?: @"", event.notes ?: @""]);
-                if (meeting) [meetings addObject:meeting];
+                if (meeting && [meeting.availableUntil compare:now] == NSOrderedDescending)
+                    [meetings addObject:meeting];
                 if (meetings.count >= 200) break;
             }
             dispatch_async(dispatch_get_main_queue(), ^{

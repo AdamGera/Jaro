@@ -628,7 +628,8 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
 }
 
 - (void)snoozeCalendar:(JardCalendarMeeting *)event {
-    NSDate *until = event.provider ? event.end : [event.end earlierDate:[event.start dateByAddingTimeInterval:300]];
+    NSDate *until = event.provider ? event.availableUntil :
+        [event.availableUntil earlierDate:[event.start dateByAddingTimeInterval:300]];
     self.calendarSnooze[event.provider ?: @""] = until;
 }
 
@@ -638,7 +639,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
 
 - (JardCalendarMeeting *)calendarMeeting:(NSString *)identifier date:(NSDate *)now {
     for (JardCalendarMeeting *event in self.calendar.meetings) {
-        if ([event.identifier isEqual:identifier] && [event.end compare:now] == NSOrderedDescending) return event;
+        if ([event.identifier isEqual:identifier] && [event.availableUntil compare:now] == NSOrderedDescending) return event;
     }
     return nil;
 }
@@ -683,9 +684,9 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     }
     for (JardCalendarMeeting *event in self.calendar.meetings) {
         NSTimeInterval remaining = [event.start timeIntervalSinceDate:now];
-        if (remaining > self.calendar.lead * 60 || remaining < -300 || [event.end compare:now] != NSOrderedDescending ||
+        if (remaining > self.calendar.lead * 60 || remaining < -300 || [event.availableUntil compare:now] != NSOrderedDescending ||
             self.reminded[event.identifier]) continue;
-        self.reminded[event.identifier] = event.end;
+        self.reminded[event.identifier] = event.availableUntil;
         self.calendarOffer = event;
         self.reminderExpires = [[event.start dateByAddingTimeInterval:60] laterDate:[now dateByAddingTimeInterval:30]];
         [self state:@"reminder" message:[self calendarMessage:event date:now]];
@@ -745,7 +746,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     self.meetingTitle = title;
     self.provisionalTitle = nil;
     self.offered = nil;
-    if (event) self.reminded[event.identifier] = event.end;
+    if (event) self.reminded[event.identifier] = event.availableUntil;
     if (self.calendarOffer) [self closeCalendarOffer];
     [self.liveTurns removeAllObjects];
     self.liveCharacters = 0;
@@ -1456,7 +1457,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     if (joining && (!event.link || ![self openMeetingLink:event.link])) {
         respond(nil, @"Could not open the calendar call link."); return;
     }
-    self.reminded[event.identifier] = event.end;
+    self.reminded[event.identifier] = event.availableUntil;
     if ([choice isEqual:@"dismiss"] || record) [self snoozeCalendar:event];
     if ([self.calendarOffer.identifier isEqual:event.identifier]) [self closeCalendarOffer];
     if (record) {
