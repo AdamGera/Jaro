@@ -168,6 +168,35 @@ final class KeyboardClipboardTests: XCTestCase {
         XCTAssertFalse(KeyboardInputModes.hasAppleKeyboard([hex, hex, emoji]), "another third-party keyboard gets no code either")
     }
 
+    func testPasswordsOfferOnlyInEmptyLoginFieldsWithAnAppleKeyboard() {
+        let pasteboard = UIPasteboard.withUniqueName()
+        defer { UIPasteboard.remove(withName: pasteboard.name) }
+        let tracker = KeyboardClipboardTracker(defaults: defaults)
+        func offer(
+            _ type: UITextContentType, empty: Bool = true, fullAccess: Bool = false,
+            route: KeyboardInputModes.Route? = .next, canSwitch: Bool = true
+        ) -> KeyboardClipboardOffer? {
+            tracker.offer(
+                textContentType: type, keyboardType: .emailAddress, autocorrectionType: .no,
+                fieldIsEmpty: empty, hasFullAccess: fullAccess, canSwitchKeyboard: canSwitch,
+                appleKeyboardRoute: { numberPad in XCTAssertFalse(numberPad); return route }, pasteboard: pasteboard
+            )
+        }
+        for type in [UITextContentType.username, .password, .newPassword] {
+            XCTAssertEqual(offer(type), .passwords(canPaste: false))
+            XCTAssertNil(offer(type, empty: false))
+            XCTAssertNil(offer(type, route: nil))
+            XCTAssertEqual(offer(type, route: .list), .passwords(canPaste: false, opensList: true))
+            XCTAssertEqual(offer(type, canSwitch: false), .passwords(canPaste: false, opensList: true))
+        }
+        XCTAssertNil(offer(.emailAddress))
+        pasteboard.string = "fixture-account"
+        XCTAssertEqual(offer(.username), .passwords(canPaste: false))
+        XCTAssertEqual(offer(.username, fullAccess: true), .passwords(canPaste: true))
+        XCTAssertEqual(offer(.username, fullAccess: true, route: nil), .paste)
+        XCTAssertEqual(offer(.emailAddress, fullAccess: true), .paste)
+    }
+
     /// TestFlight build 126: in Safari's one-time-code field the switch landed on Emoji or another
     /// third-party keyboard about half the time; on a number pad it always reached Apple's. Where
     /// it could miss, the chip opens iOS's keyboard list instead.

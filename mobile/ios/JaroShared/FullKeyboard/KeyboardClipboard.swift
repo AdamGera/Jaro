@@ -21,9 +21,26 @@ enum KeyboardClipboardOffer: Equatable {
     /// opens iOS's keyboard list, where a switch to the next keyboard could land elsewhere
     /// (`KeyboardInputModes.route`).
     case code(canPaste: Bool, opensList: Bool = false)
+    /// Hands an empty login field to Apple's keyboard for system AutoFill.
+    case passwords(canPaste: Bool, opensList: Bool = false)
     /// A finished dictation the keyboard didn't insert by itself
     /// (`KeyboardViewModel.offeredDictation`); it never touches the clipboard.
     case dictation
+
+    /// Nil for offers that only insert text. Otherwise, whether iOS should show its keyboard list.
+    var opensKeyboardList: Bool? {
+        switch self {
+        case .code(_, let opensList), .passwords(_, let opensList): opensList
+        case .paste, .dictation: nil
+        }
+    }
+
+    var canPaste: Bool {
+        switch self {
+        case .code(let canPaste, _), .passwords(let canPaste, _): canPaste
+        case .paste, .dictation: true
+        }
+    }
 }
 
 /// The user's keyboards, from `UITextInputMode.activeInputModes`, which a keyboard extension
@@ -52,7 +69,7 @@ enum KeyboardInputModes {
         }
     }
 
-    /// How Code from Messages reaches Apple's keyboard.
+    /// How the strip reaches Apple's keyboard for AutoFill.
     enum Route: Equatable {
         /// A switch to the next keyboard always lands on Apple's.
         case next
@@ -123,7 +140,7 @@ struct KeyboardClipboardTracker {
 
     /// Only in an empty field, as Apple's keyboard offers a recent copy (iOS 27.2): once
     /// something is typed the strip goes back to suggestions. `appleKeyboardRoute` is asked only
-    /// where a code is expected, given whether the field is a number pad: Code from Messages shows
+    /// in login or code fields, and receives whether a code field uses a number pad. AutoFill shows
     /// only with Apple's keyboard on (Emoji or another third-party keyboard gets no code,
     /// TestFlight build 56), and opens the keyboard list where the next keyboard could be one of
     /// those (TestFlight build 126). It needs no Full Access, which only Paste does.
@@ -148,6 +165,9 @@ struct KeyboardClipboardTracker {
         if Self.expectsCode(textContentType: textContentType, keyboardType: keyboardType, autocorrectionType: autocorrectionType),
            let route = appleKeyboardRoute(Self.isNumberPad(keyboardType)) {
             return .code(canPaste: fresh, opensList: route == .list || !canSwitchKeyboard)
+        }
+        if [.username, .password, .newPassword].contains(textContentType), let route = appleKeyboardRoute(false) {
+            return .passwords(canPaste: fresh, opensList: route == .list || !canSwitchKeyboard)
         }
         return fresh ? .paste : nil
     }

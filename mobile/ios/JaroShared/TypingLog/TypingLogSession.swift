@@ -248,7 +248,7 @@ extension TypingLogTraits {
 /// but a field can still ask for a password, a code, or a card number without being secure.
 nonisolated enum TypingLogPrivacy {
     static let skippedContentTypes: Set<UITextContentType> = [
-        .password, .newPassword, .oneTimeCode,
+        .username, .password, .newPassword, .oneTimeCode,
         .creditCardNumber, .creditCardSecurityCode, .creditCardType,
         .creditCardExpiration, .creditCardExpirationMonth, .creditCardExpirationYear,
         .creditCardName, .creditCardGivenName, .creditCardMiddleName, .creditCardFamilyName,

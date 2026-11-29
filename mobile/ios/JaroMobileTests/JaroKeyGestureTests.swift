@@ -439,6 +439,38 @@ final class TranslationPasteSwitchTests: XCTestCase {
         for point in barPoints { XCTAssertFalse(view.hitTest(point, with: nil) is UIButton, "words, not Paste: \(point)") }
     }
 
+    @MainActor
+    func testPasswordsChipUsesTheNativeKeyboardActions() throws {
+        let strip = KeyboardStripView(frame: CGRect(x: 0, y: 0, width: 360, height: 38))
+        var switches = 0
+        var pastes = 0
+        strip.onNextKeyboard = { switches += 1 }
+        strip.onPaste = { pastes += 1 }
+        func show(_ offer: KeyboardClipboardOffer) {
+            strip.update(suggestions: [], showsUndo: false, statusText: nil, clipboard: offer)
+            strip.layoutIfNeeded()
+        }
+        func button(_ title: String) throws -> UIButton {
+            try XCTUnwrap(visibleControls(in: strip).first { $0.configuration?.title == title })
+        }
+        show(.passwords(canPaste: false))
+        XCTAssertEqual(visibleControls(in: strip).map(\.configuration?.title), ["Passwords"])
+        try button("Passwords").sendActions(for: .touchUpInside)
+        XCTAssertEqual(switches, 1)
+        XCTAssertEqual(pastes, 0)
+
+        show(.passwords(canPaste: true, opensList: true))
+        let passwords = try button("Passwords")
+        XCTAssertNotNil(passwords.accessibilityHint)
+        passwords.sendActions(for: .touchUpInside)
+        XCTAssertEqual(switches, 1)
+        try button("Paste").sendActions(for: .touchUpInside)
+        XCTAssertEqual(pastes, 1)
+
+        show(.code(canPaste: false))
+        XCTAssertEqual(visibleControls(in: strip).map(\.configuration?.title), ["Code from Messages"])
+    }
+
     /// Undo dictation still takes the dictation back after the cursor moves within it, before it
     /// or after it, and the cursor stays in the text you moved it to. Where it can't tell the
     /// dictation from other text it goes, and deletes nothing.

@@ -933,9 +933,9 @@ final class FullKeyboardView: UIView {
             hasFullAccess: model.hasFullAccess,
             canSwitchKeyboard: currentPosture.map { !$0.splitsKeyboard } ?? false
         )
-        // A dictation that didn't go in by itself comes before a copy, but not in a code field.
-        if model.hasFullAccess, model.offeredDictation != nil {
-            if case .code = clipboardOffer {} else { clipboardOffer = .dictation }
+        // An AutoFill field keeps its system keyboard action. Elsewhere offer the pending dictation first.
+        if model.hasFullAccess, model.offeredDictation != nil, clipboardOffer?.opensKeyboardList == nil {
+            clipboardOffer = .dictation
         }
         stripOffer = clipboardOffer
         var suggestions = withStripEmoji(engine.suggestions, quiet: lastDictation != nil || status != nil || clipboardOffer != nil)

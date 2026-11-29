@@ -151,12 +151,12 @@ final class TypingLogTests: XCTestCase {
 
     // MARK: - What is never logged
 
-    func testPasswordCodeAndCardFieldsAreSkippedEverythingElseIsLogged() {
-        for type in [UITextContentType.password, .newPassword, .oneTimeCode, .creditCardNumber, .creditCardSecurityCode, .creditCardExpiration] {
+    func testLoginCodeAndCardFieldsAreSkippedEverythingElseIsLogged() {
+        for type in [UITextContentType.username, .password, .newPassword, .oneTimeCode, .creditCardNumber, .creditCardSecurityCode, .creditCardExpiration] {
             XCTAssertEqual(TypingLogPrivacy.skipReason(isSecure: false, textContentType: type), "textContentType:\(type.rawValue)")
         }
         XCTAssertEqual(TypingLogPrivacy.skipReason(isSecure: true, textContentType: nil), "secureTextEntry")
-        for type in [nil, UITextContentType.username, .emailAddress, .URL, .name, .fullStreetAddress] {
+        for type in [nil, UITextContentType.emailAddress, .URL, .name, .fullStreetAddress] {
             XCTAssertNil(TypingLogPrivacy.skipReason(isSecure: false, textContentType: type), "\(String(describing: type))")
         }
         var noAutocorrect = TypingLogTraits()

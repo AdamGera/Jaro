@@ -14,6 +14,8 @@ Turn on **Custom vocabulary** in **Settings → Dictation**, then open **Word re
 
 On iPhone, the full keyboard shows a number pad in fields that request one. Decimal fields use your region’s separator, and one-time-code fields can still show the Paste or Code from Messages controls.
 
+In an empty login field, **Passwords** opens Apple’s keyboard or the iOS keyboard picker so you can use system AutoFill. iOS and your configured password provider handle the saved credentials.
+
 ## Build
 
 Use Xcode 26.5 or later with the iOS platform, an iOS Simulator runtime, and the Metal Toolchain installed. Install XcodeGen 2.46.0 or later. From this directory, generate the project and build for a simulator.

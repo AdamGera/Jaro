@@ -65,7 +65,7 @@ final class KeyboardStripView: UIView {
     var onUndoDictation: (() -> Void)?
     var onPaste: (() -> Void)?
     var onNextKeyboard: (() -> Void)?
-    /// Code from Messages' touches where it opens iOS's keyboard list (`.code(opensList: true)`).
+    /// AutoFill chip touches when the chip opens iOS's keyboard list.
     var onKeyboardListTouch: ((UIButton, UIEvent) -> Void)?
     /// The Full Access hint's Open Jaro was tapped (it opens Jaro's setup).
     var onOpenHexFromHint: (() -> Void)?
@@ -165,12 +165,7 @@ final class KeyboardStripView: UIView {
         addSubview(undoChip)
 
         var next = UIButton.Configuration.plain()
-        next.image = UIImage(
-            systemName: "keyboard",
-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
-        )
         next.imagePadding = 6
-        next.title = String(localized: "Code from Messages")
         next.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 13, bottom: 0, trailing: 13)
         next.background.cornerRadius = 15
         nextKeyboardChip.configuration = next
@@ -242,10 +237,8 @@ final class KeyboardStripView: UIView {
             pasteControl.configuration = paste
         }
         show(pasteControl, showsPasteChip)
+        updateAutoFillChip()
         show(nextKeyboardChip, showsNextKeyboardChip)
-        nextKeyboardChip.accessibilityHint = chipOpensList
-            ? String(localized: "Shows your keyboards: pick Apple's, where iOS offers codes from Messages and Mail")
-            : String(localized: "Switches to the next keyboard, where iOS offers codes from Messages and Mail")
         // Words swap letter by letter (and leave the same way when a chip or status takes the
         // strip); the strip being shown for the first time just draws them.
         let animated = animates
@@ -310,26 +303,42 @@ final class KeyboardStripView: UIView {
         return Array(suggestions.indices.prefix(3))
     }
 
-    /// Clipboard chips replace the empty strip; suggestions and status win.
+    /// AutoFill can take the strip even when there are suggestions.
     private var showsClipboard: Bool {
         guard let clipboard, !showsUndo, statusText == nil, !showsFullAccessHint, notice == nil else { return false }
-        if case .code = clipboard { return true }
-        return currentSuggestions.isEmpty
+        return clipboard.opensKeyboardList != nil || currentSuggestions.isEmpty
     }
 
     private var showsPasteChip: Bool {
-        if case .code(canPaste: false, _)? = clipboard { return false }
-        return showsClipboard
+        showsClipboard && clipboard?.canPaste == true
     }
 
     private var chipOpensList: Bool {
-        if case .code(_, opensList: true)? = clipboard { return true }
-        return false
+        clipboard?.opensKeyboardList == true
     }
 
     private var showsNextKeyboardChip: Bool {
-        guard showsClipboard, case .code = clipboard else { return false }
-        return true
+        showsClipboard && clipboard?.opensKeyboardList != nil
+    }
+
+    private func updateAutoFillChip() {
+        guard let opensList = clipboard?.opensKeyboardList else { return }
+        let passwords = if case .passwords = clipboard { true } else { false }
+        let title = passwords ? String(localized: "Passwords") : String(localized: "Code from Messages")
+        if var config = nextKeyboardChip.configuration, config.title != title {
+            config.title = title
+            config.image = UIImage(
+                systemName: passwords ? "key" : "keyboard",
+                withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+            )
+            nextKeyboardChip.configuration = config
+        }
+        nextKeyboardChip.accessibilityHint = switch (passwords, opensList) {
+        case (true, true): String(localized: "Choose Apple's keyboard to use saved passwords")
+        case (true, false): String(localized: "Switches to Apple's keyboard for saved passwords")
+        case (false, true): String(localized: "Shows your keyboards: pick Apple's, where iOS offers codes from Messages and Mail")
+        case (false, false): String(localized: "Switches to the next keyboard, where iOS offers codes from Messages and Mail")
+        }
     }
 
     @objc private func handlePaste() {

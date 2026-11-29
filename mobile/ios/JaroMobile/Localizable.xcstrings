@@ -4383,6 +4383,36 @@
         }
       }
     },
+    "Passwords": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "密码"
+          }
+        }
+      }
+    },
+    "Choose Apple's keyboard to use saved passwords": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择 Apple 键盘以使用已保存的密码"
+          }
+        }
+      }
+    },
+    "Switches to Apple's keyboard for saved passwords": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换到 Apple 键盘以使用已保存的密码"
+          }
+        }
+      }
+    },
     "Code from Messages": {
       "localizations": {
         "zh-Hans": {
