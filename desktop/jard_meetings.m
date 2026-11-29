@@ -326,7 +326,10 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
     NSUInteger generation = self.generation;
     NSString *outputApplication = self.automaticRecording && self.autoStop ? self.activeCall.application : nil;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSArray *calls = JardActiveCalls(outputApplication);
+        NSArray *calls;
+        @autoreleasepool {
+            calls = JardActiveCalls(outputApplication);
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             self.sampling = NO;
             if (calls && self.generation == generation && !self.closed && !self.suspended) [self observed:calls];

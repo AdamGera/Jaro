@@ -322,7 +322,6 @@ private final class MeetingAudioTap: @unchecked Sendable {
             }
             let aggregate: [String: Any] = [
                 kAudioAggregateDeviceNameKey: "Jaro Meeting Audio",
-                kAudioAggregateDeviceUIDKey: "local.jardaudio.meeting." + UUID().uuidString,
                 kAudioAggregateDeviceIsPrivateKey: true,
                 kAudioAggregateDeviceTapAutoStartKey: true,
                 kAudioAggregateDeviceTapListKey: [[
@@ -330,17 +329,22 @@ private final class MeetingAudioTap: @unchecked Sendable {
                     kAudioSubTapDriftCompensationKey: true,
                 ]],
             ]
+            func createDevice(_ properties: [String: Any]) -> OSStatus {
+                var properties = properties
+                properties[kAudioAggregateDeviceUIDKey] = "local.jardaudio.meeting." + UUID().uuidString
+                return AudioHardwareCreateAggregateDevice(properties as CFDictionary, &device)
+            }
             var aggregateStatus: OSStatus?
             if case let .device(outputUID) = route {
                 var clocked = aggregate
                 clocked[kAudioAggregateDeviceMainSubDeviceKey] = outputUID
                 clocked[kAudioAggregateDeviceClockDeviceKey] = outputUID
-                aggregateStatus = AudioHardwareCreateAggregateDevice(clocked as CFDictionary, &device)
+                aggregateStatus = createDevice(clocked)
             }
             if aggregateStatus != noErr {
                 // The tap still names the selected device if Core Audio refuses the extra clock binding.
                 if device != 0 { AudioHardwareDestroyAggregateDevice(device); device = 0 }
-                try checkAudioTap(AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &device), "create a tap device")
+                try checkAudioTap(createDevice(aggregate), "create a tap device")
             }
             try checkAudioTap(AudioDeviceCreateIOProcIDWithBlock(&callback, device, nil) { _, input, time, _, _ in
                 deliver(input, time.pointee, format)
@@ -531,7 +535,7 @@ private final class MeetingSystemAudioOpen: @unchecked Sendable {
 
 // The supervisor serializes start and stop. Audio callbacks use queue and healthLock.
 private final class MeetingSystemAudioSource: NSObject, SCStreamDelegate, SCStreamOutput, MeetingSystemAudioConnection, @unchecked Sendable {
-    private let queue = DispatchQueue(label: "jard.capture.meeting-system")
+    private let queue = DispatchQueue(label: "jard.capture.meeting-system", autoreleaseFrequency: .workItem)
     private let pending = DispatchSemaphore(value: 48)
     private let healthLock = NSLock()
     private let backend: MeetingSystemAudioMode

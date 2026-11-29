@@ -632,6 +632,10 @@ func meetingInputMatches(_ application: String, bundle: String, processName: Str
 }
 
 func microphoneUsers(_ application: String, device: AudioDeviceID) -> (callInputs: [String], owners: Set<pid_t>?)? {
+    autoreleasepool { readMicrophoneUsers(application, device: device) }
+}
+
+private func readMicrophoneUsers(_ application: String, device: AudioDeviceID) -> (callInputs: [String], owners: Set<pid_t>?)? {
     func read(_ selector: AudioObjectPropertySelector, of object: AudioObjectID, scope: AudioObjectPropertyScope,
               into data: UnsafeMutableRawPointer, bytes: inout UInt32) -> Bool {
         var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
@@ -729,9 +733,9 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private static let maximumMicrophoneGap = Timeline.rate / 4
     let mode: CaptureMode
     let path: String
-    private let queue = DispatchQueue(label: "jard.capture.mix")
-    private let systemQueue = DispatchQueue(label: "jard.capture.system")
-    private let micControl = DispatchQueue(label: "jard.capture.microphone")
+    private let queue = DispatchQueue(label: "jard.capture.mix", autoreleaseFrequency: .workItem)
+    private let systemQueue = DispatchQueue(label: "jard.capture.system", autoreleaseFrequency: .workItem)
+    private let micControl = DispatchQueue(label: "jard.capture.microphone", autoreleaseFrequency: .workItem)
     private let systemConverter = MonoConverter()
     private let stopReason: AsyncStream<String>.Continuation
     private var input: InputDevice
