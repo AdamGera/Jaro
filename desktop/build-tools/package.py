@@ -191,7 +191,7 @@ def copy_engine(resources):
     # Only ship engine source and catalogs, even if a checkout holds private files.
     for name in (
         "audio_file.py", "chat_context.py", "diarization.py", "diarizer_worker.py", "diagnostics.py", "engine_lifecycle.py", "engine_paths.py",
-        "insights.py", "live_preview.py", "local_qwen.py", "meeting_transcript.py", "model_installation.py", "native_recordings.py", "note_stream.py", "overview_exchanges.py", "place_hints.py",
+        "insights.py", "live_preview.py", "local_qwen.py", "meeting_echo.py", "meeting_transcript.py", "model_installation.py", "native_recordings.py", "note_stream.py", "overview_exchanges.py", "place_hints.py",
         "personal_notes.py", "rumble_model.py", "rust_speech.py", "annotation_assets.py", "annotation_deliveries.py", "annotation_retention.py", "annotation_routing.py",
         "annotation_agents.py", "annotation_agent_skill.py", "annotation_automation.py", "annotation_package.py", "annotation_projects.py", "annotation_review.py",
         "annotation_sites.py", "annotation_storage.py", "desktop_file_dialog.py", "screen_contact_sheet.py",

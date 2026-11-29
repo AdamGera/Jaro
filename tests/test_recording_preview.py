@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from fastapi import FastAPI
 
+from meeting_echo import reduce_mixed_echo
 from portable_capture import SAMPLE_RATE, private_wav, source_tracks
 from server import (URL, portable_recording_preview, save_portable_recording, set_portable_recording_preview,
                     start_portable_recording)
@@ -50,7 +51,7 @@ class RecordingPreviewTests(unittest.IsolatedAsyncioTestCase):
             async def stop():
                 worker.set_result(None)
 
-            return SimpleNamespace(key=key, path=path, frames=frames, worker=worker, start=start, stop=stop)
+            return SimpleNamespace(key=key, path=path, mode=input_mode, frames=frames, worker=worker, start=start, stop=stop)
 
         with TemporaryDirectory() as directory:
             app = FastAPI()
@@ -88,6 +89,7 @@ class RecordingPreviewTests(unittest.IsolatedAsyncioTestCase):
 
             with (patch("recording_power.keep_awake_until"), patch("server.require_meetings"),
                   patch("server.speech_vocabulary", new_callable=AsyncMock, return_value=()),
+                  patch("server.reduce_mixed_echo", wraps=reduce_mixed_echo) as echo,
                   patch("server.decode_pcm", new_callable=AsyncMock, return_value=provisional) as decode,
                   patch("server.process_saved_audio", side_effect=finalize) as process,
                   patch("server.audio_duration", return_value=4)):
@@ -135,3 +137,5 @@ class RecordingPreviewTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(saved["status"], "complete")
                 self.assertEqual(saved["transcript"]["text"], "The final recording.")
                 process.assert_awaited_once()
+                self.assertEqual(echo.called, mode == "both")
+                self.assertEqual(process.await_args.args[3].get("mixedEchoReduction", False), mode == "both")

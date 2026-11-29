@@ -41,6 +41,8 @@ Jaro preserves external edits to managed Markdown. If an editor saves while a de
 
 Capture adapters can choose different devices for a call. A regular dual-source Session follows the default playback output on Windows and Linux. A Meeting can also capture audio from a call app using a different output. On macOS, Windows, and Linux, both combined Sessions and Meetings retain the original microphone and computer-audio tracks. Use the audio player to listen to either source or the mix. The synchronized mix drives the timestamped final transcript and speaker analysis.
 
+When the microphone picks up a clearly matching, delayed copy of computer audio, Jaro reduces that echo for live and final transcription and speaker analysis. Playback and exports use the saved audio. An interrupted finalization resumes with the audio policy it started with.
+
 If macOS grants access to only one input for a combined Session, choose **Record with available audio** in the permission dialog. Both tracks remain on the same recording clock. When you choose to proceed without Mac audio access, its track stays silent for that take.
 
 During a combined capture, Jaro keeps recording the available input while the other reconnects. The missing input contributes silence on the same recording clock. The live workspace identifies the unavailable source. If macOS denies Screen & System Audio Recording permission mid-session, you can save the recording with the microphone audio captured so far.

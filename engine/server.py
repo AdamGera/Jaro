@@ -41,6 +41,7 @@ from dictation_output import (MAX_PROFILE_CORRECTIONS, MAX_PROFILE_DOCUMENT, MAX
                               parse_portable_profiles, profile_for, rewrite_deadline, rewrite_locally, validate_dictation_vocabulary,
                               vocabulary_terms)
 from meeting_rolling import MIXED_SPEAKERS, SOURCE_LABELS, append_rolling, read_rolling, rolling_path
+from meeting_echo import reduce_mixed_echo
 from meeting_retention import readable_source
 from meeting_transcript import FRAME as MEETING_FRAME, RATE as MEETING_RATE, read_window, merge_sources
 from saved_dictations import shared_vocabulary
@@ -3683,6 +3684,9 @@ async def accept_audio(state, source, name, mime, languages, recording, diarizat
                        languageHints=list(languages), model=MODEL_ID, modelRevision=REVISION,
                        speakerModel=DIARIZATION_ID if identify_speakers else None,
                        speakerModelRevision=DIARIZATION_REVISION if identify_speakers else None)
+        if recording and tracks and "mic" in tracks and "system" in tracks:
+            # Resuming a finalization must reconstruct speaker state with the same audio policy.
+            options["mixedEchoReduction"] = True
         if meeting:
             options.update(meeting=True, meetingProvider=meeting_provider, retentionApplies=int(applies_retention),
                            audioChunking=PAUSE_AWARE_CHUNKING, meetingSpeakerMode=MIXED_SPEAKERS)
@@ -3923,6 +3927,10 @@ async def preview_portable_recording(state, capture, languages, diarization):
                 diarizer = await ensure_diarizer(state) if diarization else None
                 speakers = await run_in_threadpool(diarizer.session, live=True) if diarizer else None
             pcm = await run_in_threadpool(portable_preview_pcm, capture.path, action.start, action.frames)
+            if getattr(capture, "mode", None) == "both":
+                pcm, _ = await run_in_threadpool(
+                    reduce_mixed_echo, pcm, source_tracks(capture.path), action.start, SAMPLE_RATE,
+                )
             if state.portable_recording is not capture:
                 return
             if not capture.preview_enabled or (state.portable_dictation and state.portable_dictation.busy):
@@ -5488,12 +5496,17 @@ async def process_mixed_audio(state, key, source, options, duration, *, checkpoi
         # Checkpoints from earlier mixed meetings refer to the original fixed-window
         # decoder (including its multilingual pause split).
         pause_aware = not meeting or options.get("audioChunking") == PAUSE_AWARE_CHUNKING
+        mic_path, system_path = source.with_name("mic.wav"), source.with_name("system.wav")
+        echo_rate = None
+        if options.get("mixedEchoReduction") and mic_path.is_file() and system_path.is_file():
+            with suppress(OSError, EOFError, wave.Error):
+                with wave.open(str(source), "rb") as wav:
+                    echo_rate = wav.getframerate()
         async with AsyncExitStack() as streams:
             blocks = await streams.enter_async_context(
                 aclosing(audio_blocks(source, multilingual=len(languages) > 1, pause_aware=pause_aware))
             )
             microphone_stream = None
-            mic_path = source.with_name("mic.wav")
             if (voice.get("noiseCleanup") is True or voice.get("boostMicrophone") is True) and mic_path.is_file():
                 with suppress(OSError):
                     microphone_stream = (await streams.enter_async_context(open_audio_pcm(mic_path))).stdout
@@ -5505,6 +5518,12 @@ async def process_mixed_audio(state, key, source, options, duration, *, checkpoi
                 if offset < resume_at < samples:
                     raise ValueError("The recorded audio does not match its saved transcript checkpoint.")
                 fallback = None
+                echo_mic = None
+                if echo_rate and (speakers or samples > resume_at):
+                    pcm, echo_mic = await run_in_threadpool(
+                        reduce_mixed_echo, pcm, {"mic": mic_path, "system": system_path},
+                        offset * echo_rate // SAMPLE_RATE, echo_rate,
+                    )
                 if microphone_stream is not None:
                     try:
                         microphone = await microphone_stream.readexactly(len(pcm))
@@ -5513,7 +5532,7 @@ async def process_mixed_audio(state, key, source, options, duration, *, checkpoi
                         microphone_stream = None
                     else:
                         if speakers or samples > resume_at:
-                            pcm, fallback = await meeting_recognition_audio(state, pcm, microphone, voice)
+                            pcm, fallback = await meeting_recognition_audio(state, pcm, echo_mic or microphone, voice)
                 if speakers:
                     await run_inference(state, speakers.push, pcm)
                 if samples <= resume_at:
@@ -6535,6 +6554,8 @@ async def preview_stage(request: Request, key: UUID, start: int = Query(ge=0, le
         pcm = await resample_capture(data)
     except ValueError as error:
         raise HTTPException(400, "Could not decode live audio.") from error
+    if not dictation:
+        pcm, _ = await run_in_threadpool(reduce_mixed_echo, pcm, source_tracks(path), start, MEETING_RATE)
     vocabulary = () if dictation else await speech_vocabulary(state)
     async with state.insights.model.audio_priority():
         if dictation and (rust := rust_speech_client(state)) is not None:

@@ -13,11 +13,13 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
+import numpy as np
+
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
 
 from annotation_assets import staged_annotation_paths
-from audio_file import audio_blocks, open_audio_pcm
+from audio_file import audio_blocks, decimate_pcm16_to_16k_f32, open_audio_pcm
 from dictation_input import CleanupFailed, MIC_GAIN, boost_microphone, replace_mixed_microphone
 from engine_lifecycle import ClientLeases, engine_proof, library_id, workspace_key
 from managed_preferences import ANNOTATION_MANAGED, MEETINGS_MANAGED, annotate_managed, meetings_managed
@@ -343,6 +345,41 @@ class NativeEngineTests(unittest.TestCase):
         self.assertEqual(audio.headers["Cross-Origin-Resource-Policy"], "same-origin")
         self.assertEqual(self.client.delete(f"/api/sessions/{key}", headers={"Origin": URL}).status_code, 204)
         self.assertEqual(self.client.get(f"/api/sessions/{key}").status_code, 404)
+
+    def test_combined_stage_reduces_echo_for_live_and_final_and_keeps_the_recording(self):
+        stage = self.client.post("/api/native/staging?recording=true&separate_tracks=true",
+                                 headers=self.header).raise_for_status().json()
+        path = Path(stage["path"])
+        remote = np.random.default_rng(8).integers(-5000, 5000, 48_000).astype(np.int16)
+        microphone = np.r_[np.zeros(3840, dtype=np.int16), remote[:-3840] // 2]
+        mixed = (remote + microphone) // 2
+        originals = {}
+        for file, samples in zip((path, *source_tracks(path).values()), (mixed, microphone, remote), strict=True):
+            with wave.open(str(file), "wb") as wav:
+                wav.setparams((1, 2, 48_000, 0, "NONE", ""))
+                wav.writeframes(samples.astype("<i2", copy=False).tobytes())
+            originals[file] = file.read_bytes()
+        endpoint = f"/api/native/staging/{stage['id']}"
+        self.client.post(endpoint + "/preview?start=0&frames=48000&language=en", headers=self.header).raise_for_status()
+        preview_audio = app.state.model.transcribe.call_args.args[0]
+        self.assertEqual(len(preview_audio), 16_000 * 4)
+        self.client.post(endpoint + "/submit?recording=true&recover=true&language=en", headers=self.header).raise_for_status()
+        self.client.portal.call(self.wait_for_jobs)
+        final_audio = app.state.model.transcribe.call_args.args[0]
+        self.assertEqual(len(final_audio), len(preview_audio))
+        ideal = decimate_pcm16_to_16k_f32((remote // 2).astype("<i2").tobytes(), 48_000)
+        ideal = np.frombuffer(ideal, dtype="<f4")[200:-200]
+        raw = decimate_pcm16_to_16k_f32(mixed.astype("<i2").tobytes(), 48_000)
+        original_echo = np.std(np.frombuffer(raw, dtype="<f4")[200:-200] - ideal)
+        for audio in (preview_audio, final_audio):
+            error = np.frombuffer(audio, dtype="<f4")[200:-200] - ideal
+            self.assertLess(np.std(error), original_echo / 2)
+        saved = self.client.get(f"/api/sessions/{stage['id']}").raise_for_status().json()
+        self.assertEqual(saved["status"], "complete")
+        self.assertTrue(saved["mixedEchoReduction"])
+        self.assertEqual(self.client.get(saved["audioUrl"]).content, originals[path])
+        for name, url in saved["recordingTracks"].items():
+            self.assertEqual(self.client.get(url).content, originals[source_tracks(path)[name]])
 
     def test_ordinary_session_preview_persists_rolling_transcript_through_finalization(self):
         stage = self.client.post("/api/native/staging?recording=true", headers=self.header).raise_for_status().json()
