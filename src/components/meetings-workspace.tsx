@@ -165,13 +165,14 @@ export function MeetingsWorkspace({ native, options, portable, calls, busy, curr
         <h2>{day === today ? t("Today") : day === yesterday ? t("Yesterday") : dateFormat.format(day)}</h2>
         <ul>{rows.map(row => {
           const settled = isSettledMeeting(row)
+          const status = row.finalizationPending ? "processing" : row.status
           return <li key={row.id} className="meeting-workspace-row" data-current={currentId === row.id}>
             <button className="meeting-workspace-open" type="button" disabled={busy}
               onClick={() => onOpen(row.id)}>
               <strong dir="auto">{row.name}</strong>
               <small>
-                {row.status !== "complete" && <span className="session-status-pill" data-status={row.status}>
-                  {t(row.status === "processing" ? "Processing" : "Interrupted")}
+                {status !== "complete" && <span className="session-status-pill" data-status={status}>
+                  {t(status === "processing" ? "Processing" : "Interrupted")}
                 </span>}
                 {[row.meetingProvider && t(row.meetingProvider), row.duration == null ? "" : clock(row.duration)].filter(Boolean).join(" · ")}
               </small>
