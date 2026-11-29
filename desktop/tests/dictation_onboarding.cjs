@@ -946,6 +946,14 @@ async function run() {
     assert.equal(await page.evaluate(() => window.accessibilityRepairRequested), true)
     assert.equal(await button("Continue").isEnabled(), false)
     await page.evaluate(() => {
+      Object.assign(window.dictationFixture, { splitPastePermission: true, accessibilityStale: true })
+    })
+    await setup.getByText("System & App Protection Override", { exact: true }).waitFor()
+    assert.equal(await button("Reset Accessibility").count(), 0)
+    await button("Restart Jaro").click()
+    await page.getByRole("alert").getByText("Finish your recording or dictation before closing Jard.").waitFor()
+    await page.evaluate(() => {
+      Object.assign(window.dictationFixture, { splitPastePermission: false, accessibilityStale: false })
       window.dictationFixture.accessibility = true
       window.dictationFixture.listenerNeedsRestart = true
     })

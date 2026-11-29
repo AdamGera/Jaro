@@ -22,6 +22,8 @@ Boolean IsSecureEventInputEnabled(void) { return fixtureSecureInput; }
 // Use real run-loop sources and invalidatable Mach ports without registering
 // OS input taps or requiring permissions on the test runner.
 static _Atomic bool fixtureEventTaps;
+static bool fixtureSplitPastePermission, fixturePastePermission;
+static NSUInteger fixturePastePermissionRequests;
 static bool fixturePresence, fixtureDisplayAsleep;
 static NSDictionary *fixtureSession;
 static const pid_t windowFixturePID = 8251;
@@ -83,9 +85,23 @@ bool CGPreflightListenEventAccess(void) {
     return ((bool (*)(void))dlsym(RTLD_NEXT, "CGPreflightListenEventAccess"))();
 }
 
+Boolean AXIsProcessTrusted(void) {
+    if (fixtureSplitPastePermission) return true;
+    return ((typeof(&AXIsProcessTrusted))dlsym(RTLD_NEXT, "AXIsProcessTrusted"))();
+}
+
 bool CGPreflightPostEventAccess(void) {
+    if (fixtureSplitPastePermission) return fixturePastePermission;
     if (fixtureEventTaps) return true;
     return ((bool (*)(void))dlsym(RTLD_NEXT, "CGPreflightPostEventAccess"))();
+}
+
+bool CGRequestPostEventAccess(void) {
+    if (fixtureSplitPastePermission) {
+        fixturePastePermissionRequests++;
+        return fixturePastePermission;
+    }
+    return ((typeof(&CGRequestPostEventAccess))dlsym(RTLD_NEXT, "CGRequestPostEventAccess"))();
 }
 
 static void fixturePortMessage(CFMachPortRef port, void *message, CFIndex size, void *context) {}
@@ -2420,6 +2436,97 @@ static void testWarmMicrophoneWhenAway(void) {
     puts("Warm dictation stayed closed at locked or display-asleep launch and reopened after the last idle hold ended.");
 }
 
+static void testSplitPastePermission(void) {
+    NSProcessInfo *process = NSProcessInfo.processInfo;
+    Method version = class_getInstanceMethod(process.class, @selector(isOperatingSystemAtLeastVersion:));
+    IMP originalVersion = method_getImplementation(version);
+    method_setImplementation(version, imp_implementationWithBlock(^BOOL(id object, NSOperatingSystemVersion minimum) {
+        if (minimum.majorVersion == 27 && minimum.minorVersion == 3) return fixtureSplitPastePermission;
+        return ((BOOL (*)(id, SEL, NSOperatingSystemVersion))originalVersion)(
+            object, @selector(isOperatingSystemAtLeastVersion:), minimum);
+    }));
+    Method open = class_getInstanceMethod(NSWorkspace.sharedWorkspace.class, @selector(openURL:));
+    IMP originalOpen = method_getImplementation(open);
+    __block NSURL *settingsURL = nil;
+    method_setImplementation(open, imp_implementationWithBlock(^BOOL(id object, NSURL *url) {
+        settingsURL = url;
+        return YES;
+    }));
+
+    fixtureSplitPastePermission = true;
+    fixturePastePermission = false;
+    fixturePastePermissionRequests = 0;
+    DictationDeliveryFixture *paster = [[DictationDeliveryFixture alloc] initWithSend:
+        ^(NSString *command, NSDictionary *payload, JardDictationReply reply) {
+            if ([payload[@"action"] isEqual:@"transcribe"]) reply(@{@"text": @"Keep this dictation."}, nil);
+        }];
+    paster.settings[@"placement"] = @"off";
+    paster.settings[@"onboarding"] = @"done";
+    paster.settings[@"retention"] = @7;
+    paster.settings[@"output"] = @"paste";
+    paster.settings[@"appRules"] = @"";
+    paster.board = NSPasteboard.pasteboardWithUniqueName;
+    [paster.board clearContents];
+    [paster.board setString:@"Original clipboard" forType:NSPasteboardTypeString];
+    NSInteger count = paster.board.changeCount;
+
+    // Accessibility is already allowed. The setup row should still request paste access.
+    assert(![[paster status][@"accessibility"] boolValue] && [[paster status][@"splitPastePermission"] boolValue]);
+    [paster request:@{@"action": @"accessibility"} reply:^(id status, NSString *error) {
+        assert(status && !error);
+    }];
+    assert(fixturePastePermissionRequests == 1 && [settingsURL.absoluteString hasSuffix:@"Privacy_Accessibility"]);
+    [paster noteAccessibilityRequestAt:100];
+    [paster observeAccessibilityAt:107 trusted:NO settingsOpen:NO settingsFront:NO active:YES];
+    assert(paster.accessibilityStale);
+    [paster request:@{@"action": @"repairAccessibility"} reply:^(id status, NSString *error) {
+        assert(!status && [error containsString:@"System & App Protection Override"]);
+    }];
+
+    NSUInteger historyBefore = paster.history.count;
+    finishTake(paster, @"split-paste-permission", NO);
+    waitForDelivery(paster);
+    assert([paster.phase isEqual:@"saved"] && [paster.message containsString:@"System & App Protection Override"]);
+    assert(paster.pasteCount == 0 && paster.board.changeCount == count && [paster.lastText isEqual:@"Keep this dictation."]);
+    assert(paster.history.count == historyBefore + 1 && [paster.history.firstObject[@"text"] isEqual:paster.lastText]);
+    [paster pasteLast];
+    assert(paster.pasteCount == 0 && paster.board.changeCount == count && paster.history.count == historyBefore + 1);
+    [paster request:@{@"action": @"copyLast"} reply:^(id status, NSString *error) {
+        assert(status && !error);
+    }];
+    assert([[paster.board stringForType:NSPasteboardTypeString] isEqual:@"Keep this dictation."]);
+    [paster.board releaseGlobally];
+    [paster shutdown];
+
+    JardSystemDictation *owner = [[JardSystemDictation alloc] initWithSend:nil];
+    [owner pasteAnnotation:@"Annotation" image:nil path:nil destination:nil fromPanel:NO preparationRevision:0
+        clipboardRevision:0 reply:^(id result, NSString *error) {
+            assert(!result && [error containsString:@"System & App Protection Override"]);
+        }];
+    fixturePastePermission = true;
+    assert([[owner status][@"accessibility"] boolValue]);
+    nativePasteEvents = NSMutableArray.array;
+    nativePasteEdge = ^(CGEventType type) { fixturePastePermission = false; };
+    __block BOOL complete = NO;
+    [owner postCaretPasteChecking:^BOOL{ return YES; } completion:^(BOOL sent) {
+        assert(!sent);
+        complete = YES;
+    }];
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:1];
+    while (!complete && until.timeIntervalSinceNow > 0)
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
+    assert(complete && nativePasteEvents.count == 2);
+    for (NSArray *event in nativePasteEvents) assert([event[1] unsignedIntValue] == kCGEventFlagsChanged);
+    nativePasteEdge = nil;
+    nativePasteEvents = nil;
+    [owner shutdown];
+
+    fixtureSplitPastePermission = false;
+    method_setImplementation(open, originalOpen);
+    method_setImplementation(version, originalVersion);
+    puts("Split paste access used the native request, preserved denied dictation, and stopped posting when access changed.");
+}
+
 static void testAccessibilityRecovery(void) {
     JardSystemDictation *setup = [[JardSystemDictation alloc] initWithSend:nil];
     setup.settings[@"onboarding"] = @"access";
@@ -4422,6 +4529,7 @@ int main(void) {
         testMicrophoneRecovery();
         testColdReopenDuringHold();
         testAccessibilityRecovery();
+        testSplitPastePermission();
         testReturnFromAccessibilitySettings();
         testCaptureEnvironment();
         testLastFailure();

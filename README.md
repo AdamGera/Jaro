@@ -26,7 +26,7 @@ Use your voice to reply to email, share an update in Slack, prompt Claude, or st
 
 ![Jaro dictation demo. Hold Right Option ⌥ and speak, then release to insert text at the cursor in email, Slack, Claude, and Google Docs.](docs/media/dictation-demo.gif)
 
-1. Open **Settings → Dictation** and allow **Microphone** and **Accessibility** access.
+1. Open **Settings → Dictation** and allow **Microphone** and the paste permission shown in setup.
 2. With Jaro running, click where you want the text to go. Hold **Right Option** and speak.
 3. Release **Right Option**. Jaro inserts the text at your cursor.
 

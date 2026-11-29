@@ -243,6 +243,23 @@ static BOOL accessibilityAllowed(void) {
     return AXIsProcessTrusted() || CGPreflightPostEventAccess();
 }
 
+static BOOL JardUsesSplitPastePermission(void) {
+    return [NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){27, 3, 0}];
+}
+
+static BOOL JardNeedsPastePermission(void) {
+    return JardUsesSplitPastePermission() && !CGPreflightPostEventAccess();
+}
+
+static BOOL JardDictationAccessReady(void) {
+    return JardUsesSplitPastePermission() ? CGPreflightPostEventAccess() : accessibilityAllowed();
+}
+
+static NSString *const JardPastePermissionMessage =
+    @"Allow Jaro in System & App Protection Override to insert text. Use Copy last to recover the dictation.";
+static NSString *const JardAnnotationPastePermissionMessage =
+    @"Allow Jaro in System & App Protection Override or use Copy for Agent.";
+
 static BOOL JardOnboardingAccessRecoveryStep(NSString *step) {
     return [step isEqual:@"access"] || [step isEqual:@"practice"] || [step isEqual:@"ready"];
 }
@@ -2048,7 +2065,7 @@ static NSString *annotationTerminalDirectory(AXUIElementRef element) {
 - (BOOL)observeAccessibilityAt:(NSTimeInterval)now trusted:(BOOL)trusted
                   settingsOpen:(BOOL)settingsOpen settingsFront:(BOOL)settingsFront active:(BOOL)active {
     if (self.closed || self.updatePaused || [self sessionUnavailable] ||
-        !JardOnboardingAccessRecoveryStep(self.settings[@"onboarding"])) {
+        (!JardUsesSplitPastePermission() && !JardOnboardingAccessRecoveryStep(self.settings[@"onboarding"]))) {
         [self noteAccessibilityRequestAt:0];
         return NO;
     }
@@ -2101,14 +2118,15 @@ static NSString *annotationTerminalDirectory(AXUIElementRef element) {
     [self reportActivity];
     [self adoptShortcutLayout];
     BOOL trusted = accessibilityAllowed();
-    if (trusted || !JardOnboardingAccessRecoveryStep(self.settings[@"onboarding"])) {
+    BOOL setupAccess = JardUsesSplitPastePermission() ? CGPreflightPostEventAccess() : trusted;
+    if (setupAccess || !JardOnboardingAccessRecoveryStep(self.settings[@"onboarding"])) {
         [self.guide orderOut:nil];
         self.guide = nil;
     }
     if (self.accessibilityAskedAt || self.accessibilityReturnDeadline) {
         BOOL settingsOpen = [NSRunningApplication runningApplicationsWithBundleIdentifier:JardSystemSettingsBundle].count > 0;
         BOOL settingsFront = [NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier isEqual:JardSystemSettingsBundle];
-        if ([self observeAccessibilityAt:NSProcessInfo.processInfo.systemUptime trusted:trusted
+        if ([self observeAccessibilityAt:NSProcessInfo.processInfo.systemUptime trusted:setupAccess
             settingsOpen:settingsOpen settingsFront:settingsFront active:NSApp.active] && self.accessibilityGrantedInSettings)
             self.accessibilityGrantedInSettings();
     }
@@ -2153,7 +2171,8 @@ static NSString *annotationTerminalDirectory(AXUIElementRef element) {
 - (NSDictionary *)status {
     NSMutableDictionary *visible = [self.settings mutableCopy];
     visible[@"microphone"] = microphoneStatus();
-    visible[@"accessibility"] = @(accessibilityAllowed());
+    visible[@"accessibility"] = @(JardDictationAccessReady());
+    visible[@"splitPastePermission"] = @(JardUsesSplitPastePermission());
     visible[@"accessibilityRequested"] = @(self.accessibilityAskedAt > 0);
     visible[@"accessibilityStale"] = @(self.accessibilityStale);
     visible[@"listenerNeedsRestart"] = @(self.listenerStartFailed);
@@ -2202,12 +2221,18 @@ static NSString *annotationTerminalDirectory(AXUIElementRef element) {
 }
 
 - (void)permissionGuide {
-    if (accessibilityAllowed()) return;
+    if (JardDictationAccessReady()) return;
     [self noteAccessibilityRequestAt:NSProcessInfo.processInfo.systemUptime];
-    NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
-    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+    BOOL split = JardUsesSplitPastePermission();
+    if (split) {
+        CGRequestPostEventAccess();
+    } else {
+        NSDictionary *options = @{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES};
+        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)options);
+    }
     NSURL *settings = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
     [NSWorkspace.sharedWorkspace openURL:settings];
+    if (split) return;
     if (!self.guide) {
         JardDictationPanel *panel = [[JardDictationPanel alloc] initWithContentRect:NSMakeRect(0, 0, 350, 156)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskNonactivatingPanel
@@ -2252,6 +2277,10 @@ static NSString *annotationTerminalDirectory(AXUIElementRef element) {
 }
 
 - (void)repairAccessibility:(JardDictationReply)reply {
+    if (JardUsesSplitPastePermission()) {
+        reply(nil, @"Check System & App Protection Override in System Settings, then restart Jaro.");
+        return;
+    }
     NSString *bundle = NSBundle.mainBundle.bundleIdentifier;
     if (!self.accessibilityStale || self.accessibilityRepairing || accessibilityAllowed() ||
         !JardOnboardingAccessRecoveryStep(self.settings[@"onboarding"]) || !bundle.length) {
@@ -3577,13 +3606,14 @@ static NSArray<NSPasteboardItem *> *annotationPasteItems(NSString *markdown, NSD
 }
 
 - (BOOL)postPasteShortcut {
-    if ([self pasteboard].changeCount != self.clipboardCount) return NO;
+    if (JardNeedsPastePermission() || [self pasteboard].changeCount != self.clipboardCount) return NO;
     return sendKey(self.destination.processIdentifier, JardCurrentPasteKeyCode(), kCGEventFlagMaskCommand);
 }
 
 - (void)postCaretPasteChecking:(BOOL (^)(void))canSend completion:(void (^)(BOOL))completion {
     // WebKit and other clients need the physical modifier edges even when
     // they don't expose a focused accessibility element.
+    if (JardNeedsPastePermission()) { completion(NO); return; }
     CGKeyCode key = JardCurrentPasteKeyCode();
     CGKeyCode codes[] = {kVK_Command, key, key, kVK_Command};
     NSMutableArray *events = [NSMutableArray arrayWithCapacity:4];
@@ -3606,7 +3636,7 @@ static NSArray<NSPasteboardItem *> *annotationPasteItems(NSString *markdown, NSD
     CGEventPost(kCGHIDEventTap, (__bridge CGEventRef)events[0]);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, caretPasteKeyGap), dispatch_get_main_queue(), ^{
         if (released) return;
-        if (!canSend()) {
+        if (JardNeedsPastePermission() || !canSend()) {
             release();
             self.releaseCaretPasteKeys = nil;
             completion(NO);
@@ -3640,6 +3670,7 @@ static NSArray<NSPasteboardItem *> *annotationPasteItems(NSString *markdown, NSD
 - (void)pasteAnnotationItems:(NSArray<NSPasteboardItem *> *)items index:(NSUInteger)index generation:(NSUInteger)generation
     focusRevision:(NSUInteger)focusRevision {
     if (generation != self.annotationPasteGeneration || !self.annotationPasteReply) return;
+    if (JardNeedsPastePermission()) { [self finishAnnotationPaste:JardAnnotationPastePermissionMessage]; return; }
     NSPasteboard *board = [self pasteboard];
     if (board.changeCount != self.clipboardCount || ![self annotationPasteFocusMatches:focusRevision] ||
         board.changeCount != self.clipboardCount) {
@@ -3653,6 +3684,7 @@ static NSArray<NSPasteboardItem *> *annotationPasteItems(NSString *markdown, NSD
     if (!written) { [self finishAnnotationPaste:@"Could not prepare the clipboard."]; return; }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 70 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
         if (generation != self.annotationPasteGeneration) return;
+        if (JardNeedsPastePermission()) { [self finishAnnotationPaste:JardAnnotationPastePermissionMessage]; return; }
         if (board.changeCount != self.clipboardCount || ![self annotationPasteFocusMatches:focusRevision] ||
             board.changeCount != self.clipboardCount || ![self postAnnotationPaste]) {
             [self finishAnnotationPaste:@"The insertion point or clipboard changed. Copy the annotation from Jard to resume."];
@@ -3713,6 +3745,7 @@ static NSArray<NSPasteboardItem *> *annotationPasteItems(NSString *markdown, NSD
         reply(nil, @"Finish the current dictation, paste, or update first.");
         return;
     }
+    if (JardNeedsPastePermission()) { reply(nil, JardAnnotationPastePermissionMessage); return; }
     if (![self annotationAccessibilityAvailable]) { reply(nil, @"Allow Accessibility access or use Copy for Agent."); return; }
     if (!destination || [self annotationPasteDestinationFromPanel:fromPanel].processIdentifier != destination.processIdentifier ||
         revision != self.inputRevision || [self pasteboard].changeCount != clipboardRevision) {
@@ -3836,16 +3869,18 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
             stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
         [self rememberInsertion:normalized];
     } else self.lastInsertion = nil;
+    BOOL permissionMissing = !completed && JardNeedsPastePermission();
     NSString *message = completed ? @"Sent to the active app." : delivery.entered
-        ? @"Typing stopped after entering part of the text. The full dictation is available through Paste Last."
-        : @"The insertion point changed. Use Paste Last to recover the text.";
+        ? (permissionMissing ? @"Typing stopped after entering part of the text. Use Copy last to recover the full dictation."
+                             : @"Typing stopped after entering part of the text. The full dictation is available through Paste Last.")
+        : (permissionMissing ? JardPastePermissionMessage : @"The insertion point changed. Use Paste Last to recover the text.");
     if (!cancelled) [self recordOutcomeForTake:self.takeSequence failure:completed ? nil : message];
     if (completed) [self playCompletionCueAt:NSProcessInfo.processInfo.systemUptime];
     [self resetCapture];
     if (meetingCompletion) { meetingCompletion(completed); return; }
     if (cancelled && !delivery.entered) return;
     [self update:completed ? @"inserted" : @"saved" message:JardDeliveryMessage(message, delivery.warning)
-        hud:completed ? @"Dictation sent" : @"Saved · Paste Last"];
+        hud:completed ? @"Dictation sent" : permissionMissing ? @"Saved · Paste access needed" : @"Saved · Paste Last"];
 }
 
 - (void)continueTyping:(JardTypingDelivery *)delivery {
@@ -3861,7 +3896,8 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
     BOOL shifted = delivery.events.count == 4;
     NSUInteger keyDown = shifted ? 1 : 0;
     pid_t pid = self.destination.processIdentifier;
-    if (delivery.edge <= keyDown && (self.cancelled || ![self targetStillFocusedCheckingSelection:delivery.entered == 0])) {
+    if (delivery.edge <= keyDown && (self.cancelled || JardNeedsPastePermission() ||
+        ![self targetStillFocusedCheckingSelection:delivery.entered == 0])) {
         // Balance a synthetic Shift if focus changed between its press and the text key.
         if (shifted && delivery.edge == 1)
             [self postDictationKeyEvent:(__bridge CGEventRef)delivery.events.lastObject toProcess:pid];
@@ -3893,6 +3929,14 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
         [self playCompletionCueAt:NSProcessInfo.processInfo.systemUptime];
         [self resetCapture];
         [self update:@"saved" message:JardDeliveryMessage(@"Copied to the clipboard.", warning) hud:@"Copied"];
+        return;
+    }
+    if (JardNeedsPastePermission()) {
+        BOOL meeting = self.activeMeetingPaste != nil;
+        [self recordOutcomeForTake:self.takeSequence failure:JardPastePermissionMessage];
+        [self resetCapture];
+        if (!meeting) [self update:@"saved" message:JardDeliveryMessage(JardPastePermissionMessage, warning)
+            hud:@"Saved · Paste access needed"];
         return;
     }
     BOOL followsCaret = [self freshDictationFollowsCaret];
@@ -4016,7 +4060,9 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
             [self rememberInsertion:text];
         else self.lastInsertion = nil;
     }
-    NSString *blocked = @"The insertion point or clipboard changed. Use Paste Last to recover the text.";
+    BOOL permissionMissing = !sent && JardNeedsPastePermission();
+    NSString *blocked = permissionMissing ? JardPastePermissionMessage :
+        @"The insertion point or clipboard changed. Use Paste Last to recover the text.";
     if (!cancelled) [self recordOutcomeForTake:self.takeSequence failure:sent ? nil : blocked];
     [self resetCapture];
     if (meetingCompletion) {
@@ -4024,7 +4070,8 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
     } else if (sent) {
         [self update:@"inserted" message:JardDeliveryMessage(@"Sent to the active app.", warning) hud:@"Dictation sent"];
     } else if (!cancelled) {
-        [self update:@"saved" message:JardDeliveryMessage(blocked, warning) hud:@"Saved · Paste Last"];
+        [self update:@"saved" message:JardDeliveryMessage(blocked, warning)
+            hud:permissionMissing ? @"Saved · Paste access needed" : @"Saved · Paste Last"];
     }
 }
 

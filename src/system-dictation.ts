@@ -82,6 +82,7 @@ export type DictationStatus = DictationPreferences & {
   shortcutTarget: "" | "shortcut" | "raw" | "paste" | "cancel" | "annotate"
   microphone: "granted" | "request" | "denied" | "restricted"
   accessibility: boolean
+  splitPastePermission?: boolean
   accessibilityRequested: boolean
   accessibilityStale: boolean
   listenerNeedsRestart: boolean

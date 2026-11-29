@@ -1,6 +1,8 @@
 # System dictation
 
-In the current source build, open **Settings → System Dictation** to run setup. Allow Microphone and Accessibility in macOS, then try the shortcut in the practice field. By default, hold **Right Option** while you speak and release it to insert text. Double-tap **Right Option** to record hands-free, then press it again to finish. **Option–Shift–V** pastes the last dictation.
+In the current source build, open **Settings → System Dictation** to run setup. Allow Microphone and the paste permission shown in setup, then try the shortcut in the practice field. By default, hold **Right Option** while you speak and release it to insert text. Double-tap **Right Option** to record hands-free, then press it again to finish. **Option–Shift–V** pastes the last dictation.
+
+On macOS 27.3 and later, paste access is under **Privacy & Security → System & App Protection Override**. Allow Jaro for the apps you dictate in. If you already allowed it, use **Restart Jaro** to refresh access. If macOS refuses a paste, use **Copy last** in Dictation settings to recover the text. Earlier versions use **Accessibility**.
 
 In **Paste** mode, fresh dictation goes to the caret in the app that’s active when the text is ready. If paste is blocked, recover the text with **Paste Last** or in **History**.
 

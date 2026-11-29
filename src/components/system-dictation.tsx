@@ -207,14 +207,22 @@ function DictationTourRun({ controls, modelReady, modelFailed, native, status, c
                 detail={t("Capture your voice while you dictate.")} ready={false}
                 button={status.microphone === "request" ? "Allow microphone" : "Open settings"}
                 pending={pending} onClick={() => void run({ action: "microphone" })} />}
-              {accessStep === "accessibility" && <Permission icon={<LockKeyhole />} title={t("Accessibility")}
-                detail={t("Listen for your shortcut and insert text at your cursor.")} ready={false}
+              {accessStep === "accessibility" && <Permission icon={<LockKeyhole />}
+                title={t(status.splitPastePermission ? "System & App Protection Override" : "Accessibility")}
+                detail={t(status.splitPastePermission ? "Let Jaro insert text into the apps you dictate in." :
+                  "Listen for your shortcut and insert text at your cursor.")} ready={false}
                 button="Open settings" pending={pending} onClick={() => void run({ action: "accessibility" })} />}
               {accessStep === "model" && <Permission icon={<Activity />} title="Rumble2 Flash"
                 detail={t(modelFailed ? "The local speech model could not start." : "Transcribe directly on this Mac.")}
                 ready={modelReady} unavailable={modelFailed} />}
             </div>
-            {accessStep === "accessibility" && status.accessibilityStale && <>
+            {accessStep === "accessibility" && status.accessibilityStale && status.splitPastePermission && <>
+              <p className="dictation-tour-hint">{t("If you already allowed Jaro in System Settings, restart to refresh paste access.")}</p>
+              <Button size="sm" variant="outline" disabled={pending} onClick={() => void run({ action: "reopen" })}>
+                {t("Restart Jaro")}
+              </Button>
+            </>}
+            {accessStep === "accessibility" && status.accessibilityStale && !status.splitPastePermission && <>
               <p className="dictation-tour-hint">Jard still can’t use Accessibility. If its switch is already on, you can reopen Jard or reset its entry and grant access again.</p>
               <div className="dictation-settings-actions">
                 <Button variant="outline" size="sm" disabled={pending} onClick={() => void run({ action: "repairAccessibility" })}>Reset Accessibility</Button>
@@ -396,7 +404,9 @@ export function SystemDictationSettings({ openVocabulary, controls, native, lang
         </label>
       </div>
       {status.enabled && (!access || !status.listener) && <p className="dictation-error">
-        {access ? "Reopen Jard if the global shortcut stays unavailable." : "Complete setup to use the global shortcut."}
+        {t(access ? "Reopen Jard if the global shortcut stays unavailable." :
+          status.splitPastePermission && !status.accessibility ? "Allow Jaro under System & App Protection Override to paste into other apps." :
+            "Complete setup to use the global shortcut.")}
       </p>}
       {status.preferencesWarning && <p className="dictation-error" role="status">{t(status.preferencesWarning)}</p>}
       {failureMessage && <div className="dictation-last-failure" role="status">
@@ -404,6 +414,12 @@ export function SystemDictationSettings({ openVocabulary, controls, native, lang
         <div><strong>{t(microphoneProblem ? "Microphone unavailable" : "Last dictation failed")}</strong><p>{t(failureMessage)}</p></div>
       </div>}
       <div className="dictation-settings-actions">
+        {status.enabled && status.splitPastePermission && !status.accessibility && <>
+          <Button type="button" size="sm" variant="outline" disabled={pending}
+            onClick={() => void run({ action: "accessibility" })}>{t("Open System Settings")}</Button>
+          {status.accessibilityStale && <Button type="button" size="sm" variant="outline" disabled={pending}
+            onClick={() => void run({ action: "reopen" })}>{t("Restart Jaro")}</Button>}
+        </>}
         <Button type="button" size="sm" variant="outline" disabled={pending || Boolean(status.pendingJobs) ||
           status.phase === "starting" || status.phase === "listening" || status.phase === "processing"}
           onClick={() => void set("onboarding", "welcome")}><Sparkles />{access ? t("Replay setup") : t("Set up dictation")}</Button>
