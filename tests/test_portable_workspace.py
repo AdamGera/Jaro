@@ -1370,6 +1370,36 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(wav.getnframes(), capture.frames)
                 self.assertEqual(wav.readframes(capture.frames), captured[:capture.frames * 2])
 
+    async def test_dictation_release_remembers_speech_after_it_leaves_the_buffer(self):
+        release = 4 * SAMPLE_RATE
+        for spoke, late_signal, tail_ms in ((True, None, 40), (False, None, 200),
+                                            (True, 25, 200), (True, 0, 200)):
+            with self.subTest(spoke=spoke, late_signal=late_signal), TemporaryDirectory() as folder:
+                path = Path(folder) / "voice.wav"
+                quiet = np.resize(np.array([1, -1, 2, -2], dtype="<i2"), release + SAMPLE_RATE // 4)
+                if spoke:
+                    quiet[3200:11520] = self.tail_recorded_tone(8320, 250)
+                if late_signal is not None:
+                    quiet[release + 320:release + 640] = self.tail_recorded_tone(320, late_signal)
+                pcm = quiet.tobytes()
+
+                async def blocks(block_size, _frame_size):
+                    for start in range(0, len(pcm), block_size):
+                        yield pcm[start:start + block_size]
+
+                capture = PortableRecording(uuid4(), path, "mic")
+                capture.dictation = True
+                capture.capture_blocks = blocks
+                capture.stop = AsyncMock()
+                capture.worker = asyncio.create_task(capture.collect())
+                await capture.worker
+                self.assertGreater(capture.blocks[0][0], 11520)
+                await capture.finish_dictation(capture.pcm_epoch + 4)
+                expected = release + tail_ms * SAMPLE_RATE // 1000
+                with wave.open(str(path), "rb") as wav:
+                    self.assertEqual(wav.getnframes(), expected)
+                    self.assertEqual(wav.readframes(expected), pcm[:2 * expected])
+
     def test_meeting_monitors_capture_hardware_once_and_use_default_as_fallback(self):
         from linux_meeting_audio import meeting_monitors
 

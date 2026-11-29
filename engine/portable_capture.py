@@ -45,6 +45,11 @@ def split_audio(block):
     return mixed, channels[:, 0].tobytes(), channels[:, 1].tobytes(), tuple(map(float, levels))
 
 
+def classify_speech_level(level, floor):
+    floor = max(-90, min(level, floor + .06))
+    return floor, level > max(-55, floor + 12)
+
+
 class PortableRecording:
     def __init__(self, key, path, mode, *, seconds=3 * 3600, microphone=""):
         self.key = key
@@ -58,6 +63,8 @@ class PortableRecording:
         self.interrupted = False
         self.stopping = False
         self.pcm_epoch = None
+        self.speech_floor = None
+        self.first_speech_end = None
         self.pcm_updated = asyncio.Event()
         self.blocks = deque(maxlen=HISTORY_BLOCKS)
         self.frames = 0
@@ -144,6 +151,14 @@ class PortableRecording:
                         self.frames += len(block) // FRAME_BYTES
                         self.ready.set()
                         if self.dictation:
+                            # Keep evidence of speech after its PCM leaves the rolling buffer.
+                            if self.first_speech_end is None and len(block) == block_bytes:
+                                samples = np.frombuffer(block, dtype="<i2")
+                                level = 20 * np.log10(max(1e-9, np.std(samples) / 32768))
+                                floor = self.speech_floor if self.speech_floor is not None else level
+                                self.speech_floor, speaking = classify_speech_level(level, floor)
+                                if speaking:
+                                    self.first_speech_end = self.frames
                             self.pcm_updated.set()
         finally:
             self.ready.set()
@@ -182,7 +197,8 @@ class PortableRecording:
         cutoff = None
         while True:
             offset, data = self.recent(window)
-            cutoff = release_cutoff(offset, data, release)
+            heard_earlier = self.first_speech_end is not None and self.first_speech_end <= offset
+            cutoff = release_cutoff(offset, data, release, heard_earlier=heard_earlier)
             left = deadline - monotonic()
             if cutoff is not None or self.worker.done() or left <= 0:
                 break
@@ -200,7 +216,7 @@ class PortableRecording:
             self.frames = frames
 
 
-def release_cutoff(offset, data, release):
+def release_cutoff(offset, data, release, *, heard_earlier=False):
     """Shorten confirmed quiet, or keep the normal tail with room for continuing speech."""
     captured = offset + len(data) // FRAME_BYTES
     base, cap = release + RELEASE_BASE, release + RELEASE_CAP
@@ -217,12 +233,12 @@ def release_cutoff(offset, data, release):
     quiet = []
     floor = levels[0] if len(levels) else -90
     for level, present in zip(levels, signal):
-        floor = max(-90, min(level, floor + .06))
-        voice.append(level > max(-55, floor + 12))
+        floor, speaking = classify_speech_level(level, floor)
+        voice.append(speaking)
         quiet.append(present and level <= max(-70, floor + 4))
 
     released = (release - offset) // VOICE_FRAME
-    if 0 <= released < count and any(voice[:released]):
+    if 0 <= released < count and (heard_earlier or any(voice[:released])):
         quiet_before = 0
         for is_quiet in reversed(quiet[max(0, released - 10):released]):
             if not is_quiet:
