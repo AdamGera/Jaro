@@ -22,7 +22,7 @@ from dictation_output import (dictation_vocabulary_aliases, merge_vocabulary, pa
                               profile_for, rewrite_locally)
 from portable_audio_control import AudioPreferences, DictationAudio
 from recording_power import keep_awake_until
-from portable_capture import SAMPLE_RATE, CaptureError
+from portable_capture import SAMPLE_RATE, CaptureEndedBeforeAudio, CaptureError
 from portable_dictation_history import DEFAULT
 from portable_dictation_sounds import DONE_STYLES, DictationSounds, SoundPreferences
 from rumble_model import LANGUAGES
@@ -30,6 +30,7 @@ from rumble_model import LANGUAGES
 logger = logging.getLogger(__name__)
 HISTORY_ERRORS = (OSError, ValueError, sqlite3.Error)
 INDICATOR_REFRESH = .08
+MICROPHONE_RETRY_DELAY = .15
 DONE_DELAY = 2
 PASTE_SENT = "Paste shortcut sent."
 MAX_PENDING = 8
@@ -389,11 +390,18 @@ class PortableDictation:
         return self.deliver
 
     async def start_microphone(self, filename, microphone, *, meter=False):
-        self.capture = self.state.portable_recorder(
-            uuid4(), Path(self.folder.name) / filename, "mic", seconds=120, microphone=microphone)
-        self.capture.measure_level = meter
-        self.capture.dictation = True
-        await self.capture.start()
+        for attempt in range(2):
+            self.capture = self.state.portable_recorder(
+                uuid4(), Path(self.folder.name) / filename, "mic", seconds=120, microphone=microphone)
+            self.capture.measure_level = meter
+            self.capture.dictation = True
+            try:
+                await self.capture.start()
+                return
+            except CaptureEndedBeforeAudio:
+                if attempt or microphone:
+                    raise  # An unavailable selected input already falls back to the default.
+                await asyncio.sleep(MICROPHONE_RETRY_DELAY)
 
     async def run_indicator(self, position):
         try:

@@ -29,6 +29,10 @@ class CaptureError(RuntimeError):
     pass
 
 
+class CaptureEndedBeforeAudio(CaptureError):
+    """The recorder closed its audio pipe before producing any samples."""
+
+
 @contextmanager
 def private_wav(path):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
@@ -75,12 +79,14 @@ class PortableRecording:
         self.worker = None
 
     async def start(self):
+        ended_before_audio = False
         try:
             self.process = await self.spawn()
             self.worker = asyncio.create_task(self.collect())
             await asyncio.wait_for(self.ready.wait(), 5)
             if self.frames and not self.worker.done():
                 return
+            ended_before_audio = self.dictation and not self.frames and self.process.stdout.at_eof()
         except (OSError, TimeoutError):
             pass
         except asyncio.CancelledError:
@@ -91,7 +97,8 @@ class PortableRecording:
         if not self.frames and not self.meeting:
             clear_draft(self.path)
         label = {"mic": "microphone audio", "system": "computer audio", "both": "both audio sources"}[self.mode]
-        raise CaptureError(f"Jaro could not capture {label}. Check your system sound settings and try again.")
+        failure = CaptureEndedBeforeAudio if ended_before_audio else CaptureError
+        raise failure(f"Jaro could not capture {label}. Check your system sound settings and try again.")
 
     async def spawn(self):
         raise NotImplementedError

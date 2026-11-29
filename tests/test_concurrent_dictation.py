@@ -5,10 +5,13 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
+import wave
 
 from linux_dictation import LinuxDictation
 from portable_audio_control import AudioPreferences
+from portable_capture import PortableRecording, VOICE_FRAME
 from portable_dictation import PortableDictation, recording_system_audio
 from portable_tray import MeetingTray
 from saved_meetings import resolve_speaker_label
@@ -160,6 +163,65 @@ class ConcurrentDictationTests(unittest.IsolatedAsyncioTestCase):
         dictation.audio_preferences = AudioPreferences(behavior="mute", percent=20)
         state.portable_dictation = dictation
         return state, dictation
+
+    async def test_shortcut_waits_for_fresh_microphone_audio_after_a_failed_open(self):
+        for platform in (LinuxDictation, WindowsDictation):
+            for scenario in ("reopen", "release", "second failure"):
+                with self.subTest(platform=platform.__name__, scenario=scenario):
+                    state, dictation = await self._make_dictation(cls=platform)
+                    dictation.shortcut_mode = "hold"
+                    first_closed = asyncio.Event()
+                    attempts = []
+                    pcm = b"\x12\x34" * VOICE_FRAME
+
+                    class Recorder(PortableRecording):
+                        async def spawn(self):
+                            attempts.append(self)
+                            script = (
+                                f"import sys, time; sys.stdout.buffer.write({pcm!r}); "
+                                "sys.stdout.buffer.flush(); time.sleep(30)"
+                                if len(attempts) == 2 and scenario == "reopen" else "pass"
+                            )
+                            return await asyncio.create_subprocess_exec(
+                                sys.executable, "-c", script, stdout=asyncio.subprocess.PIPE
+                            )
+
+                        async def stop(self):
+                            await super().stop()
+                            if len(attempts) == 1:
+                                first_closed.set()
+
+                    state.portable_recorder = Recorder
+                    self.addAsyncCleanup(dictation.cancel_capture)
+                    delay = 30 if scenario == "release" else .01
+                    with patch("portable_dictation.MICROPHONE_RETRY_DELAY", delay):
+                        if platform is WindowsDictation:
+                            await dictation.handle_event("start 12 34 56 Editor.exe")
+                        else:
+                            dictation.shortcut_edge(True)
+                        pending = dictation.action
+                        await asyncio.wait_for(first_closed.wait(), 2)
+                        if scenario == "release":
+                            self.assertEqual(dictation.phase, "starting")
+                            if platform is WindowsDictation:
+                                await dictation.handle_event("finish")
+                            else:
+                                dictation.shortcut_edge(False)
+                                await asyncio.wait_for(dictation.discard_task, 2)
+                            self.assertTrue(pending.cancelled())
+                            self.assertEqual(len(attempts), 1)
+                        else:
+                            await asyncio.wait_for(asyncio.shield(pending), 2)
+                            self.assertEqual(len(attempts), 2)
+                        if scenario == "reopen":
+                            self.assertEqual(dictation.phase, "recording")
+                            with wave.open(str(dictation.capture.path), "rb") as recording:
+                                self.assertEqual(recording.readframes(VOICE_FRAME * 2), pcm)
+                        else:
+                            self.assertEqual(dictation.phase, "idle")
+                            self.assertEqual(list(state.library.root.iterdir()), [])
+                            self.assertFalse(dictation.jobs)
+                        await dictation.cancel_capture()
 
     async def test_dictation_starts_during_meeting_session_or_annotate_without_lock_wait(self):
         cases = (
