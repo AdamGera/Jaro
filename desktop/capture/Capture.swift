@@ -112,12 +112,30 @@ struct InputDevice: Equatable {
         defaultAudioDevice(kAudioHardwarePropertyDefaultInputDevice).map(describe) ?? .unavailable
     }
 
+    static func hasInputChannels(_ id: AudioDeviceID) -> Bool {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioObjectPropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+        var bytes: UInt32 = 0
+        guard id != 0, let offset = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers),
+              AudioObjectGetPropertyDataSize(id, &address, 0, nil, &bytes) == noErr,
+              bytes >= MemoryLayout<AudioBufferList>.size, bytes <= 65_536 else { return false }
+        return withUnsafeTemporaryAllocation(byteCount: Int(bytes), alignment: MemoryLayout<AudioBufferList>.alignment) { storage in
+            let base = storage.baseAddress!
+            guard AudioObjectGetPropertyData(id, &address, 0, nil, &bytes, base) == noErr,
+                  bytes <= storage.count, bytes >= MemoryLayout<AudioBufferList>.size else { return false }
+            let count = Int(base.load(as: UInt32.self))
+            let stride = MemoryLayout<AudioBuffer>.stride
+            guard count <= (Int(bytes) - offset) / stride else { return false }
+            for index in 0..<count {
+                if base.load(fromByteOffset: offset + index * stride, as: AudioBuffer.self).mNumberChannels > 0 { return true }
+            }
+            return false
+        }
+    }
+
     static func available() -> [Self] {
         (audioSystemObjectIDs(kAudioHardwarePropertyDevices) ?? []).compactMap { id in
-            var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
-                mScope: kAudioDevicePropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
-            var bytes: UInt32 = 0
-            guard id != 0, AudioObjectGetPropertyDataSize(id, &streams, 0, nil, &bytes) == noErr, bytes > 0 else { return nil }
+            guard hasInputChannels(id) else { return nil }
             let device = describe(id)
             return device.uid.isEmpty ? nil : device
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -708,7 +726,8 @@ private func readMicrophoneUsers(_ application: String, device: AudioDeviceID) -
         if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &process, width) == width, process.pbi_ppid == getppid() { continue }
         if devices.contains(device) { owners.insert(pid) }
         guard belongsToCall(pid, object: object) else { continue }
-        for id in devices {
+        // A call can report its playback device alongside the microphone.
+        for id in devices where InputDevice.hasInputChannels(id) {
             if let uid = audioDeviceString(kAudioDevicePropertyDeviceUID, of: id), !callInputs.contains(uid) {
                 callInputs.append(uid)
             }
