@@ -2469,6 +2469,65 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             spawn.assert_not_awaited()
             self.assertFalse(take.draft.folder.exists())
 
+    @unittest.skipUnless(sys.platform == "linux" and find_spec("dbus_fast"), "requires the Linux ScreenCast portal client")
+    async def test_linux_screen_retries_the_approved_source_only_for_an_empty_format_refusal(self):
+        from linux_screencast import ScreenRecording
+
+        for message, partial, attempts in ((b"stream error: no more input formats", b"", 2),
+                                            (b"stream error: no more input formats", b"saved video", 1),
+                                            (b"stream error: link was removed", b"", 1)):
+            with self.subTest(message=message, partial=bool(partial)), TemporaryDirectory() as staging:
+                take = ScreenRecording(Path(staging), "display", False)
+                take.portal.connect = AsyncMock()
+                take.portal.select = AsyncMock(return_value="target-object=42")
+                take.portal.open_remote = AsyncMock(side_effect=lambda: os.open(os.devnull, os.O_RDONLY))
+                take.portal.close = AsyncMock()
+
+                async def fail_encoder(*_, stderr, **_options):
+                    stderr.write(message)
+                    stderr.flush()
+                    take.draft.movie.write_bytes(partial)
+                    return SimpleNamespace(returncode=1, stdout=None)
+
+                with (patch("linux_screencast.asyncio.create_subprocess_exec", side_effect=fail_encoder) as spawn,
+                      patch("screen_draft.ScreenDraft.interrupted_duration", new=AsyncMock(return_value=1 if partial else None))):
+                    await take.record()
+                take.portal.select.assert_awaited_once_with("display")
+                take.portal.close.assert_awaited_once()
+                self.assertEqual(take.portal.open_remote.await_count, attempts)
+                self.assertEqual(spawn.await_count, attempts)
+                first = spawn.await_args_list[0]
+                self.assertNotIn("glupload", first.args)
+                if attempts == 2:
+                    last = spawn.await_args
+                    self.assertIn("target-object=42", last.args)
+                    self.assertIn("video/x-raw(memory:DMABuf),format=DMA_DRM", last.args)
+                    self.assertLess(last.args.index("gldownload"), last.args.index("openh264enc"))
+                    self.assertEqual(last.kwargs["env"]["GST_GL_PLATFORM"], "egl")
+                if partial:
+                    self.assertEqual(take.phase, "recorded")
+                    self.assertEqual(take.draft.movie.read_bytes(), partial)
+
+    @unittest.skipUnless(sys.platform == "linux" and find_spec("dbus_fast"), "requires the Linux ScreenCast portal client")
+    async def test_linux_screen_area_remembers_egl_readback_after_a_successful_retry(self):
+        from linux_screencast import PipeWireFormatRefused, ScreenRecording
+
+        with TemporaryDirectory() as staging:
+            take = ScreenRecording(Path(staging), "area", False)
+            take.target = "path=17"
+            take.portal.open_remote = AsyncMock(side_effect=lambda: os.open(os.devnull, os.O_RDONLY))
+            picture = (b"preview", (640, 480))
+            with patch("linux_screencast.capture_preview", new=AsyncMock(side_effect=[PipeWireFormatRefused(), picture])) as preview:
+                self.assertEqual(await take.snapshot(), picture)
+            cpu, graphics = preview.await_args_list
+            self.assertFalse(cpu.kwargs["gl_readback"])
+            self.assertTrue(graphics.kwargs["gl_readback"])
+            self.assertIn("path=17", graphics.args[0])
+            self.assertIn("glupload", graphics.args[0])
+            async with take.video_input() as (video, _):
+                self.assertIn("glupload", video)
+                self.assertIn("keepalive-time=250", video)
+
     @unittest.skipUnless(sys.platform == "linux" and find_spec("dbus_fast") and os.environ.get("DISPLAY")
                          and shutil.which("gst-launch-1.0") and shutil.which("ffprobe"),
                          "requires X11, GStreamer and FFmpeg")

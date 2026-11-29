@@ -127,7 +127,8 @@ Section: sound
 Priority: optional
 Installed-Size: {installed_kib}
 Depends: python{PYTHON_VERSION}, ffmpeg, libpulse0, pulseaudio-utils, libgtk-4-1, libwebkitgtk-6.0-4, libglib2.0-bin,
- python3-gi, gir1.2-gstreamer-1.0, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad,
+ python3-gi, gir1.2-gstreamer-1.0, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-gl,
+ gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad,
  libgcc-s1, libstdc++6, libgomp1{layer_shell_dependency}, libx11-6, libxext6, libwayland-client0, libxkbcommon0,
  ca-certificates, curl, openssl, util-linux,
  xclip, wl-clipboard

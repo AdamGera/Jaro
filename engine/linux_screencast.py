@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+from tempfile import TemporaryFile
 import time
 from uuid import uuid4
 
@@ -28,6 +29,12 @@ from screencast_ink import FRAME_BOUNDARY, RecordingDrawing
 logger = logging.getLogger(__name__)
 LEVEL_MESSAGE = re.compile(rb'from element "(mic|system)_level" \(element\): level,.*?peak=\([^)]*\)<([^>]*)>')
 PREVIEW_BYTES = 16 * 1024 * 1024
+PIPEWIRE_FORMAT_REFUSAL = b"no more input formats"
+
+
+class PipeWireFormatRefused(CaptureError):
+    def __init__(self):
+        super().__init__("The desktop and recorder could not agree on a screen video format.")
 
 
 def supported():
@@ -60,8 +67,11 @@ class Region:
                 f"bottom={self.frame_height - self.y - self.height}", "!"]
 
 
-def gstreamer_environment():
-    return {**os.environ, "LC_ALL": "C", "GST_XINITTHREADS": "1"}
+def gstreamer_environment(*, gl_readback=False):
+    environment = {**os.environ, "LC_ALL": "C", "GST_XINITTHREADS": "1"}
+    if gl_readback:
+        environment["GST_GL_PLATFORM"] = "egl"
+    return environment
 
 
 def recording_command(video, path, devices, region=None, *, preview_fd):
@@ -153,6 +163,7 @@ class ScreenRecording:
         self.preview_size = None
         self.selection = None
         self.target = None
+        self.gl_readback = False
         self.x11_area = x11_area
         self.show_area_picker = show_area_picker
         self.region = None
@@ -224,13 +235,29 @@ class ScreenRecording:
             video = ["pipewiresrc", f"fd={fd}", self.target]
             if not preview:
                 video.append("keepalive-time=250")
+            if self.gl_readback:
+                # Tiled DMA-BUFs must be imported before CPU filters or the encoder read rows.
+                video.extend(["!", "video/x-raw(memory:DMABuf),format=DMA_DRM", "!", "glupload", "!",
+                              "glcolorconvert", "!", "gldownload", "!", "video/x-raw,format=RGBA"])
             yield video, (fd,)
         finally:
             os.close(fd)
 
     async def snapshot(self):
+        try:
+            return await self.read_snapshot()
+        except PipeWireFormatRefused:
+            if not self.can_retry_with_gl():
+                raise
+            self.gl_readback = True
+            return await self.read_snapshot()
+
+    def can_retry_with_gl(self):
+        return self.portal is not None and not (self.gl_readback or self.portal_lost or self.stopped)
+
+    async def read_snapshot(self):
         async with self.video_input(preview=True) as (video, descriptors):
-            return await capture_preview(video, descriptors)
+            return await capture_preview(video, descriptors, gl_readback=self.gl_readback)
 
     async def choose_region(self):
         while True:
@@ -310,22 +337,13 @@ class ScreenRecording:
                 self.region = await self.choose_region()
             if self.notice:
                 await self.notice.show(self)
-            async with preview_pipe() as (preview_reader, preview_fd):
-                await self.start_encoder(preview_fd)
-                readers = [asyncio.create_task(self.drawing.read_frames(preview_reader))]
-                if self.recorder.stdout:
-                    readers.append(asyncio.create_task(self.read_levels()))
-                try:
-                    if self.portal_lost:
-                        raise CaptureError("The desktop ended screen sharing.")
-                    if self.notice and self.notice.lost:
-                        raise CaptureError("The X11 recording control was closed.")
-                    await self.wait_until_finished(self.draft.movie)
-                finally:
-                    await self.finish_process()
-                    for task in readers:
-                        task.cancel()
-                    await asyncio.gather(*readers, return_exceptions=True)
+            try:
+                await self.record_video()
+            except PipeWireFormatRefused:
+                if not self.can_retry_with_gl():
+                    raise
+                self.gl_readback = True
+                await self.record_video()
         except PortalResponseError as failure:
             self.phase = "cancelled" if failure.code == 1 else "error"
             if self.phase == "error":
@@ -365,6 +383,24 @@ class ScreenRecording:
             if self.portal is not None:
                 await self.portal.close()
 
+    async def record_video(self):
+        async with preview_pipe() as (preview_reader, preview_fd):
+            await self.start_encoder(preview_fd)
+            readers = [asyncio.create_task(self.drawing.read_frames(preview_reader))]
+            if self.recorder.stdout:
+                readers.append(asyncio.create_task(self.read_levels()))
+            try:
+                if self.portal_lost:
+                    raise CaptureError("The desktop ended screen sharing.")
+                if self.notice and self.notice.lost:
+                    raise CaptureError("The X11 recording control was closed.")
+                await self.wait_until_finished(self.draft.movie)
+            finally:
+                await self.finish_process()
+                for task in readers:
+                    task.cancel()
+                await asyncio.gather(*readers, return_exceptions=True)
+
     async def start_encoder(self, preview_fd):
         async with self.video_input() as (video, descriptors):
             self.phase = "starting"
@@ -374,12 +410,13 @@ class ScreenRecording:
             if self.notice and self.notice.lost:
                 raise CaptureError("The X11 recording control was closed.")
             devices = dict(zip(audio, names, strict=True))
-            self.draft.create()
+            if self.recorder is None:
+                self.draft.create()
             movie = self.draft.movie
             with writer_lock(self.draft.folder, create=True) as lock, movie.with_suffix(".log").open("wb") as errors:
                 self.recorder = await asyncio.create_subprocess_exec(
                     *recording_command(video, movie, devices, self.region, preview_fd=preview_fd),
-                    pass_fds=(*descriptors, lock, preview_fd), env=gstreamer_environment(),
+                    pass_fds=(*descriptors, lock, preview_fd), env=gstreamer_environment(gl_readback=self.gl_readback),
                     stdin=asyncio.subprocess.DEVNULL, stderr=errors,
                     stdout=asyncio.subprocess.PIPE if devices else asyncio.subprocess.DEVNULL,
                 )
@@ -393,6 +430,10 @@ class ScreenRecording:
         if self.recorder.returncode is not None:
             if self.draft.audio_sources and self.recorder.returncode == 3:
                 raise CaptureError("Install python3-gi and gir1.2-gstreamer-1.0 to include audio in screen recordings.")
+            if self.portal is not None and (not movie.is_file() or movie.stat().st_size == 0):
+                with movie.with_suffix(".log").open("rb") as errors:
+                    if PIPEWIRE_FORMAT_REFUSAL in errors.read(16_384).lower():
+                        raise PipeWireFormatRefused()
             raise CaptureError("The desktop stream could not start recording.")
         self.started = time.monotonic()
         # Fragmented MP4 already holds some video when the UI first goes live.
@@ -446,26 +487,31 @@ class ScreenRecording:
         self.draft.discard()
 
 
-async def capture_preview(video, descriptors):
-    process = await asyncio.create_subprocess_exec(
-        "gst-launch-1.0", "-q", *video, "!",
-        "videoconvert", "!", "jpegenc", "snapshot=true", "quality=72", "!", "fdsink", "fd=1",
-        pass_fds=descriptors, env=gstreamer_environment(), stdin=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-    )
-    try:
-        async with asyncio.timeout(8):
-            try:
-                await process.stdout.readexactly(PREVIEW_BYTES + 1)
-            except asyncio.IncompleteReadError as data:
-                image = data.partial
-            else:
-                raise CaptureError("The display preview is too large.")
-            if await process.wait() or not (dimensions := jpeg_dimensions(image)):
+async def capture_preview(video, descriptors, *, gl_readback=False):
+    with TemporaryFile() as errors:
+        process = await asyncio.create_subprocess_exec(
+            "gst-launch-1.0", "-q", *video, "!",
+            "videoconvert", "!", "jpegenc", "snapshot=true", "quality=72", "!", "fdsink", "fd=1",
+            pass_fds=descriptors, env=gstreamer_environment(gl_readback=gl_readback),
+            stdin=asyncio.subprocess.DEVNULL, stderr=errors, stdout=asyncio.subprocess.PIPE,
+        )
+        try:
+            async with asyncio.timeout(8):
+                try:
+                    await process.stdout.readexactly(PREVIEW_BYTES + 1)
+                except asyncio.IncompleteReadError as data:
+                    image = data.partial
+                else:
+                    raise CaptureError("The display preview is too large.")
+                if await process.wait():
+                    errors.seek(0)
+                    if PIPEWIRE_FORMAT_REFUSAL in errors.read(16_384).lower():
+                        raise PipeWireFormatRefused()
+                elif dimensions := jpeg_dimensions(image):
+                    return image, dimensions
                 raise CaptureError("The desktop did not send a display preview.")
-    finally:
-        if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.kill()
-            await process.communicate()
-    return image, dimensions
+        finally:
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.communicate()
