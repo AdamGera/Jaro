@@ -20,6 +20,11 @@ CONTROL_L = 0xffe3
 SHIFT_L = 0xffe1
 LATIN_V = ord("v")
 CLIPBOARD_LIMIT = 32 * 1024 * 1024
+CLIPBOARD_READ_TIMEOUT = 1.2
+CLIPBOARD_FORMAT_TIMEOUT = .35
+CLIPBOARD_READ_PRIORITY = {
+    mime: index for index, mime in enumerate(("text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "image/png"))
+}
 RESTORE_DELAY = .5
 PASTE_SETTLE = .1
 PASTE_SENT = "Paste shortcut sent."
@@ -252,23 +257,29 @@ class WaylandPaste(DesktopPortal):
             raise CaptureError("The clipboard has too many formats to preserve. Use Copy last to paste.")
         remaining = CLIPBOARD_LIMIT
         data = {}
-        async with asyncio.timeout(1.2):
-            # Some implementations support one active read at a time.
-            for mime in formats:
-                try:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + CLIPBOARD_READ_TIMEOUT
+        # Read common representations first. Some portals allow only one active read.
+        for mime in sorted(formats, key=lambda mime: CLIPBOARD_READ_PRIORITY.get(mime, len(CLIPBOARD_READ_PRIORITY))):
+            now = loop.time()
+            if now >= deadline:
+                break
+            try:
+                async with asyncio.timeout_at(min(deadline, now + CLIPBOARD_FORMAT_TIMEOUT)):
                     fd = await self.descriptor("SelectionRead", "os", [mime])
-                except TRANSFER_ERRORS:
-                    continue
-                try:
-                    data[mime] = await read_clipboard(fd, remaining)
-                    remaining -= len(data[mime])
-                except CaptureError:
-                    raise
-                except TRANSFER_ERRORS:
-                    continue
-                finally:
-                    os.close(fd)
-        return data
+                    try:
+                        payload = await read_clipboard(fd, remaining)
+                    finally:
+                        os.close(fd)
+            except TRANSFER_ERRORS:
+                continue
+            # Some portals close a failed conversion's pipe without writing anything.
+            if payload:
+                data[mime] = payload
+                remaining -= len(payload)
+        if formats and not data:
+            raise CaptureError("Jaro could not read the clipboard to restore it after pasting. Use Copy last to paste.")
+        return {mime: data[mime] for mime in formats if mime in data}
 
     async def publish(self, data):
         options = {"mime_types": Variant("as", list(data))} if data else {}

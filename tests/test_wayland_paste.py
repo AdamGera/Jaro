@@ -54,6 +54,8 @@ class RemoteFixture(PortalFixture):
         self.on_key = None
         self.on_set_selection = None
         self.empty_restore_delay = 0
+        self.stalled_format = None
+        self.read_formats = []
         self.readers = {}
         self.serial = 0
         self.written = {}
@@ -143,9 +145,13 @@ class RemoteFixture(PortalFixture):
                     self.on_set_selection(formats)
                 return Message.new_method_return(message)
             if message.member == "SelectionRead":
+                mime = message.body[1]
+                self.read_formats.append(mime)
+                data = self.selection[mime]
+                if data is None:
+                    return Message.new_error(message, "org.freedesktop.portal.Error.Failed", "No clipboard data")
                 read_fd, write_fd = os.pipe()
-                data = self.selection[message.body[1]]
-                asyncio.create_task(self.send_data(write_fd, data))
+                asyncio.create_task(self.send_data(write_fd, data, stall=mime == self.stalled_format))
                 return self.reply_fd(message, read_fd)
             if message.member == "SelectionWrite":
                 read_fd, write_fd = os.pipe()
@@ -158,8 +164,10 @@ class RemoteFixture(PortalFixture):
         return super().route(message)
 
     @staticmethod
-    async def send_data(fd, data):
+    async def send_data(fd, data, *, stall=False):
         try:
+            if stall:
+                await asyncio.Future()
             await write_clipboard(fd, data)
         finally:
             os.close(fd)
@@ -642,6 +650,26 @@ class WaylandPasteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.desktop.owners), 3)
         for mime, data in self.desktop.original.items():
             self.assertEqual(await self.desktop.read_owned(mime), data)
+
+    async def test_stalled_portal_format_does_not_block_paste_or_restore(self):
+        self.desktop.stalled_format = "image/jxl"
+        readable = {"text/html": b"<b>Keep this</b>", "image/png": b"\x89PNG" * 5000, "text/plain": b"Keep this"}
+        self.desktop.selection = {"image/jxl": b"", **readable, "image/heic": None}
+        await self.paste.approve()
+        self.assertEqual(await self.paste.paste("Dictated text", False, lambda: True), PASTE_SENT)
+        self.assertEqual(self.desktop.read_formats[:2], ["text/plain", "image/png"])
+        self.assertEqual(await self.desktop.read_owned("text/plain"), b"Dictated text")
+        await self.paste.wait_for_restore()
+        self.assertEqual(self.desktop.owners[-1], list(readable))
+        for mime, data in readable.items():
+            self.assertEqual(await self.desktop.read_owned(mime), data)
+
+    async def test_unreadable_portal_selection_is_not_an_empty_clipboard(self):
+        self.desktop.selection = {"image/jxl": None, "image/heic": b""}
+        await self.paste.approve()
+        self.assertIn("Use Copy last", await self.paste.paste("Dictated text", False, lambda: True))
+        self.assertEqual(self.desktop.owners, [])
+        self.assertEqual(self.desktop.key_events, [])
 
     async def test_rapid_portal_paste_adopts_new_external_copy(self):
         await self.paste.approve()
