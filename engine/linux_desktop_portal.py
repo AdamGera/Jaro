@@ -167,10 +167,10 @@ class DesktopPortal:
 
     async def close(self):
         if self.bus is not None:
-            if self.session is not None and self.bus.connected:
+            session, self.session = self.session, None
+            if session is not None and self.bus.connected:
                 with suppress(DBusError, TimeoutError, OSError, EOFError):
-                    await self.call(SESSION, "Close", path=self.session)
-            self.session = None
+                    await self.call(SESSION, "Close", path=session)
             self.bus.disconnect()
             self.bus = None
 
@@ -210,18 +210,24 @@ class ScreenCastPortal(DesktopPortal):
     def __init__(self, closed):
         super().__init__(closed, negotiate_fds=True)
         self.display_properties = None
+        self.restore_token = ""
 
     async def sources(self):
         available = await self.property(SCREENCAST, "AvailableSourceTypes")
         return [source for source, bit in VIDEO_SOURCES.items() if available & bit]
 
-    async def select(self, source):
+    async def select(self, source, restore_token=None):
+        self.restore_token = ""
         if source not in await self.sources():
             raise CaptureError("That source is unavailable for screen recording.")
         await self.create_session(SCREENCAST)
         options = {"types": Variant("u", VIDEO_SOURCES[source]), "multiple": Variant("b", False)}
         if await self.property(SCREENCAST, "AvailableCursorModes") & 2:
             options["cursor_mode"] = Variant("u", 2)
+        if source == "display" and restore_token is not None and await self.property(SCREENCAST, "version") >= 4:
+            options["persist_mode"] = Variant("u", 2)
+            if restore_token:
+                options["restore_token"] = Variant("s", restore_token)
         await self.request(SCREENCAST, "SelectSources", "oa{sv}", [self.session], options)
         result = await self.request(SCREENCAST, "Start", "osa{sv}", [self.session, ""], seconds=90)
         streams = result.get("streams")
@@ -229,6 +235,10 @@ class ScreenCastPortal(DesktopPortal):
             raise CaptureError("The desktop did not provide a screen recording stream.")
         node, properties = streams.value[0]
         self.display_properties = properties if source == "display" else None
+        if "persist_mode" in options:
+            saved = result.get("restore_token")
+            if saved is not None and saved.signature == "s" and len(saved.value) <= 4096:
+                self.restore_token = saved.value
         serial = properties.get("pipewire-serial")
         return f"target-object={serial.value}" if serial is not None and serial.signature == "t" else f"path={node}"
 

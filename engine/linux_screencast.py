@@ -11,12 +11,14 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 from tempfile import TemporaryFile
 import time
 from uuid import uuid4
 
 from annotation_assets import annotation_movie_info
+from annotation_storage import save_display_token, take_display_token
 from audio_file import MAX_AUDIO_SECONDS
 from linux_capture import CaptureError, default_computer_audio, resolve_microphone
 from linux_desktop_portal import DBusError, PortalResponseError, ScreenCastPortal
@@ -153,10 +155,13 @@ async def preview_pipe():
 
 class ScreenRecording:
     def __init__(self, staging, source, microphone, computer_audio=False, *, microphone_device="", native_x11=False, notice=None,
-                 draw_on_start=False, x11_area=None, show_area_picker=None, annotation_location=None):
+                 draw_on_start=False, x11_area=None, show_area_picker=None, annotation_location=None,
+                 display_preferences=None, choose_display=False):
         audio = tuple(name for name, enabled in (("mic", microphone), ("system", computer_audio)) if enabled)
         self.draft = ScreenDraft(staging / str(uuid4()), source, audio, annotation_location)
         self.microphone_device = microphone_device
+        self.display_preferences = display_preferences
+        self.choose_display = choose_display
         self.levels = dict.fromkeys(audio, 0)
         self.unavailable_audio = set()
         self.portal = None if native_x11 else ScreenCastPortal(self.portal_closed)
@@ -338,14 +343,45 @@ class ScreenRecording:
                         self.recorder.kill()
                 await self.task
 
+    def consume_display_token(self):
+        with self.display_preferences(write_lock=True) as db:
+            return take_display_token(db, self.choose_display)
+
+    def store_display_token(self, token):
+        with self.display_preferences(write_lock=True) as db:
+            save_display_token(db, token)
+
+    async def select_source(self, source):
+        await self.portal.connect()
+        if self.display_preferences is None or source != "display" or self.draft.source != "display":
+            return await self.portal.select(source)
+        try:
+            restore = await asyncio.to_thread(self.consume_display_token)
+        except (OSError, sqlite3.Error):
+            logger.warning("Could not read the remembered display.")
+            restore = None
+        try:
+            target = await self.portal.select(source, restore)
+        except (DBusError, PortalResponseError) as failure:
+            if not restore or self.portal_lost or getattr(failure, "code", 2) != 2:
+                raise
+            await self.portal.close()
+            await self.portal.connect()
+            target = await self.portal.select(source, "")
+        if restore is not None:
+            try:
+                await asyncio.to_thread(self.store_display_token, self.portal.restore_token)
+            except (OSError, sqlite3.Error):
+                logger.warning("Could not store the remembered display.")
+        return target
+
     async def record(self):
         try:
             area = self.draft.source == "area"
             if self.portal is None:
                 self.target = self.x11_area or await asyncio.to_thread(recording_target)
             else:
-                await self.portal.connect()
-                self.target = await self.portal.select("display" if area else self.draft.source)
+                self.target = await self.select_source("display" if area else self.draft.source)
             if area and self.x11_area is None:
                 self.region = await self.choose_region()
             if self.notice:

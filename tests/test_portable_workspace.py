@@ -32,6 +32,75 @@ from windows_capture import parse_audio_devices, WindowsMeetingRecording, Window
 
 
 class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(find_spec("dbus_fast"), "requires D-Bus client")
+    async def test_wayland_portal_uses_persistence_only_for_supported_display_sessions(self):
+        from linux_desktop_portal import ScreenCastPortal, Variant
+
+        for source, version, restore, expected in (
+            ("display", 6, "previous", {"persist_mode": 2, "restore_token": "previous"}),
+            ("display", 4, "", {"persist_mode": 2}),
+            ("display", 3, "previous", {}),
+            ("display", 6, None, {}),
+            ("window", 6, "previous", {}),
+        ):
+            with self.subTest(source=source, version=version, restore=restore):
+                portal = ScreenCastPortal(Mock())
+                portal.session = "/test/session"
+                portal.create_session = AsyncMock()
+                portal.sources = AsyncMock(return_value=["display", "window"])
+                portal.property = AsyncMock(side_effect=lambda _, field: version if field == "version" else 2)
+                portal.request = AsyncMock(side_effect=({}, {
+                    "streams": Variant("a(ua{sv})", [[28, {"pipewire-serial": Variant("t", 45)}]]),
+                    "restore_token": Variant("s", "new-choice"),
+                }))
+                self.assertEqual(await portal.select(source, restore), "target-object=45")
+                options = portal.request.call_args_list[0].args[-1]
+                self.assertEqual({name: value.value for name, value in options.items()
+                                  if name in ("persist_mode", "restore_token")}, expected)
+                self.assertEqual(portal.restore_token, "new-choice" if expected else "")
+
+    @unittest.skipUnless(find_spec("dbus_fast"), "requires D-Bus client")
+    async def test_wayland_capture_retries_a_refused_token_without_reopening_a_cancelled_picker(self):
+        from annotation_storage import remembered_display, save_display_token, set_remember_display
+        from linux_desktop_portal import PortalResponseError
+        from linux_screencast import ScreenRecording
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            library = SessionStore(root / "library")
+            with library.connection() as db:
+                self.assertIsNone(remembered_display(db))
+                set_remember_display(db, True)
+                save_display_token(db, "approved")
+            take = ScreenRecording(root, "display", False, display_preferences=library.connection)
+            portal = take.portal = SimpleNamespace(connect=AsyncMock(), close=AsyncMock(), restore_token="each-time",
+                                                 select=AsyncMock(side_effect=[PortalResponseError(2, {}), "path=9"]))
+            self.assertEqual(await take.select_source("display"), "path=9")
+            self.assertEqual([call.args for call in portal.select.await_args_list],
+                             [("display", "approved"), ("display", "")])
+            portal.close.assert_awaited_once()
+            with library.connection() as db:
+                self.assertEqual(remembered_display(db), "each-time")
+            take.choose_display = True
+            portal.select.reset_mock(side_effect=True)
+            portal.select.side_effect = PortalResponseError(1, {})
+            with self.assertRaises(PortalResponseError):
+                await take.select_source("display")
+            portal.select.assert_awaited_once_with("display", "")
+            with library.connection() as db:
+                self.assertEqual(remembered_display(db), "each-time")
+            take.choose_display = False
+            portal.select.reset_mock(side_effect=True)
+            portal.select.side_effect = PortalResponseError(1, {})
+            with self.assertRaises(PortalResponseError):
+                await take.select_source("display")
+            portal.select.assert_awaited_once_with("display", "each-time")
+            with library.connection() as db:
+                self.assertEqual(remembered_display(db), "")
+                set_remember_display(db, False)
+                save_display_token(db, "late-response")
+                self.assertIsNone(remembered_display(db))
+
     async def test_save_preview_from_the_owned_workspace_without_changing_the_capture(self):
         from annotation_assets import staged_annotation_paths
         from screen_contact_sheet import frame_png

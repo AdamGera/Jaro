@@ -1678,6 +1678,42 @@ def screencast_action(request):
     return state
 
 
+def wayland_display_preference(request):
+    state = linux_capture_workspace(request)
+    if (not getattr(state, "screen_draft_dir", None)
+            or getattr(state.portable_dictation, "platform", None) != "wayland"):
+        raise HTTPException(404, "Remembered displays are available on Wayland.")
+    if not getattr(request.state, "portable_desktop", False):
+        raise HTTPException(403, "Open Jaro’s desktop workspace to access this setting.")
+    require_annotation()
+    return state
+
+
+@app.get("/api/portable/screencast/display-preference")
+def read_wayland_display_preference(request: Request):
+    state = wayland_display_preference(request)
+    with state.library.connection() as db:
+        enabled = annotation_storage.remembered_display(db) is not None
+    return JSONResponse({"enabled": enabled}, headers={"Cache-Control": "no-store"})
+
+
+@app.put("/api/portable/screencast/display-preference")
+async def write_wayland_display_preference(request: Request, enabled: Annotated[StrictBool, Body(embed=True)]):
+    state = wayland_display_preference(request)
+    screencast_action(request)
+
+    def save():
+        with state.library.connection(write_lock=True) as db:
+            annotation_storage.set_remember_display(db, enabled)
+
+    async with state.portable_recording_lock:
+        take = state.portable_screencast
+        if state.draining or (take and (take.saving or take.phase in ("choosing", "starting", "recording"))):
+            raise HTTPException(409, "Finish the current screen recording before changing the display setting.")
+        await run_in_threadpool(save)
+    return JSONResponse({"enabled": enabled}, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/portable/screencast")
 async def screencast_status(request: Request):
     state = screencast_workspace(request)
@@ -1752,18 +1788,20 @@ async def require_windows_target(source, target):
 async def begin_screencast(request: Request, source: Literal["display", "window", "area"],
                            microphone: bool = False, computer_audio: bool = False,
                            target: Annotated[str, Query(max_length=27)] = "",
-                           microphone_device: Annotated[str, Query(max_length=1024)] = ""):
+                           microphone_device: Annotated[str, Query(max_length=1024)] = "",
+                           choose_display: bool = False):
     state = screencast_action(request)
     if microphone_device and (not microphone or "\x00" in microphone_device):
         raise HTTPException(422, "Choose a microphone with microphone narration enabled.")
     if microphone or computer_audio:
         transcription_languages(request)
-    return await start_screen_take(state, source, microphone, computer_audio, target, microphone_device=microphone_device)
+    return await start_screen_take(state, source, microphone, computer_audio, target,
+                                   microphone_device=microphone_device, choose_display=choose_display)
 
 
 async def start_screen_take(state, source, microphone, computer_audio, target, *, microphone_device="", notice=None,
                             require_shortcut=True, annotation_languages=None, draw_on_start=False, area=None,
-                            show_area_picker=None, observe_origin=False):
+                            show_area_picker=None, observe_origin=False, choose_display=False):
     require_annotation()
     if not state.screen_draft_dir:
         raise HTTPException(503, "The screen recorder is unavailable.")
@@ -1821,7 +1859,8 @@ async def start_screen_take(state, source, microphone, computer_audio, target, *
             take = ScreenRecording(state.screen_draft_dir, source, microphone, computer_audio,
                                    microphone_device=microphone_device, native_x11=native_x11, notice=notice,
                                    draw_on_start=draw_on_start, x11_area=area, show_area_picker=show_area_picker,
-                                   annotation_location=location)
+                                   annotation_location=location, choose_display=choose_display,
+                                   display_preferences=state.library.connection if source == "display" and not native_x11 else None)
         take.annotation_languages = annotation_languages
         take.observe_annotation_origin = observe_origin
         take.annotation_started_at = time.time()
@@ -6603,8 +6642,11 @@ def workspace_page(request: Request):
             html = html.replace(b"<html ", b'<html data-jaro-portable-dictation ', 1)
         if getattr(request.app.state, "screen_draft_dir", None):
             html = html.replace(b"<html ", b"<html data-jaro-screen-recording ", 1)
-            if desktop and file_dialog() and not annotate_managed():
-                html = html.replace(b"<html ", b"<html data-jaro-annotation-storage ", 1)
+            if desktop and not annotate_managed():
+                if file_dialog():
+                    html = html.replace(b"<html ", b"<html data-jaro-annotation-storage ", 1)
+                if getattr(request.app.state.portable_dictation, "platform", None) == "wayland":
+                    html = html.replace(b"<html ", b"<html data-jaro-wayland-display ", 1)
             if (getattr(request.state, "portable_desktop", False)
                     and getattr(request.app.state, "portable_annotation_shortcut", None)):
                 html = html.replace(b"<html ", b"<html data-jaro-annotation-shortcut ", 1)

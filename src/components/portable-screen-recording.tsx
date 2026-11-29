@@ -20,9 +20,11 @@ const watchDesktopShortcut = document.documentElement.hasAttribute("data-jaro-an
 const hasOpenCodeWsl = document.documentElement.hasAttribute("data-jaro-opencode-wsl")
 const hasOpenCodeRules = document.documentElement.hasAttribute("data-jaro-opencode-handoff")
 const hasDesktopAnnotationShortcut = document.documentElement.hasAttribute("data-jaro-desktop-annotation")
+const hasWaylandDisplay = document.documentElement.hasAttribute("data-jaro-wayland-display")
+const displayPreference = "/display-preference"
 const hasAnnotationStorage = document.documentElement.hasAttribute("data-jaro-annotation-storage")
 const hasAnnotationAgentGuides = document.documentElement.hasAttribute("data-jaro-annotation-agents")
-export const hasDesktopAnnotationSettings = hasDesktopAnnotationShortcut || hasAnnotationStorage || hasOpenCodeWsl || hasOpenCodeRules || hasAnnotationAgentGuides
+export const hasDesktopAnnotationSettings = hasDesktopAnnotationShortcut || hasAnnotationStorage || hasOpenCodeWsl || hasOpenCodeRules || hasAnnotationAgentGuides || hasWaylandDisplay
 type Source = "display" | "window" | "area"
 type Sources = { sources: Source[]; picker?: "workspace" }
 type Microphone = { id: string; label: string }
@@ -77,6 +79,7 @@ export function DesktopAnnotationSettings({ busy }: { busy: boolean }) {
   const { t } = useInterfaceLanguage()
   return <div className="dictation-preferences">
     {hasDesktopAnnotationShortcut ? <AnnotationShortcutSetting busy={busy} /> : null}
+    {hasWaylandDisplay && <RememberDisplaySetting busy={busy} />}
     {hasAnnotationStorage && <SettingGroup id="annotation-storage" title={t("Storage")}>
       <AnnotationFolder busy={busy} />
     </SettingGroup>}
@@ -84,6 +87,46 @@ export function DesktopAnnotationSettings({ busy }: { busy: boolean }) {
     {hasOpenCodeRules ? <AnnotationRules disabled={busy} /> : null}
     {hasAnnotationAgentGuides && <AnnotationAgentGuides busy={busy} />}
   </div>
+}
+
+function RememberDisplaySetting({ busy }: { busy: boolean }) {
+  const { t } = useInterfaceLanguage()
+  const [enabled, setEnabled] = useState<boolean>()
+  const [pending, setPending] = useState(false)
+  const [feedback, setFeedback] = useState("")
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void request(displayPreference, { signal: controller.signal }).then(response => response.json()).then(value => {
+      if (!controller.signal.aborted) setEnabled(value.enabled)
+    }).catch(() => {
+      if (!controller.signal.aborted) setFeedback("Could not read the display setting.")
+    })
+    return () => controller.abort()
+  }, [])
+
+  async function save(next: boolean) {
+    setPending(true)
+    setFeedback("")
+    try {
+      const response = await request(displayPreference, { method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: next }) })
+      setEnabled((await response.json()).enabled)
+    } catch (failure) {
+      setFeedback(failure instanceof Error ? failure.message : "Could not save the display setting.")
+    } finally {
+      setPending(false)
+    }
+  }
+
+  return <SettingGroup id="annotation-display" title={t("Screen recording")}>
+    <SettingRow icon={Monitor} title={t("Remember approved display")}
+      detail={t("Reuse the display you approved for future screen recordings. Choose a different display from the recording menu.")}>
+      {labels => <input {...labels} type="checkbox" role="switch" checked={enabled ?? false}
+        disabled={busy || pending || enabled === undefined} onChange={event => void save(event.target.checked)} />}
+    </SettingRow>
+    {feedback && <p className="update-settings-feedback" role="alert">{t(feedback)}</p>}
+  </SettingGroup>
 }
 
 function AnnotationShortcutSetting({ busy }: { busy: boolean }) {
@@ -196,6 +239,7 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
   const [microphoneDevice, setMicrophoneDevice] = useState("")
   const [microphones, setMicrophones] = useState<Microphone[] | null>()
   const [computerAudio, setComputerAudio] = useState(false)
+  const [rememberDisplay, setRememberDisplay] = useState(false)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState("")
   const [manualDrawing, setManualDrawing] = useState<{ id: string; view: string }>()
@@ -215,6 +259,15 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
     }).catch(() => {})
     return () => controller.abort()
   }, [onBusy])
+
+  useEffect(() => {
+    if (!hasWaylandDisplay || !expanded) return
+    const controller = new AbortController()
+    void request(displayPreference, { signal: controller.signal }).then(response => response.json()).then(value => {
+      if (!controller.signal.aborted) setRememberDisplay(value.enabled)
+    }).catch(() => {})
+    return () => controller.abort()
+  }, [expanded])
 
   useEffect(() => {
     if (!expanded || !chooseMicrophone || active || picker) return
@@ -257,7 +310,7 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
     if (take.shortcutSaved) window.dispatchEvent(new Event("jaro-portable-annotation-saved"))
   }, [take.shortcutSaved])
 
-  async function act(action: Source | "save" | "discard", target?: string) {
+  async function act(action: Source | "save" | "discard", target?: string, chooseDisplay = false) {
     setPending(true)
     setError("")
     onBusy(true)
@@ -280,6 +333,7 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
       } else {
         const query = new URLSearchParams({ source: action, microphone: String(microphone), computer_audio: String(computerAudio) })
         if (target) query.set("target", target)
+        if (chooseDisplay) query.set("choose_display", "true")
         if (chooseMicrophone && microphoneDevice) query.set("microphone_device", microphoneDevice)
         const response = await request(`?${query}`, { method: "POST" })
         setTake(await response.json())
@@ -418,6 +472,8 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
             {sources.includes("window") && <Button size="sm" variant="outline" disabled={disabled || pending} onClick={() => void choose("window")}><AppWindow /> Window</Button>}
             {sources.includes("area") && <Button size="sm" variant="outline" disabled={disabled || pending} onClick={() => void choose("area")}><Scan /> Area</Button>}
           </div>
+          {rememberDisplay && sources.includes("display") && <Button size="sm" variant="ghost" disabled={disabled || pending}
+            onClick={() => void act("display", undefined, true)}>{t("Choose a different display")}</Button>}
         </div>}
         {(take.shortcut || take.gnomeShortcut) && shortcutHint && <p className="feedback">
           {take.shortcut && <><kbd>{take.shortcut}</kbd>{" "}</>}{shortcutHint}</p>}

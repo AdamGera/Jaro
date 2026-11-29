@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS annotation_location_preference (
     id INTEGER PRIMARY KEY CHECK(id=1),
     location TEXT REFERENCES annotation_locations(id)
 );
+CREATE TABLE IF NOT EXISTS annotation_display (
+    id INTEGER PRIMARY KEY CHECK(id=1), restore_token TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS annotation_file_operations (
     id TEXT PRIMARY KEY,
     location TEXT NOT NULL REFERENCES annotation_locations(id),
@@ -95,6 +98,31 @@ def location_root(db, location):
     if row is None:
         raise Unavailable()
     return root_path(row[0], location)
+
+
+def remembered_display(db):
+    row = db.execute("SELECT restore_token FROM annotation_display WHERE id=1").fetchone()
+    return row[0] if row is not None else None
+
+
+def set_remember_display(db, enabled):
+    if enabled:
+        db.execute("INSERT OR IGNORE INTO annotation_display VALUES(1, '')")
+    else:
+        db.execute("DELETE FROM annotation_display WHERE id=1")
+
+
+def take_display_token(db, choose_display):
+    if choose_display:
+        return "" if remembered_display(db) is not None else None
+    token = remembered_display(db)
+    if token:
+        db.execute("UPDATE annotation_display SET restore_token='' WHERE id=1")
+    return token
+
+
+def save_display_token(db, token):
+    db.execute("UPDATE annotation_display SET restore_token=? WHERE id=1", (token,))
 
 
 def current(db):
