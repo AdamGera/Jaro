@@ -27,7 +27,7 @@ Run `jardctl start` to open Jaro from a terminal, or `jardctl start --hidden` to
 
 Run `jardctl quit` to close the workspace and stop the local engine. Finish active captures and close other Jaro windows or browser tabs first. An open desktop workspace saves its drafts before acknowledging the command.
 
-Run `jardctl restart` to save open drafts, close Jaro, and reopen the workspace with the same library. The same conditions as `jardctl quit` apply.
+Run `jardctl restart` to save open drafts, close Jaro, and reopen the workspace with the same library. The same conditions as `jardctl quit` apply. If Jaro is closed, `restart` opens it.
 
 On Wayland, choose **Configure shortcuts** if your desktop leaves the dictation key unassigned. You can cancel a pending desktop approval and retry it. On KDE Plasma, replay setup once after upgrading from a build that used the older shortcut registration. If automatic paste is unavailable or you prefer to leave it off, choose **Continue without automatic paste**. Dictate with your shortcut, then use **Copy last** in Dictation and paste manually.
 

@@ -32,7 +32,7 @@ Run `jardctl start` to open Jaro from a terminal, or `jardctl start --hidden` to
 
 Run `jardctl quit` to close the workspace and stop the local engine. Finish active captures and close other Jaro windows or browser tabs first. An open desktop workspace saves its drafts before acknowledging the command.
 
-Run `jardctl restart` to save open drafts, close Jaro, and reopen the workspace with the same library. The same conditions as `jardctl quit` apply.
+Run `jardctl restart` to save open drafts, close Jaro, and reopen the workspace with the same library. The same conditions as `jardctl quit` apply. If Jaro is closed, `restart` opens it.
 
 If you installed Rumble2 Flash alone, use **Settings → General → Local models** in the desktop app to add speaker labels, word timing, and writing support. Speech remains available during setup.
 

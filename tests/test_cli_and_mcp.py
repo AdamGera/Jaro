@@ -349,6 +349,44 @@ class CliAndMcpTests(unittest.TestCase):
                              {"status": "running", "engine": "ready", "changed": False})
             spawn.assert_not_called()
 
+    def test_mac_restart_opens_closed_app_and_leaves_busy_or_unreachable_hosts_alone(self):
+        launcher = self.root / "Jaro.app"
+        manifest = launcher / "Contents" / "Info.plist"
+        manifest.parent.mkdir(parents=True)
+        manifest.touch()
+        status = {"pid": 42, "bundle": str(launcher)}
+
+        for cause in (FileNotFoundError(), ConnectionRefusedError()):
+            with self.subTest(cause=type(cause).__name__):
+                missing = jardctl.DesktopUnavailable("Open Jaro before using desktop controls.")
+                missing.__cause__ = cause
+                with (patch.object(jardctl, "desktop", side_effect=missing),
+                      patch.object(jardctl, "desktop_bundle", return_value=launcher),
+                      patch.object(jardctl, "wait_for_desktop", return_value=status),
+                      patch.object(jardctl.subprocess, "run") as open_app):
+                    open_app.return_value.returncode = 0
+                    self.assertEqual(jardctl.desktop_lifecycle(self.library_root, "restart"),
+                                     {**status, "status": "running", "changed": True})
+                    command = open_app.call_args.args[0]
+                    self.assertEqual(command[:2], ["/usr/bin/open", "-g"])
+                    self.assertIn("RUMBLE_DATA_DIR=" + str(self.library_root), command)
+                    self.assertEqual(command[-1], str(launcher))
+
+        for cause in (TimeoutError(), PermissionError(), ValueError()):
+            with self.subTest(cause=type(cause).__name__):
+                unavailable = jardctl.DesktopUnavailable("Could not reach the desktop app.")
+                unavailable.__cause__ = cause
+                with (patch.object(jardctl, "desktop", side_effect=unavailable),
+                      patch.object(jardctl.subprocess, "run") as open_app):
+                    with self.assertRaises(jardctl.DesktopUnavailable):
+                        jardctl.desktop_lifecycle(self.library_root, "restart")
+                    open_app.assert_not_called()
+        with (patch.object(jardctl, "desktop", side_effect=RuntimeError("Finish your recording")),
+              patch.object(jardctl.subprocess, "run") as open_app):
+            with self.assertRaisesRegex(RuntimeError, "Finish your recording"):
+                jardctl.desktop_lifecycle(self.library_root, "restart")
+            open_app.assert_not_called()
+
     def test_portable_restart_uses_guarded_quit_and_waits_before_relaunching(self):
         launcher = self.root / "jaro"
         with (patch("portable_login.installed_launcher", return_value=None) as installed,

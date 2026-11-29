@@ -348,6 +348,13 @@ def run(package, models, menu_host=None, *, clone_models=False, drafts_only=Fals
                 print("Reopen Jard resumed setup through the native WebView with the same app path and library.", flush=True)
             assert cli("quit")["status"] == "stopped"
 
+            cold_restart = cli("restart")
+            assert cold_restart["changed"] and cold_restart["status"] == "running" and cold_restart["bundle"] == str(app), cold_restart
+            assert "previousPid" not in cold_restart
+            assert cli("settings", "get", "dictation.mode") == {"dictation.mode": "tap"}
+            assert cli("quit")["status"] == "stopped"
+            print("Restart opened the same installed app and library from a stopped state.", flush=True)
+
             next_version = "99.0.0"
             stage_update(next_version)
             staged = cli("start")

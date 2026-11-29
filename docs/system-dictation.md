@@ -291,7 +291,7 @@ Run `jardctl logs -n 50` to read recent desktop and recording events, or `jardct
 
 For a completed system dictation, the timing event separates time waiting for decoded audio, the speech worker, and output delivery from time spent in Rumble2 Flash. It also records the time spent obtaining priority over the local writing model and running noise cleanup when used. All durations are in milliseconds.
 
-The packaged CLI can start its own app bundle and request a normal quit or restart. Quit and restart return a busy error while Jard has an active capture. A restart reopens the same app bundle. A staged update can install during either action once the shared engine is idle.
+The packaged CLI can start its own app bundle and request a normal quit or restart. Quit and restart return a busy error while Jaro has an active capture. Restart reopens the same app bundle, or opens the installed app if Jaro is closed. A staged update can install during either action once the shared engine is idle.
 
 ```sh
 jardctl start

@@ -193,7 +193,13 @@ def desktop_lifecycle(root, action, *, force=False, hidden=False):
         status = wait_for_desktop(root)
         return {**(status or {"bundle": str(bundle)}), "status": "running" if status else "starting", "changed": True}
 
-    previous = desktop(root, "desktop-" + action, timeout=90 if force else 18, **({"force": True} if force else {}))
+    try:
+        previous = desktop(root, "desktop-" + action, timeout=90 if force else 18, **({"force": True} if force else {}))
+    except DesktopUnavailable as error:
+        # A timeout or malformed reply may mean the app already accepted the command.
+        if action == "restart" and isinstance(error.__cause__, (FileNotFoundError, ConnectionRefusedError)):
+            return desktop_lifecycle(root, "start")
+        raise
     if not wait_for_desktop_exit(previous["pid"]):
         raise RuntimeError("Jard is still finishing its shutdown.")
     if action == "quit":
@@ -696,7 +702,7 @@ def build_parser():
     start = actions.add_parser("start", parents=[json_parent], help="Open Jaro if it is closed.")
     start.add_argument("--hidden", action="store_true", help="Start in the background without opening the workspace.")
     quit_app = actions.add_parser("quit", parents=[json_parent], help="Close the running desktop app.")
-    restart = actions.add_parser("restart", parents=[json_parent], help="Reopen the running desktop app at the same path.")
+    restart = actions.add_parser("restart", parents=[json_parent], help="Restart Jaro, or open it if it is closed.")
     for command in (quit_app, restart):
         command.add_argument("--force", action="store_true", help="Stop active captures and finish saving before closing (macOS).")
 
