@@ -233,10 +233,14 @@ final class KeyboardParakeetDownload {
         switch scene {
         case "model-card-downloading":
             state = .downloading(0.42)
-        case "model-card-ready":
+        case "model-card-ready", "model-card-load-failed":
             try? FileManager.default.createDirectory(at: ParakeetTranscriber.cacheDirectory, withIntermediateDirectories: true)
             SpeechModelStore.markComplete(ParakeetTranscriber.cacheDirectory)
-            KeyboardParakeetSettings().setKeyboardState(.ready)
+            if scene == "model-card-load-failed" {
+                KeyboardParakeetSettings().setKeyboardState(.unavailable, reason: .loadFailed)
+            } else {
+                KeyboardParakeetSettings().setKeyboardState(.ready)
+            }
         default:
             break
         }
@@ -312,6 +316,7 @@ extension DictationController {
     func keyboardParakeetChanged() {
         let settings = KeyboardParakeetSettings()
         settings.setKeyboardState(nil)
+        settings.clearRetry()
         if settings.isEnabled {
             startKeyboardParakeetDownloadIfWanted()
             return
@@ -339,28 +344,43 @@ struct KeyboardParakeetStatus: View {
     let download: KeyboardParakeetDownload
     /// In a box of its own (Settings); Home's card draws the box around it instead.
     var framed = true
+    var multilingual = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 2)) { context in
-            if let line = line(now: context.date) {
+            let settings = KeyboardParakeetSettings()
+            let plan = KeyboardParakeetPlan.current()
+            let report = settings.keyboardState
+            let active = plan.modelChoice?.model.isMultilingual == multilingual
+            let matchingReport = active && report?.multilingual == multilingual ? report : nil
+            let hold = multilingual ? nil : download.hold
+            if let line = multilingual
+                ? Self.multilingualLine(plan: plan, keyboardState: matchingReport, now: context.date)
+                : Self.line(state: download.state, isDownloaded: download.isDownloaded, hold: hold, keyboardState: matchingReport, now: context.date) {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(line)
                         .font(.system(size: 13))
                         .foregroundStyle(JaroTheme.textBase)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("keyboard-parakeet-status")
-                    if case .downloading(let fraction) = download.state {
+                    if !multilingual, case .downloading(let fraction) = download.state {
                         ProgressView(value: fraction)
                             .tint(JaroTheme.textBase)
                     }
-                    if case .failed = download.state {
+                    if !multilingual, case .failed = download.state {
                         Button("Try again") { download.retry() }
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(JaroTheme.textBase)
                             .buttonStyle(MultilingualStatusButtonStyle())
                             .accessibilityIdentifier("keyboard-parakeet-try-again")
+                    } else if matchingReport?.state == .unavailable, matchingReport?.reason == .loadFailed {
+                        Button("Try again") { settings.requestRetry(multilingual: multilingual) }
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(JaroTheme.textBase)
+                            .buttonStyle(MultilingualStatusButtonStyle())
+                            .accessibilityIdentifier("keyboard-parakeet-retry-load")
                     }
-                    if case .idle = download.state, !download.isDownloaded, download.hold == .notOnWiFi {
+                    if !multilingual, case .idle = download.state, !download.isDownloaded, hold == .notOnWiFi {
                         Button("Use mobile data") { download.useMobileData() }
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(JaroTheme.textBase)
@@ -375,24 +395,25 @@ struct KeyboardParakeetStatus: View {
         }
     }
 
-    private func line(now: Date) -> String? {
-        Self.line(
-            state: download.state,
-            isDownloaded: download.isDownloaded,
-            hold: download.hold,
-            keyboardState: KeyboardParakeetSettings().keyboardState,
-            now: now
-        )
+    private static func keyboardTooSmallLine() -> String {
+        String(localized: "This iPhone’s keyboard has too little memory for this model, so it uses Apple speech recognition.")
     }
 
-    /// What the row says. The keyboard's word is about English: dictating in another language
-    /// (Hinglish, French), Apple's speech recognition takes it, so a downloaded model says
-    /// it's only for English rather than "Ready in the keyboard".
+    static func multilingualLine(
+        plan: KeyboardParakeetPlan,
+        keyboardState: KeyboardParakeetSettings.Report?,
+        now: Date
+    ) -> String? {
+        guard case .multilingual(_, downloaded: true, let fitsKeyboardLimit) = plan else { return nil }
+        return fitsKeyboardLimit ? keyboardLine(keyboardState, now: now) : keyboardTooSmallLine()
+    }
+
+    /// Status of the English model, separate from the multilingual model's download in Experiments.
     static func line(
         state: KeyboardParakeetDownload.State,
         isDownloaded: Bool,
         hold: KeyboardParakeetDownload.Hold?,
-        keyboardState: (state: KeyboardParakeetSettings.KeyboardState, at: Date)?,
+        keyboardState: KeyboardParakeetSettings.Report?,
         now: Date
     ) -> String? {
         switch state {
@@ -403,14 +424,24 @@ struct KeyboardParakeetStatus: View {
         case .idle:
             break
         }
-        guard isDownloaded, hold != .notEnglish else { return line(for: hold) }
-        switch keyboardState {
-        case (.preparing, let at)? where now.timeIntervalSince(at) < 180:
+        guard isDownloaded, hold != .notEnglish, hold != .keyboardTooSmall, hold != .otherEngine else {
+            return line(for: hold)
+        }
+        return keyboardLine(keyboardState, now: now)
+    }
+
+    private static func keyboardLine(_ report: KeyboardParakeetSettings.Report?, now: Date) -> String {
+        switch report?.state {
+        case .preparing where now.timeIntervalSince(report?.at ?? .distantPast) < 180:
             return String(localized: "Getting ready in the keyboard")
-        case (.ready, _)?:
+        case .ready:
             return String(localized: "Ready in the keyboard")
-        case (.unavailable, _)?:
-            return String(localized: "The keyboard can't use it right now, so it uses Apple's speech recognition.")
+        case .unavailable where report?.reason == .shortOfMemory:
+            return String(localized: "The keyboard was low on memory and used Apple speech recognition. It tries again the next time it opens.")
+        case .unavailable where report?.reason == .noNeuralEngine:
+            return String(localized: "This iPhone can’t run the model in the keyboard, so it uses Apple speech recognition.")
+        case .unavailable where report?.reason == .loadFailed || report?.reason == .notOnNeuralEngine:
+            return String(localized: "The keyboard couldn’t load the model, so it uses Apple speech recognition.")
         default:
             return String(localized: "Downloaded. The keyboard gets it ready the next time it opens.")
         }
@@ -423,7 +454,7 @@ struct KeyboardParakeetStatus: View {
         case .keyboardNotMeasured:
             String(localized: "Downloads after you first use the Jaro keyboard.")
         case .keyboardTooSmall:
-            String(localized: "The keyboard can't use it right now, so it uses Apple's speech recognition.")
+            keyboardTooSmallLine()
         case .notOnWiFi:
             String(localized: "Downloads on Wi-Fi.")
         case .needsSpace:
@@ -469,7 +500,8 @@ struct SpeechModelHomeCard: View {
         TimelineView(.periodic(from: .now, by: 2)) { _ in
             let settings = KeyboardParakeetSettings()
             if Self.shows(enabled: settings.isEnabled, fits: KeyboardParakeetSettings.fits(), hold: download.hold, dismissed: dismissed) {
-                card(ready: download.isDownloaded && settings.keyboardState?.state == .ready)
+                let report = settings.keyboardState
+                card(ready: download.isDownloaded && report?.state == .ready && report?.multilingual == false)
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
         }

@@ -4701,12 +4701,42 @@
         }
       }
     },
-    "The keyboard can't use it right now, so it uses Apple's speech recognition.": {
+    "The keyboard was low on memory and used Apple speech recognition. It tries again the next time it opens.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "键盘暂时无法使用它，因此使用 Apple 的语音识别。"
+            "value": "键盘因可用内存不足，已改用 Apple 语音识别。下次打开键盘时会自动重试。"
+          }
+        }
+      }
+    },
+    "This iPhone can’t run the model in the keyboard, so it uses Apple speech recognition.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台 iPhone 无法在键盘中运行此模型，因此会使用 Apple 语音识别。"
+          }
+        }
+      }
+    },
+    "The keyboard couldn’t load the model, so it uses Apple speech recognition.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "键盘无法加载此模型，因此会使用 Apple 语音识别。"
+          }
+        }
+      }
+    },
+    "This iPhone’s keyboard has too little memory for this model, so it uses Apple speech recognition.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台 iPhone 的键盘内存不足以运行此模型，因此会使用 Apple 语音识别。"
           }
         }
       }

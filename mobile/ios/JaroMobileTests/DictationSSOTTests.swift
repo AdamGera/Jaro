@@ -406,13 +406,66 @@ final class DictationSSOTTests: XCTestCase {
         // download, Apple Speech takes it, and the row says so rather than "Ready".
         let now = Date()
         func line(_ hold: KeyboardParakeetDownload.Hold?) -> String? {
-            KeyboardParakeetStatus.line(state: .idle, isDownloaded: true, hold: hold, keyboardState: (.ready, now), now: now)
+            KeyboardParakeetStatus.line(state: .idle, isDownloaded: true, hold: hold, keyboardState: .init(state: .ready, at: now), now: now)
         }
         XCTAssertEqual(line(nil), "Ready in the keyboard")
         XCTAssertEqual(line(.notEnglish), "Only for English dictation.")
         XCTAssertEqual(
             KeyboardParakeetStatus.line(state: .idle, isDownloaded: false, hold: .notEnglish, keyboardState: nil, now: now),
             "Only for English dictation."
+        )
+    }
+
+    func testKeyboardModelRetryPreservesModelSelectionAndIgnoresLegacyFailures() throws {
+        let suite = "jaro.tests.keyboard-model.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = KeyboardParakeetSettings(defaults: defaults)
+        let now = Date()
+
+        defaults.set("ready", forKey: KeyboardParakeetSettings.keyboardStateKey)
+        defaults.set(true, forKey: KeyboardParakeetSettings.keyboardStateMultilingualKey)
+        XCTAssertTrue(settings.keyboardHasMultilingualModel)
+        defaults.set("unavailable", forKey: KeyboardParakeetSettings.keyboardStateKey)
+        XCTAssertNil(settings.keyboardState)
+
+        settings.setKeyboardState(.unavailable, multilingual: true, reason: .loadFailed, now: now)
+        let report = try XCTUnwrap(settings.keyboardState)
+        XCTAssertEqual(report.at, now)
+        XCTAssertTrue(report.multilingual)
+        XCTAssertEqual(report.reason, .loadFailed)
+        XCTAssertFalse(settings.keyboardHasMultilingualModel)
+
+        settings.requestRetry(multilingual: true)
+        XCTAssertNil(settings.keyboardState)
+        XCTAssertEqual(settings.retryModel, true)
+        settings.clearRetry()
+        XCTAssertNil(settings.retryModel)
+        settings.requestRetry(multilingual: false)
+        XCTAssertEqual(settings.retryModel, false)
+    }
+
+    func testKeyboardModelStatusExplainsFailureAndHonorsMeasuredLimit() {
+        let now = Date()
+        func line(_ reason: KeyboardParakeetSettings.UnavailableReason?, hold: KeyboardParakeetDownload.Hold? = nil) -> String? {
+            KeyboardParakeetStatus.line(
+                state: .idle, isDownloaded: true, hold: hold,
+                keyboardState: .init(state: .unavailable, at: now, reason: reason), now: now
+            )
+        }
+        XCTAssertEqual(line(.shortOfMemory), "The keyboard was low on memory and used Apple speech recognition. It tries again the next time it opens.")
+        XCTAssertEqual(line(.loadFailed), "The keyboard couldn’t load the model, so it uses Apple speech recognition.")
+        XCTAssertEqual(line(.noNeuralEngine), "This iPhone can’t run the model in the keyboard, so it uses Apple speech recognition.")
+        XCTAssertEqual(line(.loadFailed, hold: .keyboardTooSmall), "This iPhone’s keyboard has too little memory for this model, so it uses Apple speech recognition.")
+        XCTAssertEqual(line(nil), "Downloaded. The keyboard gets it ready the next time it opens.")
+        XCTAssertNil(line(.loadFailed, hold: .otherEngine))
+        XCTAssertEqual(
+            KeyboardParakeetStatus.multilingualLine(
+                plan: .multilingual(language: "es-MX", downloaded: true, fitsKeyboardLimit: true),
+                keyboardState: .init(state: .unavailable, at: now, multilingual: true, reason: .loadFailed),
+                now: now
+            ),
+            line(.loadFailed)
         )
     }
 

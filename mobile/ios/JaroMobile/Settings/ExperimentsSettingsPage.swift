@@ -98,6 +98,9 @@ struct ExperimentsSettingsPage: View {
                 )
                 .padding(.horizontal, 12)
                 .padding(.bottom, 12)
+                KeyboardParakeetStatus(download: KeyboardParakeetDownload.shared, multilingual: true)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
             }
 
             SettingsDivider()

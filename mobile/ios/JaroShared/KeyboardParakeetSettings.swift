@@ -14,6 +14,7 @@ nonisolated struct KeyboardParakeetSettings {
     static let keyboardStateAtKey = "experiments.keyboardParakeet.keyboardStateAt"
     /// Whether that state is the multilingual model's (Parakeet Ultra) rather than V2's.
     static let keyboardStateMultilingualKey = "experiments.keyboardParakeet.keyboardStateMultilingual"
+    static let retryModelKey = "experiments.keyboardParakeet.retryModel"
     /// The keyboard's memory limit on this iPhone, as the keyboard measured it.
     static let keyboardLimitKey = "experiments.keyboardParakeet.keyboardLimit"
     static let keyboardLimitNotification = "ai.jard.jaro.ios.keyboardParakeet.keyboardLimit"
@@ -27,6 +28,20 @@ nonisolated struct KeyboardParakeetSettings {
         case ready
         /// This keyboard can't use it (its memory limit, no Neural Engine, a load that failed).
         case unavailable
+    }
+
+    enum UnavailableReason: String {
+        case shortOfMemory
+        case noNeuralEngine
+        case notOnNeuralEngine
+        case loadFailed
+    }
+
+    struct Report {
+        let state: KeyboardState
+        let at: Date
+        var multilingual = false
+        var reason: UnavailableReason? = nil
     }
 
     private let defaults: UserDefaults?
@@ -55,24 +70,54 @@ nonisolated struct KeyboardParakeetSettings {
         defaults?.object(forKey: Self.enabledKey) as? Bool == false
     }
 
-    var keyboardState: (state: KeyboardState, at: Date)? {
-        guard let raw = defaults?.string(forKey: Self.keyboardStateKey), let state = KeyboardState(rawValue: raw) else {
-            return nil
+    var keyboardState: Report? {
+        if let record = defaults?.dictionary(forKey: Self.keyboardStateKey),
+           let raw = record["state"] as? String, let state = KeyboardState(rawValue: raw),
+           let at = record["at"] as? Date {
+            let reason = (record["reason"] as? String).flatMap(UnavailableReason.init(rawValue:))
+            return Report(state: state, at: at, multilingual: record["multilingual"] as? Bool ?? false, reason: reason)
         }
-        let at = defaults?.double(forKey: Self.keyboardStateAtKey) ?? 0
-        return (state, Date(timeIntervalSince1970: at))
+        // Previous versions stored three keys. Their failures did not identify a cause.
+        guard let raw = defaults?.string(forKey: Self.keyboardStateKey),
+              let state = KeyboardState(rawValue: raw), state != .unavailable else { return nil }
+        return Report(
+            state: state,
+            at: Date(timeIntervalSince1970: defaults?.double(forKey: Self.keyboardStateAtKey) ?? 0),
+            multilingual: defaults?.bool(forKey: Self.keyboardStateMultilingualKey) ?? false
+        )
     }
 
-    func setKeyboardState(_ state: KeyboardState?, multilingual: Bool = false, now: Date = Date()) {
-        defaults?.set(state?.rawValue, forKey: Self.keyboardStateKey)
-        defaults?.set(multilingual, forKey: Self.keyboardStateMultilingualKey)
-        defaults?.set(now.timeIntervalSince1970, forKey: Self.keyboardStateAtKey)
+    func setKeyboardState(
+        _ state: KeyboardState?, multilingual: Bool = false, reason: UnavailableReason? = nil, now: Date = Date()
+    ) {
+        guard let state else {
+            defaults?.removeObject(forKey: Self.keyboardStateKey)
+            return
+        }
+        // The app and extension read this from different processes.
+        var record: [String: Any] = ["state": state.rawValue, "at": now, "multilingual": multilingual]
+        if let reason { record["reason"] = reason.rawValue }
+        defaults?.set(record, forKey: Self.keyboardStateKey)
+    }
+
+    var retryModel: Bool? {
+        defaults?.object(forKey: Self.retryModelKey) as? Bool
+    }
+
+    func requestRetry(multilingual: Bool) {
+        defaults?.set(multilingual, forKey: Self.retryModelKey)
+        setKeyboardState(nil)
+    }
+
+    func clearRetry() {
+        defaults?.removeObject(forKey: Self.retryModelKey)
     }
 
     /// The keyboard has the multilingual model loaded, so it dictates that model's language
     /// itself instead of opening Jaro (`KeyboardSelfDictation`).
     var keyboardHasMultilingualModel: Bool {
-        isEnabled && keyboardState?.state == .ready && defaults?.bool(forKey: Self.keyboardStateMultilingualKey) == true
+        guard isEnabled, let report = keyboardState else { return false }
+        return report.state == .ready && report.multilingual
     }
 
     /// The keyboard's memory limit (bytes), nil until the keyboard first opened on this iPhone.

@@ -78,36 +78,51 @@ final class KeyboardParakeet {
 
     /// After the keyboard's first frame and launch work: notes the keyboard's memory limit for
     /// Jaro's download, then loads the model it would use, off the main thread, when it fits.
-    func warmUp() {
+    func warmUp(memoryWarned: Bool) {
         let measured = Self.memory()
         if measured.available > 0 {
             KeyboardParakeetSettings().recordKeyboardLimit(measured.footprint + measured.available)
         }
         guard let choice = Self.choice() else { return }
-        if loaded?.multilingual == choice.multilingual { return }
-        guard loadTask == nil, !setAside.contains(choice.multilingual) else { return }
-        if let warned = memoryWarnedAt, Date().timeIntervalSince(warned) < Self.reloadAfterWarning { return }
-        let memory = Self.memory()
         let settings = KeyboardParakeetSettings()
+        let multilingual = choice.multilingual
+        let retrying = settings.retryModel == multilingual
+        guard loadTask == nil, !isTranscribing, retrying || !setAside.contains(multilingual) else { return }
+        if memoryWarned || memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
+            settings.setKeyboardState(.unavailable, multilingual: multilingual, reason: .shortOfMemory)
+            return
+        }
+        if loaded?.multilingual == multilingual {
+            let report = settings.keyboardState
+            if report?.state != .ready || report?.multilingual != multilingual {
+                settings.setKeyboardState(.ready, multilingual: multilingual)
+            }
+            return
+        }
+        let memory = Self.memory()
         guard KeyboardParakeetBudget.allowsLoad(footprint: memory.footprint, available: memory.available) else {
             note("parakeet: \(choice.label) not loaded, short of memory \(memory)")
-            settings.setKeyboardState(.unavailable)
+            settings.setKeyboardState(.unavailable, multilingual: multilingual, reason: .shortOfMemory)
             return
         }
         guard Self.hasNeuralEngine else {
             note("parakeet: no Neural Engine here")
-            setAside.insert(choice.multilingual)
-            settings.setKeyboardState(.unavailable)
+            setAside.insert(multilingual)
+            settings.setKeyboardState(.unavailable, multilingual: multilingual, reason: .noNeuralEngine)
             return
         }
         if loaded != nil { release(reason: "language changed") }
-        settings.setKeyboardState(.preparing)
+        if retrying {
+            settings.clearRetry()
+            setAside.remove(multilingual)
+        }
+        settings.setKeyboardState(.preparing, multilingual: multilingual)
         KeyboardProbeLog.shared.write("parakeet: loading \(choice.label) \(memory)")
         let started = Date()
         loadTask = Task { [weak self] in
             let neuralBefore = Self.memory().neural
             do {
-                let manager = try await Self.load(choice)
+                let manager = try await Self.load(choice, retrying: retrying)
                 let after = Self.memory()
                 let onEngine: Bool
                 if after.neural - neuralBefore >= Self.neuralEngineEvidence {
@@ -117,15 +132,23 @@ final class KeyboardParakeet {
                     onEngine = after.neural == 0 ? await Self.plansNeuralEngine(choice) : false
                 }
                 guard let self else { return }
-                self.loadTask = nil
+                if let warning = self.memoryWarnedAt, warning >= started {
+                    await manager.cleanup()
+                    self.loadTask = nil
+                    return
+                }
                 let seconds = Date().timeIntervalSince(started)
                 guard onEngine else {
                     await manager.cleanup()
-                    self.setAside.insert(choice.multilingual)
-                    settings.setKeyboardState(.unavailable)
+                    self.loadTask = nil
+                    if self.memoryWarnedAt.map({ $0 >= started }) != true {
+                        self.setAside.insert(multilingual)
+                        settings.setKeyboardState(.unavailable, multilingual: multilingual, reason: .notOnNeuralEngine)
+                    }
                     KeyboardProbeLog.shared.write("parakeet: \(choice.label) not on the Neural Engine, Apple's speech recognition \(Self.memory())")
                     return
                 }
+                self.loadTask = nil
                 let cold = seconds >= Self.compilingLoad
                 self.loaded = Loaded(multilingual: choice.multilingual, manager: manager, seconds: seconds, cold: cold, at: Date())
                 settings.setKeyboardState(.ready, multilingual: choice.multilingual)
@@ -135,15 +158,16 @@ final class KeyboardParakeet {
             } catch {
                 guard let self else { return }
                 self.loadTask = nil
-                self.setAside.insert(choice.multilingual)
-                settings.setKeyboardState(.unavailable)
+                if self.memoryWarnedAt.map({ $0 >= started }) != true {
+                    self.setAside.insert(multilingual)
+                    settings.setKeyboardState(.unavailable, multilingual: multilingual, reason: .loadFailed)
+                }
                 KeyboardProbeLog.shared.write("parakeet: \(choice.label) didn't load: \(error) \(Self.memory())")
             }
         }
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(Self.loadPatience))
             guard let self, self.loadTask != nil, self.loaded == nil else { return }
-            KeyboardParakeetSettings().setKeyboardState(.unavailable)
             KeyboardProbeLog.shared.write("parakeet: \(choice.label) still loading after \(Int(Self.loadPatience)) s")
         }
     }
@@ -213,6 +237,9 @@ final class KeyboardParakeet {
     /// ends, and no new load starts in this process for `reloadAfterWarning`.
     func handleMemoryWarning() {
         memoryWarnedAt = Date()
+        if let choice = Self.choice(), !setAside.contains(choice.multilingual) {
+            KeyboardParakeetSettings().setKeyboardState(.unavailable, multilingual: choice.multilingual, reason: .shortOfMemory)
+        }
         guard loaded != nil else { return }
         if isTranscribing {
             releasesAfterTranscription = true
@@ -225,9 +252,6 @@ final class KeyboardParakeet {
         guard let current = loaded else { return }
         loaded = nil
         Task { await current.manager.cleanup() }
-        if KeyboardParakeetSettings().isEnabled {
-            KeyboardParakeetSettings().setKeyboardState(nil)
-        }
         KeyboardProbeLog.shared.write("parakeet: released (\(reason)) \(Self.memory())")
     }
 
@@ -242,11 +266,30 @@ final class KeyboardParakeet {
     /// The four models as the app loads Parakeet (the preprocessor on the CPU, the rest on the
     /// CPU and Neural Engine, never the GPU, which a keyboard may only use in the background
     /// role), off the main thread; one chunk at a time.
-    nonisolated private static func load(_ choice: Choice) async throws -> AsrManager {
-        let models = try await Task.detached(priority: .utility) { try loadModels(choice) }.value
+    nonisolated private static func load(_ choice: Choice, retrying: Bool) async throws -> AsrManager {
+        let models = try await Task.detached(priority: .utility) {
+            if retrying { purgeCompiledModels() }
+            return try loadModels(choice)
+        }.value
         let manager = AsrManager(config: ASRConfig(parallelChunkConcurrency: 1))
         try await manager.loadModels(models)
         return manager
+    }
+
+    /// Clear Core ML's compiled copies in the extension's own cache before retrying.
+    nonisolated private static func purgeCompiledModels() {
+        guard let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        var directories = [cache]
+        if let bundle = Bundle.main.bundleIdentifier { directories.append(cache.appendingPathComponent(bundle)) }
+        for directory in directories {
+            let compiled = directory.appendingPathComponent("com.apple.e5rt.e5bundlecache")
+            guard FileManager.default.fileExists(atPath: compiled.path) else { continue }
+            do {
+                try FileManager.default.removeItem(at: compiled)
+            } catch {
+                KeyboardProbeLog.shared.write("parakeet: could not clear compiled copies: \(error)")
+            }
+        }
     }
 
     nonisolated private static func loadModels(_ choice: Choice) throws -> AsrModels {
