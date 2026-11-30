@@ -282,16 +282,27 @@ function streamFor(record, { id, ownerToken, sampleRate, sampleFormat, leaseMs, 
   const send = (path, options) => verifiedExchange(record, `/streams/${id}/${path}`, { ...options, streamOwner: ownerToken })
   let timer
   let ended = false
+  const leaseEnded = error => ["stream-ended", "stream-cancelled", "stream-not-found", "engine-stopping", "not-running"].includes(error.code)
   function stopLease() {
     ended = true
     clearTimeout(timer)
+  }
+  async function settle(action, options) {
+    try {
+      const result = await send(action, options)
+      stopLease()
+      return result
+    } catch (error) {
+      if (leaseEnded(error)) stopLease()
+      throw error
+    }
   }
   function schedule() {
     timer = setTimeout(async () => {
       try {
         await send("heartbeat", { method: "POST" })
       } catch (error) {
-        if (["stream-ended", "stream-not-found", "engine-stopping", "not-running"].includes(error.code)) stopLease()
+        if (leaseEnded(error)) stopLease()
       } finally {
         if (!ended) schedule()
       }
@@ -326,13 +337,10 @@ function streamFor(record, { id, ownerToken, sampleRate, sampleFormat, leaseMs, 
       await send("audio", { body, signal, timeoutMs: 8000 })
     },
     async finish({ signal } = {}) {
-      const result = await send("finish", { method: "POST", signal, timeoutMs: 125_000 })
-      stopLease()
-      return result
+      return settle("finish", { method: "POST", signal, timeoutMs: 125_000 })
     },
     async cancel({ signal } = {}) {
-      await send("cancel", { method: "POST", signal })
-      stopLease()
+      await settle("cancel", { method: "POST", signal })
     },
   })
 }

@@ -126,7 +126,7 @@ struct ContentView: View {
         guard !Task.isCancelled, scenePhase == .active, !openedByLink.wrappedValue, !openedFromKeyboard,
               onboardingPage == nil, settingsPath.isEmpty, openPage.wrappedValue == nil,
               !showSetup, !showAcknowledgements, !showWhatsNew,
-              !dictation.phase.isBusy, dictation.phase != .recording,
+              ![.recording, .transcribing, .requestingPermission].contains(dictation.phase),
               WhatsNew.isDue(appVersion: WhatsNew.appVersion, onboardingAtLaunch: false) else { return }
         let anotherSheetIsOpen = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }

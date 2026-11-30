@@ -161,7 +161,7 @@ async def present(watcher, executable, control, meeting_action=None):
         try:
             await asyncio.wait_for(child.wait(), timeout=3)
         except TimeoutError:
-            with suppress(ProcessLookupError):
+            with suppress(ProcessLookupError, *((PermissionError,) if os.name == "nt" else ())):
                 child.kill()
             await child.wait()
     if child.returncode:

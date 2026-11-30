@@ -133,6 +133,7 @@ def build(host, dist, output, revision, wheelhouse, sdk):
     sdk_metadata = json.loads((sdk / "package.json").read_bytes())
     if (sdk_metadata.get("name"), sdk_metadata.get("version")) != ("@native-sdk/cli", "0.11.1"):
         raise ValueError("Supply the pinned Native SDK 0.11.1 package.")
+    output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".jaro-package-", dir=output) as work:
         stage = Path(work) / "package"

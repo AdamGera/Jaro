@@ -586,6 +586,31 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                                 run_desktop=Mock(return_value=window_status)):
                     self.assertEqual(workspace(object(), None, [], {}, background=True), expected)
 
+    def test_confirmed_update_clears_probe_before_later_shutdown_failure(self):
+        portable = Path(__file__).resolve().parents[1] / "desktop/portable"
+        with patch.object(sys, "path", [str(portable), *sys.path]):
+            workspace = run_path(str(portable / "open_workspace.py"))["run_workspace"]
+        with TemporaryDirectory(prefix="jaro-update-") as directory:
+            probe = Path(directory).resolve()
+            environment = {linux_direct.STARTUP_ENV: str(probe)}
+            engine = SimpleNamespace(poll=lambda: None, wait=Mock(return_value=0), returncode=None)
+            instance = SimpleNamespace(pid=probe / "instance-pid", set_window=Mock(), take_activation=lambda: None)
+
+            @contextmanager
+            def service(_command, *, stderr, env):
+                (Path(env["JARO_DESKTOP_TRAY"]) / linux_direct.WORKSPACE_CONNECTED).touch()
+                yield {"port": 8765, "workspaceDesktopKey": "a" * 64}, engine
+                self.assertNotIn(linux_direct.STARTUP_ENV, environment)
+                engine.returncode = 7
+
+            with (patch.dict(workspace.__globals__, owned_service=service, verify_service=Mock()),
+                  patch("subprocess.Popen") as start, patch("os.set_blocking")):
+                window = start.return_value.__enter__.return_value
+                window.poll.side_effect = [None, 0]
+                window.wait.return_value = 0
+                self.assertEqual(workspace(instance, "host", [], environment, background=False), 7)
+            self.assertTrue((probe / linux_direct.STARTUP_RECEIPT).is_file())
+
     def test_desktop_relaunch_queues_activation_and_unlocks_on_exit(self):
         from desktop_owner import wait_for_desktop_release
 
@@ -645,7 +670,9 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
     def test_workspace_crash_after_connecting_does_not_confirm_update(self):
         portable = Path(__file__).resolve().parents[1] / "desktop/portable"
         with patch.object(sys, "path", [str(portable), *sys.path]):
-            run_window = run_path(str(portable / "open_workspace.py"))["run_window"]
+            launcher = run_path(str(portable / "open_workspace.py"))
+        run_window = launcher["run_window"]
+        confirm_startup = launcher["confirm_update_startup"]
         for exit_status in (0, 1):
             for before_poll in (False, True):
                 with self.subTest(exit_status=exit_status, before_poll=before_poll), TemporaryDirectory() as directory:
@@ -665,7 +692,8 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                         window = start.return_value.__enter__.return_value
                         window.poll.return_value = exit_status if before_poll else None
                         window.wait.side_effect = finish
-                        actual = run_window(instance, "host", engine, tray, dict(os.environ), update_startup=tray)
+                        actual = run_window(instance, "host", engine, tray, dict(os.environ),
+                                            confirm_startup=lambda: confirm_startup(tray, tray))
                     self.assertEqual(actual, exit_status)
                     self.assertEqual((tray / linux_direct.STARTUP_RECEIPT).exists(), exit_status == 0)
 

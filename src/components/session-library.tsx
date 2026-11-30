@@ -96,6 +96,7 @@ function AnnotationRowActions({ name, disabled, pending, native, onCopy, onRevea
 
 type Props = {
   busy: boolean
+  importing: boolean
   currentId?: string
   shownCaptureId?: string
   onShowLiveMeeting: () => void
@@ -118,7 +119,7 @@ type Props = {
   children: ReactNode
 }
 
-export function SessionLibrary({ busy, currentId, shownCaptureId, onShowLiveMeeting, onOpenVocabulary, onHome, onSelect, onDelete, onSaveNotesBeforeArchive, settings, native, meetingOptions, portableMeeting, onImportMeeting, callBar, dictation, update, openUpdateSettings, onUpdateSettingsOpened, installedVersion, children }: Props) {
+export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onShowLiveMeeting, onOpenVocabulary, onHome, onSelect, onDelete, onSaveNotesBeforeArchive, settings, native, meetingOptions, portableMeeting, onImportMeeting, callBar, dictation, update, openUpdateSettings, onUpdateSettingsOpened, installedVersion, children }: Props) {
   const { t } = useInterfaceLanguage()
   const [compact, setCompact] = useState(() => matchMedia(compactWindow).matches)
   const [pinned, setPinned] = useState(() => readWorkspacePreference("jard.sidebar") !== "collapsed")
@@ -197,13 +198,14 @@ export function SessionLibrary({ busy, currentId, shownCaptureId, onShowLiveMeet
   }, [busy, deleting, pane])
 
   const openPane = useCallback((next?: Pane) => {
+    if (importing) return
     request.current?.abort()
     setSelectionError("")
     setOverlay(false)
     setSettingsFrom(undefined)
     setOutputRequest(undefined)
     setPane(next)
-  }, [setSelectionError, setOverlay, setPane])
+  }, [importing, setSelectionError, setOverlay, setPane])
   function openHighlight(destination: HighlightDestination) {
     if (destination === "meetings") {
       openPane("meetings")
@@ -260,7 +262,9 @@ export function SessionLibrary({ busy, currentId, shownCaptureId, onShowLiveMeet
     }
   }, [native])
   const liveTarget = windowNavigation?.pane === "live-meeting" ? windowNavigation.session : undefined
-  const activeCall = callBar?.calls.status?.active
+  const callStatus = callBar?.calls.status
+  const activeCall = callStatus?.active
+  const staleLiveTarget = !!liveTarget && !!callStatus && (activeCall?.id !== liveTarget || !!activeCall.saving)
   const canJoinLive = !!liveTarget && !!callBar?.canView && activeCall?.id === liveTarget && !activeCall.saving
   const openLiveMeeting = useEffectEvent((session?: string) => {
     openPane()
@@ -273,21 +277,25 @@ export function SessionLibrary({ busy, currentId, shownCaptureId, onShowLiveMeet
     requestAnimationFrame(() => document.querySelector<HTMLElement>("[data-live-transcript]")?.focus({ preventScroll: true }))
   })
   useEffect(() => {
-    if (!windowNavigation || (busy && !["live-meeting", "meeting-library", "vocabulary", "add-term"].includes(windowNavigation.pane)) || deleting ||
-        handledNavigation.current === windowNavigation.id) return
-    if (liveTarget && shownCaptureId !== liveTarget && !canJoinLive) return
+    if (!windowNavigation || importing || deleting || handledNavigation.current === windowNavigation.id) return
+    const { pane: destination, session } = windowNavigation
+    const availableWhileBusy = destination === "live-meeting" || destination === "vocabulary" || destination === "add-term" ||
+      (destination === "meeting-library" && !session)
+    if (busy && !availableWhileBusy) return
+    if (liveTarget && !staleLiveTarget && shownCaptureId !== liveTarget && !canJoinLive) return
     // The native host can send navigation before the reopened WebView paints.
     const timer = window.setTimeout(() => {
       handledNavigation.current = windowNavigation.id
       if (!native) {
         void fetch(`/api/portable/workspace/window-navigation/${windowNavigation.id}`, { method: "POST" }).catch(() => {})
       }
+      if (staleLiveTarget) return
       try {
         if (sessionStorage.getItem("jard.windowNavigation") === windowNavigation.id) return
         sessionStorage.setItem("jard.windowNavigation", windowNavigation.id)
       } catch { /* The current workspace still handles the request once. */ }
       setSearchOpen(false)
-      const { id, pane: destination, session } = windowNavigation
+      const { id } = windowNavigation
       if (destination === "vocabulary" || destination === "add-term") {
         onOpenVocabulary?.(destination === "add-term")
       } else if (destination === "live-meeting") {
@@ -315,15 +323,15 @@ export function SessionLibrary({ busy, currentId, shownCaptureId, onShowLiveMeet
       }
     }, 0)
     return () => window.clearTimeout(timer)
-  }, [windowNavigation, busy, deleting, openPane, onOpenVocabulary, native, liveTarget, shownCaptureId, canJoinLive])
+  }, [windowNavigation, busy, importing, deleting, openPane, onOpenVocabulary, native, liveTarget, staleLiveTarget, shownCaptureId, canJoinLive])
   useEffect(() => {
     if (!pane) return
     paneTitle.current?.focus({ preventScroll: true })
     window.scrollTo(0, 0)
-    const close = () => setPane(undefined)
+    const close = () => { if (!importing) setPane(undefined) }
     window.addEventListener("popstate", close)
     return () => window.removeEventListener("popstate", close)
-  }, [pane])
+  }, [pane, importing])
 
   function home() {
     if (busy) return
@@ -456,7 +464,8 @@ export function SessionLibrary({ busy, currentId, shownCaptureId, onShowLiveMeet
           aria-current={!pane && row.id === currentId ? "page" : undefined} title={row.name + " · " + date.format(new Date(row.created))}
           onClick={() => void select(row.id)}>
           {row.meeting ? <UsersRound aria-label="Meeting" /> : <FileAudio2 aria-hidden="true" />}<span dir="auto">{row.name}</span>
-          {row.status !== "complete" && <small>{row.status === "processing" ? t("Processing") : t("Interrupted")}</small>}
+          {(row.status !== "complete" || row.finalizationPending) &&
+            <small>{row.finalizationPending || row.status === "processing" ? t("Processing") : t("Interrupted")}</small>}
         </button>
         {row.annotation ? <AnnotationRowActions name={row.name} native={!!native} pending={annotationPending}
           disabled={busy || row.status === "processing" || !!row.finalizationPending}
@@ -502,9 +511,13 @@ export function SessionLibrary({ busy, currentId, shownCaptureId, onShowLiveMeet
       </Dialog.Portal>
     </Dialog.Root>
     <div className="workspace-content" hidden={!!pane}>{children}</div>
-    {callBar && <PortableCallBar {...callBar} onView={call => { openPane(undefined); callBar.onView(call) }} />}
+    {callBar && <PortableCallBar {...callBar} onView={call => {
+      if (importing) return
+      openPane(undefined)
+      callBar.onView(call)
+    }} />}
     {pane && <main className="workspace-settings" data-pane={pane}>
-      <button type="button" className="settings-back" onClick={() => {
+      <button type="button" className="settings-back" disabled={importing} onClick={() => {
         if (pane === "settings" && settingsFrom) {
           openPane(settingsFrom)
           return

@@ -3402,6 +3402,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
 
         async def resume(report, *, repair, pause):
             report(100, 100)
+            return True
 
         async def load(owner):
             self.assertEqual(owner.state.model_setup["phase"], "starting")
@@ -3462,6 +3463,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                     installing.set()
                     await pause.wait()
                     await finish.wait()
+                    return False
 
                 download.side_effect = pause_repair
                 app.state.model_setup = {"phase": "load-error", "total": 100}
@@ -3477,10 +3479,17 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 finish.set()
                 await asyncio.gather(*app.state.jobs)
                 self.assertEqual(app.state.model_setup, {"phase": "paused", "completed": 40, "total": 100, "repair": True})
-                download.side_effect = resume
-                await webview.post(endpoint, headers=headers)
+                async def finish_during_pause(report, *, repair, pause):
+                    self.assertTrue(repair)
+                    await pause.wait()
+                    report(100, 100)
+                    return True
+
+                download.side_effect = finish_during_pause
+                restarted = (await webview.post(endpoint, headers=headers)).raise_for_status().json()
+                self.assertEqual(restarted["modelSetup"]["completed"], 40)
+                await webview.delete(endpoint, headers=headers)
                 await asyncio.gather(*app.state.jobs)
-                self.assertTrue(download.await_args.kwargs["repair"])
                 self.assertEqual(download.await_count, 6)
                 self.assertIsNone(app.state.model_setup)
 
@@ -3549,6 +3558,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             extras.assert_not_awaited()
 
             install.side_effect = None
+            install.return_value = True
             await setup_workspace_speech(app)
             self.assertEqual(state.model_setup["phase"], "load-error")
             self.assertEqual(state.status, "ready")

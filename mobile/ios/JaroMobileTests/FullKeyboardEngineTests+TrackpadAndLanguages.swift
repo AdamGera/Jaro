@@ -228,7 +228,8 @@ extension FullKeyboardEngineTests {
             let key = view.engine.layout.key(.character(character))!
             id += 1
             view.engine.touchBegan(id: id, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
-            XCTAssertTrue(view.engine.openAccentMenuIfEligible(forTouch: id), character)
+            let opened = view.engine.openAccentMenuIfEligible(forTouch: id)
+            XCTAssertTrue(opened, character)
             guard let menu = view.engine.activeAccentMenu, let index = menu.options.firstIndex(of: pick) else {
                 return XCTFail("\(character): no \(pick)")
             }
@@ -291,7 +292,8 @@ extension FullKeyboardEngineTests {
             let key = view.engine.layout.key(.character(character))!
             id += 1
             view.engine.touchBegan(id: id, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
-            XCTAssertTrue(view.engine.openAccentMenuIfEligible(forTouch: id), character)
+            let opened = view.engine.openAccentMenuIfEligible(forTouch: id)
+            XCTAssertTrue(opened, character)
             guard let menu = view.engine.activeAccentMenu, let index = menu.options.firstIndex(of: pick) else {
                 return XCTFail("\(character): no \(pick)")
             }
@@ -341,7 +343,8 @@ extension FullKeyboardEngineTests {
             let key = view.engine.layout.key(.character(character))!
             id += 1
             view.engine.touchBegan(id: id, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
-            XCTAssertTrue(view.engine.openAccentMenuIfEligible(forTouch: id), character)
+            let opened = view.engine.openAccentMenuIfEligible(forTouch: id)
+            XCTAssertTrue(opened, character)
             guard let menu = view.engine.activeAccentMenu, let index = menu.options.firstIndex(of: pick) else {
                 return XCTFail("\(character): no \(pick)")
             }
@@ -401,7 +404,8 @@ extension FullKeyboardEngineTests {
             let key = view.engine.layout.key(.character(character))!
             id += 1
             view.engine.touchBegan(id: id, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
-            XCTAssertTrue(view.engine.openAccentMenuIfEligible(forTouch: id), character)
+            let opened = view.engine.openAccentMenuIfEligible(forTouch: id)
+            XCTAssertTrue(opened, character)
             guard let menu = view.engine.activeAccentMenu, let index = menu.options.firstIndex(of: pick) else {
                 return XCTFail("\(character): no \(pick)")
             }
@@ -477,7 +481,8 @@ extension FullKeyboardEngineTests {
             let key = view.engine.layout.key(.character(character))!
             id += 1
             view.engine.touchBegan(id: id, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
-            XCTAssertTrue(view.engine.openAccentMenuIfEligible(forTouch: id), character)
+            let opened = view.engine.openAccentMenuIfEligible(forTouch: id)
+            XCTAssertTrue(opened, character)
             guard let menu = view.engine.activeAccentMenu, let index = menu.options.firstIndex(of: pick) else {
                 return XCTFail("\(character): no \(pick)")
             }
@@ -552,7 +557,8 @@ extension FullKeyboardEngineTests {
             let key = view.engine.layout.key(.character(character))!
             id += 1
             view.engine.touchBegan(id: id, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
-            XCTAssertTrue(view.engine.openAccentMenuIfEligible(forTouch: id), character)
+            let opened = view.engine.openAccentMenuIfEligible(forTouch: id)
+            XCTAssertTrue(opened, character)
             guard let menu = view.engine.activeAccentMenu, let index = menu.options.firstIndex(of: pick) else {
                 return XCTFail("\(character): no \(pick)")
             }
@@ -624,7 +630,8 @@ extension FullKeyboardEngineTests {
             let key = view.engine.layout.key(.character(character))!
             id += 1
             view.engine.touchBegan(id: id, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
-            XCTAssertTrue(view.engine.openAccentMenuIfEligible(forTouch: id), character)
+            let opened = view.engine.openAccentMenuIfEligible(forTouch: id)
+            XCTAssertTrue(opened, character)
             guard let menu = view.engine.activeAccentMenu, let index = menu.options.firstIndex(of: pick) else {
                 return XCTFail("\(character): no \(pick)")
             }
@@ -704,7 +711,8 @@ extension FullKeyboardEngineTests {
             let key = view.engine.layout.key(.character(character))!
             id += 1
             view.engine.touchBegan(id: id, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
-            XCTAssertTrue(view.engine.openAccentMenuIfEligible(forTouch: id), character)
+            let opened = view.engine.openAccentMenuIfEligible(forTouch: id)
+            XCTAssertTrue(opened, character)
             guard let menu = view.engine.activeAccentMenu, let index = menu.options.firstIndex(of: pick) else {
                 return XCTFail("\(character): no \(pick)")
             }

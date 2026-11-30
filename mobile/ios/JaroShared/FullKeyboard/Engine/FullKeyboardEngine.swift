@@ -538,7 +538,7 @@ final class FullKeyboardEngine {
 
     @discardableResult
     func openAccentMenuIfEligible(forTouch id: Int) -> Bool {
-        guard activeAccentMenu == nil,
+        guard !layout.isNumberPad, activeAccentMenu == nil,
               let touch = touches[id],
               !touch.committed, !touch.isFlick,
               let base = touch.key.character.map(heldBase) else { return false }

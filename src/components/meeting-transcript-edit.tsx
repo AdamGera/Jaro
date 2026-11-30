@@ -55,8 +55,8 @@ export function MeetingTranscriptEdit({ session, onEdited, children }: {
       const response = await fetch(`/api/sessions/${session.id}/delete-transcript-lines`, { method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ revision: session.transcriptEditRevision, lines: selection }) })
-      const value = await response.json()
-      if (!response.ok) throw Error(typeof value.detail === "string" ? value.detail : t("Could not delete the selected lines."))
+      const value = await response.json().catch(() => null)
+      if (!response.ok || value == null) throw Error(typeof value?.detail === "string" ? value.detail : t("Could not delete the selected lines."))
       onEdited(value)
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : t("Could not delete the selected lines."))

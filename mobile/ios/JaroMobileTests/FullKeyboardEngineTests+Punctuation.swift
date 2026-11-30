@@ -122,7 +122,8 @@ extension FullKeyboardEngineTests {
             let key = engine.layout.key(apostrophe)!
             id += 1
             engine.touchBegan(id: id, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
-            XCTAssertTrue(engine.openAccentMenuIfEligible(forTouch: id), pick)
+            let opened = engine.openAccentMenuIfEligible(forTouch: id)
+            XCTAssertTrue(opened, pick)
             guard let menu = engine.activeAccentMenu, let index = menu.options.firstIndex(of: pick) else {
                 return XCTFail("no \(pick) in \(engine.activeAccentMenu?.options ?? [])")
             }

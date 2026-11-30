@@ -170,8 +170,16 @@ def run_workspace(instance, host, command, environment, *, background):
     with tempfile.TemporaryDirectory(prefix="jaro-tray-") as directory:
         tray = Path(directory)
         environment["JARO_DESKTOP_TRAY"] = str(tray)
+
+        def confirm_startup():
+            if not confirm_update_startup(update_startup, tray):
+                return False
+            environment.pop(STARTUP_ENV, None)
+            return True
+
         with owned_service(command, stderr=None, env=environment) as (record, engine):
-            result = run_desktop(instance, host, record, engine, tray, background=background, update_startup=update_startup)
+            result = run_desktop(instance, host, record, engine, tray, background=background,
+                                 confirm_startup=confirm_startup if update_startup is not None else None)
         return result or engine.returncode
 
 
@@ -210,7 +218,7 @@ def update_startup_folder(environment):
     return folder
 
 
-def run_desktop(instance, host, record, engine, tray, *, background, update_startup=None):
+def run_desktop(instance, host, record, engine, tray, *, background, confirm_startup=None):
     connection = HTTPConnection("127.0.0.1", record["port"], timeout=3)
     try:
         verify_service(connection, record)
@@ -237,8 +245,8 @@ def run_desktop(instance, host, record, engine, tray, *, background, update_star
             for name in STARTUP_VARIABLES:
                 environment.pop(name, None)
             environment.update(startup_environment(activation))
-        result = run_window(instance, host, engine, tray, environment, update_startup=update_startup)
-        update_startup = None
+        result = run_window(instance, host, engine, tray, environment, confirm_startup=confirm_startup)
+        confirm_startup = None
         if result != 0 or engine.poll() is not None:
             return result
         closed.touch()
@@ -257,13 +265,13 @@ def confirm_update_startup(folder, tray):
     return True
 
 
-def run_window(instance, host, engine, tray, environment, *, update_startup=None):
+def run_window(instance, host, engine, tray, environment, *, confirm_startup=None):
     if sys.platform == "win32":
         # The default WebView2 profile follows the versioned executable path.
         # Keep workspace drafts and preferences with this library across updates.
         environment = environment.copy()
         environment.setdefault("WEBVIEW2_USER_DATA_FOLDER", str(library_path() / ".webview2"))
-    startup_deadline = time.monotonic() + WINDOW_STARTUP_SECONDS if update_startup is not None else None
+    startup_deadline = time.monotonic() + WINDOW_STARTUP_SECONDS if confirm_startup is not None else None
     with subprocess.Popen([host], stdin=subprocess.PIPE, bufsize=0, env=environment) as window:
         try:
             with suppress(OSError):
@@ -276,9 +284,9 @@ def run_window(instance, host, engine, tray, environment, *, update_startup=None
                 forwarding = False
             pending = b""
             while engine.poll() is None:
-                if update_startup is not None and window.poll() is None:
-                    if confirm_update_startup(update_startup, tray):
-                        update_startup = None
+                if confirm_startup is not None and window.poll() is None:
+                    if confirm_startup():
+                        confirm_startup = None
                     elif time.monotonic() >= startup_deadline:
                         return 1
                 if forwarding and not pending and (activation := take_open(instance, tray, window_available=True)) is not None:
@@ -290,10 +298,10 @@ def run_window(instance, host, engine, tray, environment, *, update_startup=None
                     result = window.wait(timeout=0.2)
                 except subprocess.TimeoutExpired:
                     continue
-                if result == 0 and update_startup is not None and not confirm_update_startup(update_startup, tray):
+                if result == 0 and confirm_startup is not None and not confirm_startup():
                     return 1
                 return result
-            return 1 if update_startup is not None else engine.returncode
+            return 1 if confirm_startup is not None else engine.returncode
         finally:
             with suppress(OSError):
                 (tray / "window-pid").unlink(missing_ok=True)

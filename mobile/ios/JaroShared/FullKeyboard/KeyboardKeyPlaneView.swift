@@ -625,7 +625,7 @@ final class KeyboardKeyPlaneView: UIView {
         typingLog?.touch(.moved, id: id, sample: sample, key: current, under: engine.layout.hitTest(sample.point))
         if current?.kind != previousKey {
             cancelAccentTimer(for: id)
-            if case .character = current?.kind {
+            if !engine.layout.isNumberPad, case .character = current?.kind {
                 armAccentTimer(for: id)
             }
         }

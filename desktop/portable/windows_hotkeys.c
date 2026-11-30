@@ -371,11 +371,15 @@ static bool picker_keyboard(DWORD key, bool down) {
     return true;
 }
 
-static LRESULT CALLBACK keyboard_hook(int code, WPARAM event, LPARAM payload) {
-    if (code != HC_ACTION) return CallNextHookEx(NULL, code, event, payload);
+static void note_hook_event(void) {
     last_hook_event = GetTickCount();
     last_rearm = 0;
     rearm_delay = HOOK_SILENCE_MS;
+}
+
+static LRESULT CALLBACK keyboard_hook(int code, WPARAM event, LPARAM payload) {
+    if (code != HC_ACTION) return CallNextHookEx(NULL, code, event, payload);
+    note_hook_event();
     const KBDLLHOOKSTRUCT *key = (const KBDLLHOOKSTRUCT *)payload;
     bool down = event == WM_KEYDOWN || event == WM_SYSKEYDOWN;
     if (key->vkCode == VK_ESCAPE && !(key->flags & LLKHF_INJECTED)
@@ -492,7 +496,7 @@ static bool record_mouse_button(WORD key, bool down, POINT point) {
 
 static LRESULT CALLBACK mouse_hook(int code, WPARAM event, LPARAM payload) {
     if (code == HC_ACTION) {
-        last_hook_event = GetTickCount();
+        note_hook_event();
         const MSLLHOOKSTRUCT *mouse = (const MSLLHOOKSTRUCT *)payload;
         WORD key = mouse_button(event, mouse->mouseData);
         bool down = event == WM_LBUTTONDOWN || event == WM_RBUTTONDOWN

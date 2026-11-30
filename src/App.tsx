@@ -373,6 +373,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
   }, [])
 
   const recording = phase === "recording"
+  const navigationBusy = phase !== "idle" || dictating || screenBusy || choosingFile
   const busy = phase === "starting" || phase === "transcribing"
   const desktopIdle = phase === "idle" && !restoring && !choosingFile && !dictating
   const desktopReady = status === "ready" && desktopIdle
@@ -594,7 +595,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
 
   const restore = useEffectEvent(async () => {
     restoreRequest.current?.abort()
-    if (phase !== "idle") { pendingNavigation.current = true; return }
+    if (navigationBusy) { pendingNavigation.current = true; return }
     pendingNavigation.current = false
     const route = readSessionRoute()
     if (!route.id || route.invalid) {
@@ -638,8 +639,8 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     return () => { restoreRequest.current?.abort(); window.removeEventListener("popstate", navigate) }
   }, [])
   useEffect(() => {
-    if (phase === "idle" && pendingNavigation.current) void restore()
-  }, [phase])
+    if (!navigationBusy && pendingNavigation.current) void restore()
+  }, [navigationBusy])
 
   const selectedId = current?.saved?.id
   useEffect(() => {
@@ -1209,7 +1210,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         meetings: meetingControls ? <PortableMeetingSettings controls={meetingControls} calls={calls} /> : undefined,
         annotate: hasDesktopAnnotationSettings ? <DesktopAnnotationSettings busy={updateBusy} /> : undefined,
       } : undefined}
-      busy={phase !== "idle" || restoring || dictating || screenBusy} currentId={current?.id}
+      busy={navigationBusy || restoring} importing={choosingFile} currentId={current?.id}
       onSaveNotesBeforeArchive={() => liveNotesFlush.current?.() ?? Promise.resolve(true)}
       onHome={newSession} onSelect={openSaved} onDelete={id => {
         discardSessionDrafts(id)
@@ -1241,7 +1242,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
           {hasPortableScreenRecording && <PortableScreenRecording disabled={!canRecord} hiddenWhenIdle={viewingSession} onBusy={setScreenBusy}
             languageCodes={selectedLanguages.map(language => language.code)} onSave={openAcceptedSession} />}
           <ActionTooltip label={t("New session")}>
-            <Button size="sm" variant="ghost" disabled={phase !== "idle" || restoring || dictating || screenBusy} onClick={newSession} aria-label={t("New session")}><Plus /><span>{t("New session")}</span></Button>
+            <Button size="sm" variant="ghost" disabled={navigationBusy || restoring} onClick={newSession} aria-label={t("New session")}><Plus /><span>{t("New session")}</span></Button>
           </ActionTooltip>
           <QuitButton recording={recording || phase === "starting" || dictating || screenBusy || !!detectedRecording} recoverable={hasPortableAudio}
             onBeforeQuit={() => liveNotesFlush.current?.() ?? Promise.resolve()} onQuit={onQuit} />

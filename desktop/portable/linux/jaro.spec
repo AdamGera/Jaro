@@ -18,7 +18,7 @@ Requires: libgcc, libstdc++, libgomp, libX11, libXext, libwayland-client, libxkb
 Requires: pulseaudio-libs, /usr/bin/pactl, /usr/bin/ffmpeg, /usr/bin/ffprobe
 Requires: gstreamer1, gstreamer1-plugin-libav, gstreamer1-plugin-openh264, gstreamer1-plugins-base
 Requires: gstreamer1-plugins-good, gstreamer1-plugins-bad-free, pipewire-gstreamer
-Requires: ca-certificates, /usr/bin/curl, /usr/bin/openssl, /usr/bin/xclip, /usr/bin/wl-copy
+Requires: ca-certificates, /usr/bin/curl, /usr/bin/openssl, /usr/bin/xclip, /usr/bin/wl-copy, /usr/bin/flock
 Requires(pre): /usr/bin/flock
 Requires(preun): /usr/bin/flock
 Recommends: xdg-desktop-portal, at-spi2-core, pipewire, wtype

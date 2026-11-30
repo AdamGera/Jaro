@@ -27,6 +27,7 @@ internal interface KeyboardSurface {
     fun showPage(page: KeyboardPage)
     /** The visible strip slots, left to right. */
     fun suggestions(slots: List<Suggestion?>)
+    fun typingStarted() {}
     /** Offer Undo dictation, or stop offering it. */
     fun undoDictation(shown: Boolean)
     /** The strip's tools changed (Labs › Keyboard › Keyboard tools): Undo follows the last autocorrection. */
@@ -96,6 +97,7 @@ internal class KeyboardEngine(
     private var ordinaryField = false
     private val literalLayout get() = !layoutLanguage().hasModel
     private var showedSwipeNotice = false
+    private var previousLayout: String? = null
     // A field that asks not to be learned from (IME_FLAG_NO_PERSONALIZED_LEARNING): suggestions stay, but
     // nothing typed there is remembered (an undone correction, an emoji pick).
     var learnsTyping = true
@@ -152,6 +154,7 @@ internal class KeyboardEngine(
         ordinaryField = field.ordinary
         learnsTyping = field.learns
         showedSwipeNotice = false
+        previousLayout = null
         resetTyping(); word = null; clearSpaces(); forgetSwipe()
         pad = Pad.of(attribute.inputType)
         symbols = pad != null
@@ -289,10 +292,16 @@ internal class KeyboardEngine(
     private fun forgetSwipe() { swiped = null; takenBack = null }
     private fun cancelChip() { pendingChip?.let(main::removeCallbacks); pendingChip = null }
     fun configureTyping(keepWord: Boolean = false) {
+        val layout = layoutLanguage().layoutCode
+        if (layout != previousLayout) {
+            previousLayout = layout
+            showedSwipeNotice = false
+            surface?.typingStarted()
+        }
         val typing = typingLanguage()
         // No model of its own: English's word list still gives the keys their geometry and your personal
         // dictionary, marked as a stand-in so none of English's words reach the strip or autocorrect.
-        val language = typing ?: layoutLanguage().layoutCode
+        val language = typing ?: layout
         val standIn = typing == null
         val active = word
         if (ordinaryField && keepWord && active != null && active.standIn == standIn && active.decoder.model.language == language &&
@@ -506,6 +515,7 @@ internal class KeyboardEngine(
     /** The space bar, tapped at [point] in [grid]'s coordinates (null off the letters page). */
     fun space(point: KeyPoint? = null, grid: KeyGrid? = null) {
         if (!target.connected) return
+        surface?.typingStarted()
         edited()
         val now = clock()
         val b = before()
@@ -530,7 +540,7 @@ internal class KeyboardEngine(
         val afterSwipe = swipeAnchor != null && swipeAnchor == b
         clearSpaces()
         val w = word
-        if (w != null && !symbols && canEndWord() && !afterSwipe) {
+        if (w != null && pad == null && canEndWord() && !afterSwipe) {
             val old = w.token; val lang = w.decoder.model.language
             // Your text replacements first, whatever autocorrect is set to; they never offer an undo.
             val swap = w.textReplacement(b)
@@ -580,6 +590,7 @@ internal class KeyboardEngine(
 
     fun type(value: String) {
         if (!target.connected) return
+        surface?.typingStarted()
         if (value.singleOrNull() == SmartQuotes.CLOSING_DOUBLE && closeQuote(SmartQuotes.CLOSING_DOUBLE)) return
         edited()
         if (value == " ") { space(); return }

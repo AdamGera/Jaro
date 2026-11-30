@@ -165,8 +165,8 @@ function AnnotationStorage({ native, busy }: { native: DesktopBridge; busy: bool
       const response = await fetch(retentionEndpoint, {
         method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next),
       })
-      const result = await response.json()
-      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "Could not save annotation retention.")
+      const result = await response.json().catch(() => null)
+      if (!response.ok || result == null) throw new Error(typeof result?.detail === "string" ? result.detail : "Could not save annotation retention.")
       setPolicy(result)
       setChoice(undefined)
       window.dispatchEvent(new Event("jard-annotation-retention"))
@@ -248,8 +248,8 @@ export function AnnotationFolder({ native, busy }: { native?: DesktopBridge; bus
     const response = await fetch("/api/portable/annotation-storage", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action }),
     })
-    const value = await response.json()
-    if (!response.ok) throw new Error(typeof value.detail === "string" ? value.detail : "Could not access the Annotations folder.")
+    const value = await response.json().catch(() => null)
+    if (!response.ok || value == null) throw new Error(typeof value?.detail === "string" ? value.detail : "Could not access the Annotations folder.")
     return value
   }, [native])
   useEffect(() => {

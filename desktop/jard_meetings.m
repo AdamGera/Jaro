@@ -466,7 +466,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
 - (void)observeCalls:(NSArray<JardCall *> *)observations now:(NSTimeInterval)now date:(NSDate *)date {
     if (self.managed) return;
     if ([self watchesRequestedCall]) {
-        if (self.pendingRequestedCall) {
+        if (self.pendingRequestedCall && observations) {
             self.pendingRequestedCall = NO;
             JardCall *onlyNative = nil;
             for (JardCall *call in observations) {
@@ -1918,8 +1918,8 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
             attributes:@{NSFontAttributeName: self.completionBody.font} context:nil];
         bodyHeight = MIN(52, ceil(NSHeight(bounds)) + 6);
     }
-    CGFloat resultHeight = recordingHeaderHeight + recordingRowHeight + 9;
-    if (ready) resultHeight += 3 * recordingRowHeight + bodyHeight;
+    CGFloat actionsHeight = MAX(1, self.recordingActions.count) * recordingRowHeight;
+    CGFloat resultHeight = recordingHeaderHeight + 9 + (ready ? actionsHeight + bodyHeight : recordingRowHeight);
     CGFloat height = resultHeight;
     if (!ready) {
         CGFloat ease = transition * transition * (3 - 2 * transition);
@@ -1947,7 +1947,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     self.recordingResultTitle.frame = NSMakeRect(16, stopY, bodyWidth, recordingRowHeight);
     self.recordingResultTitle.alphaValue = ready ? 1 : MAX(0, MIN(1, (transition - .46) / .54));
     self.recordingResultTitle.hidden = !ready && transition <= .46;
-    self.completionBody.frame = NSMakeRect(16, top ? 7 : recordingHeaderHeight + 4 * recordingRowHeight + 2, bodyWidth, bodyHeight);
+    self.completionBody.frame = NSMakeRect(16, top ? 8 : recordingHeaderHeight + actionsHeight + 2, bodyWidth, bodyHeight);
     self.completionBody.hidden = !ready;
     CGFloat outgoing = ready ? 0 : MAX(0, 1 - transition / .40);
     for (NSUInteger index = 0; index < self.recordingActions.count; index++) {

@@ -213,7 +213,9 @@ static LRESULT CALLBACK panel(HWND window, UINT message, WPARAM w, LPARAM l) {
             show_audio_notice(window, (unsigned int)(w - '0'));
         } else if (meeting_live() && w >= LEVEL_FIRST && w <= LEVEL_LAST) {
             audio_level = (int)w - LEVEL_FIRST;
-            RECT change = {scale(CARD_WIDTH - 75), scale(41), scale(CARD_WIDTH - 15), scale(45)};
+            RECT client;
+            GetClientRect(window, &client);
+            RECT change = {client.right - scale(75), scale(41), client.right - scale(15), scale(45)};
             InvalidateRect(window, &change, FALSE);
         } else if ((mode == FINISHED || meeting_live()) && (w == 'c' || w == 'C' || w == 'p' || w == 'P')) {
             HWND button = GetDlgItem(window, w == 'p' || w == 'P' ? 3 : 2);

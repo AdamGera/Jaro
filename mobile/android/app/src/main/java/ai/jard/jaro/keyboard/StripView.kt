@@ -262,8 +262,13 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
     fun suggestions(shown: List<Suggestion?>) {
         // Typing or swiping started: the suggestions (a swipe's word so far) matter more than the notice, which comes
         // back in the next field.
-        typingInStrip = shown.any { it?.kind == Suggestion.Kind.Typed }
-        if (typingInStrip || ime.engine.swiping) notice = null
+        typingInStrip = shown.any {
+            it?.kind == Suggestion.Kind.Typed || it?.kind == Suggestion.Kind.Fix || it?.kind == Suggestion.Kind.Word
+        }
+        if (typingInStrip || ime.engine.swiping) {
+            notice = null
+            noting = false
+        }
         offered = Array(Suggestion.SLOTS) { shown[it]?.text }
         var chip = -1
         for (i in 0..2) {
@@ -312,11 +317,19 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
     }
     /** Undo dictation shows in the slots' place, or goes. */
     fun undo(shown: Boolean) { undoing = shown; update() }
+    fun typingStarted() {
+        if (!noting && notice == null) return
+        noting = false
+        notice = null
+        update()
+    }
+
     val shownNotice get() = notice
     /** Shows [notice] (or none) in the hint's place until typing starts, a tap or its ✕. */
     fun notice(notice: StripNotice?) {
         if (notice != null && (ime.engine.swiping || typingInStrip)) return
         this.notice = notice
+        if (notice != null) noting = false
         noticeText.text = notice?.text; noticeText.contentDescription = notice?.text
         noticeClose.contentDescription = notice?.dismissLabel
         update()

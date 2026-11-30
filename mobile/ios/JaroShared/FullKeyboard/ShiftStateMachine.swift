@@ -211,10 +211,10 @@ nonisolated struct KeyboardFieldRouting: Equatable, Sendable {
         case .URL?: Self(field: .url)
         case .emailAddress?: Self(field: .email)
         case .webSearch?: Self(field: .webSearch)
-        case .numberPad?, .asciiCapableNumberPad?, .phonePad?, .namePhonePad?:
+        case .numberPad?, .asciiCapableNumberPad?:
             Self(field: .numberPad, initialLayer: .numbers)
         case .decimalPad?: Self(field: .decimalPad, initialLayer: .numbers)
-        case .numbersAndPunctuation?: Self(field: .text, initialLayer: .numbers)
+        case .numbersAndPunctuation?, .phonePad?: Self(field: .text, initialLayer: .numbers)
         default: Self(field: .text)
         }
     }

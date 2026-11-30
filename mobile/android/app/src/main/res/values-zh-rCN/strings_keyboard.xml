@@ -9,7 +9,7 @@
     <string name="keyboard_note_model">语音模型不可用</string>
     <string name="keyboard_note_swipe">%1$s不支持滑行输入</string>
     <string name="keyboard_note_dismiss">关闭</string>
-    <string name="keyboard_note_learned_word">撤消添加“%1$s”</string>
+    <string name="keyboard_note_learned_word">撤销添加“%1$s”</string>
     <string name="keyboard_keep_learned_word">保留此词</string>
     <string name="keyboard_note_minute">已录满 1 分钟，录音停止</string>
     <string name="keyboard_cancel_dictation">取消听写</string>

@@ -274,6 +274,8 @@ class WaylandPaste(DesktopPortal):
                         payload = await read_clipboard(fd, remaining)
                     finally:
                         os.close(fd)
+            except CaptureError:
+                raise
             except TRANSFER_ERRORS:
                 continue
             # Some portals close a failed conversion's pipe without writing anything.

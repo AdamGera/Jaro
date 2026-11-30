@@ -229,8 +229,8 @@ async function sendAudio(
     throw new Error("Jaro disconnected. Reopen Jaro and try again.")
   })
   if (!response.ok) {
-    const result = await response.json()
-    throw new Error(result.detail ?? "Transcription failed.")
+    const result = await response.json().catch(() => null)
+    throw new Error(typeof result?.detail === "string" ? result.detail : "Transcription failed.")
   }
   return response
 }

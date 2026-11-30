@@ -345,6 +345,7 @@ struct KeyboardParakeetStatus: View {
     /// In a box of its own (Settings); Home's card draws the box around it instead.
     var framed = true
     var multilingual = false
+    @State private var retryRequested = false
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 2)) { context in
@@ -354,9 +355,13 @@ struct KeyboardParakeetStatus: View {
             let active = plan.modelChoice?.model.isMultilingual == multilingual
             let matchingReport = active && report?.multilingual == multilingual ? report : nil
             let hold = multilingual ? nil : download.hold
-            if let line = multilingual
+            let waitingForRetry = retryRequested && settings.retryModel == multilingual
+            let status = multilingual
                 ? Self.multilingualLine(plan: plan, keyboardState: matchingReport, now: context.date)
-                : Self.line(state: download.state, isDownloaded: download.isDownloaded, hold: hold, keyboardState: matchingReport, now: context.date) {
+                : Self.line(state: download.state, isDownloaded: download.isDownloaded, hold: hold, keyboardState: matchingReport, now: context.date)
+            if let line = waitingForRetry
+                ? String(localized: "Downloaded. The keyboard gets it ready the next time it opens.")
+                : status {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(line)
                         .font(.system(size: 13))
@@ -373,8 +378,11 @@ struct KeyboardParakeetStatus: View {
                             .foregroundStyle(JaroTheme.textBase)
                             .buttonStyle(MultilingualStatusButtonStyle())
                             .accessibilityIdentifier("keyboard-parakeet-try-again")
-                    } else if matchingReport?.state == .unavailable, matchingReport?.reason == .loadFailed {
-                        Button("Try again") { settings.requestRetry(multilingual: multilingual) }
+                    } else if !waitingForRetry, matchingReport?.state == .unavailable, matchingReport?.reason == .loadFailed {
+                        Button("Try again") {
+                            settings.requestRetry(multilingual: multilingual)
+                            retryRequested = true
+                        }
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(JaroTheme.textBase)
                             .buttonStyle(MultilingualStatusButtonStyle())

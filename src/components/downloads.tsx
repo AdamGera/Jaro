@@ -115,8 +115,8 @@ export function Downloads({ item, compact = false, onAudioRemoved }: {
     setExportError("")
     try {
       const response = await fetch(`/api/sessions/${sessionId}/audio`, { method: "DELETE" })
-      const result = await response.json()
-      if (!response.ok) throw new Error(result.detail || "Could not remove the meeting audio.")
+      const result = await response.json().catch(() => null)
+      if (!response.ok || result == null) throw new Error(typeof result?.detail === "string" ? result.detail : "Could not remove the meeting audio.")
       onAudioRemoved?.(sessionId, result.audioRemovedAt)
       setConfirm(false)
     } catch (error) {

@@ -90,8 +90,8 @@ const linuxShortcutModes = {
 
 async function request<T = DictationStatus>(path = "", options?: RequestInit): Promise<T> {
   const response = await fetch(endpoint + path, { cache: "no-store", ...options })
-  const result = await response.json()
-  if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "Could not access system dictation.")
+  const result = await response.json().catch(() => null)
+  if (!response.ok || result == null) throw new Error(typeof result?.detail === "string" ? result.detail : "Could not access system dictation.")
   return result
 }
 
@@ -313,7 +313,6 @@ export function PortableShortcut({ shortcut, defaultShortcut, disabled, title = 
     if (!capture || capture.cancelled) return
     capture.cancelled = request(capture.path, { method: "DELETE", keepalive: true }).catch(() => {})
     capture.controller.abort()
-    setRecordingMouse(false)
   }, [])
   useEffect(() => cancelMouse, [cancelMouse])
   useEffect(() => {
@@ -356,7 +355,7 @@ export function PortableShortcut({ shortcut, defaultShortcut, disabled, title = 
   }
   return <SettingRow icon={Keyboard} title={t(title)} label={false}
     detail={draft !== undefined ? t(examples) : bindingError ? t(bindingError) : detail}>
-    {draft === undefined ? <Button ref={edit} type="button" size="sm" variant="outline" disabled={disabled} onClick={() => {
+    {draft === undefined ? <Button ref={edit} type="button" size="sm" variant="outline" disabled={disabled || recordingMouse} onClick={() => {
       setDraft(shortcut)
       requestAnimationFrame(() => { input.current?.focus(); input.current?.select() })
     }} aria-label={t(editLabel)}>{shortcut ? <kbd>{shortcut}</kbd> : t("Off")}</Button> :

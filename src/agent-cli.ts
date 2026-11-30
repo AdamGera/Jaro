@@ -7,10 +7,11 @@ const defaultCLI = "/Applications/Jaro.app/Contents/Helpers/jardctl"
 export const portableAgentSetup = document.documentElement.hasAttribute("data-jaro-portable-workspace")
 
 export function isWindowsPath(argument: string) {
-  return argument.includes("\\") || argument.toLowerCase().endsWith(".exe")
+  return /^[a-z]:[/\\]|^\\\\|^[^/\\]+\.exe$/i.test(argument)
 }
 
 export function quoteCLI(argument: string) {
+  if (/^[\w-]+(?:\.exe)?$/i.test(argument)) return argument
   if (isWindowsPath(argument)) {
     return "'" + argument.replaceAll("'", "''") + "'"
   }
@@ -18,7 +19,8 @@ export function quoteCLI(argument: string) {
 }
 
 export function cliCommand(cli: string) {
-  return (isWindowsPath(cli) ? "& " : "") + quoteCLI(cli)
+  const quoted = quoteCLI(cli)
+  return isWindowsPath(cli) && quoted !== cli ? "& " + quoted : quoted
 }
 
 export function useAgentCLI(native?: DesktopBridge) {

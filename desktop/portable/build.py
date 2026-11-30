@@ -104,7 +104,7 @@ def build(target, output):
                             "-o", output / "bin/jaro-audio-control.exe"], check=True)
         else:
             flags = linux_layer_shell_flags(output, Path(work))
-            subprocess.run([zig, "cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "linux/pen.c",
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "linux/pen.c",
                             *flags, "-lm", "-o", output / "bin/jaro-pen"], check=True)
             x11 = subprocess.check_output(["pkg-config", "--libs", "x11", "xext"], text=True).split()
             # Use the distro linker for the GTK overlay helpers' ELF layout.

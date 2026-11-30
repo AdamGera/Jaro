@@ -3,7 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from insights import excerpts, Insights, ObsoleteGeneration, note_identity, anchored_topics, markdown_summary, obj, STRING, validate_translation, validate_language, ground_quantities
 from local_qwen import LocalQwen, check_structure, source_messages
@@ -37,6 +37,19 @@ class InsightsTests(unittest.IsolatedAsyncioTestCase):
         with self.store.connection() as db:
             self.rows = passages(db, self.key)
             self.expected = note_identity(db, self.key)
+
+    async def test_audio_priority_reopens_the_gate_when_the_worker_exits(self):
+        model = LocalQwen()
+        self.addAsyncCleanup(model.close)
+        process = Mock(returncode=None)
+        process.send_signal.side_effect = [None, ProcessLookupError]
+        model.process = process
+        with patch("local_qwen.WINDOWS", False):
+            async with model.audio_priority():
+                self.assertFalse(model.available.is_set())
+        self.assertTrue(model.available.is_set())
+        self.assertEqual(model.audio_users, 0)
+        model.process = None
 
     async def test_both_overview_calls_receive_the_same_personal_notes_snapshot(self):
         with self.store.connection() as db:

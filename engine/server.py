@@ -528,7 +528,7 @@ async def setup_workspace_speech(app, *, repair=False, pause=None):
             state.model_setup.update(completed=completed, total=total)
 
     try:
-        await install_workspace_models(report, repair=repair, pause=pause)
+        ready = await install_workspace_models(report, repair=repair, pause=pause)
     except (AttributeError, KeyError, OSError, RuntimeError, ValueError):
         logger.exception("Could not install the desktop model set.")
         state.model_setup["phase"] = "download-error"
@@ -536,7 +536,7 @@ async def setup_workspace_speech(app, *, repair=False, pause=None):
     finally:
         state.model_setup_pause = None
         state.model_setup.pop("pausing", None)
-    if pause is not None and pause.is_set():
+    if not ready:
         state.model_setup["phase"] = "paused"
         return
     state.model_setup["phase"] = "starting"
@@ -1240,7 +1240,8 @@ async def start_model_setup(request: Request):
     setup = state.model_setup
     if setup and setup["phase"] in ("needed", "paused", "download-error", "load-error"):
         repair = setup["phase"] == "load-error" or setup.get("repair", False)
-        setup.update(phase="downloading", completed=0, repair=repair)
+        completed = setup.get("completed", 0) if setup["phase"] == "paused" else 0
+        setup.update(phase="downloading", completed=completed, repair=repair)
         state.model_setup_pause = pause = asyncio.Event()
         start_job(state, setup_workspace_speech(request.app, repair=repair, pause=pause))
     return {"modelSetup": setup}

@@ -169,7 +169,8 @@ class LocalQwen:
                 # Long ASR jobs benefit from reclaiming unified memory; a running chat keeps its slot.
                 await self.stop_process()
             elif not WINDOWS and self.process and self.process.returncode is None:
-                self.process.send_signal(signal.SIGSTOP)
+                with suppress(ProcessLookupError):
+                    self.process.send_signal(signal.SIGSTOP)
             yield
         finally:
             self.audio_users -= 1
@@ -178,7 +179,8 @@ class LocalQwen:
                 del self.audio_jobs[job]
             if not self.audio_users:
                 if not WINDOWS and self.process and self.process.returncode is None:
-                    self.process.send_signal(signal.SIGCONT)
+                    with suppress(ProcessLookupError):
+                        self.process.send_signal(signal.SIGCONT)
                 self.available.set()
 
     async def ready(self):
@@ -204,7 +206,8 @@ class LocalQwen:
                 self.process = await asyncio.create_subprocess_exec(
                     *command, "--host", self.socket, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if self.audio_users:
-                    self.process.send_signal(signal.SIGSTOP)
+                    with suppress(ProcessLookupError):
+                        self.process.send_signal(signal.SIGSTOP)
         # /props requires the worker's key. /health is public in llama.cpp.
         endpoint = "/props" if WINDOWS else "/health"
         for _ in range(500):
@@ -340,7 +343,11 @@ class LocalQwen:
                 if attempt:
                     raise RuntimeError("The local writing worker disconnected. Try again.") from error
                 self.context_size = context_size
-                await self.ready()
+                try:
+                    await self.ready()
+                except BaseException:
+                    await self.stop_process()
+                    raise
                 continue
             except ValueError as error:
                 if on_partial is not None:
@@ -376,14 +383,14 @@ class LocalQwen:
         proc, self.process = self.process, None
         self.healthy = False
         if proc and proc.returncode is None:
-            with suppress(ProcessLookupError):
+            with suppress(ProcessLookupError, *((PermissionError,) if WINDOWS else ())):
                 if not WINDOWS:
                     proc.send_signal(signal.SIGCONT)
                 proc.terminate()
             try:
                 await asyncio.wait_for(proc.wait(), 4)
             except TimeoutError:
-                with suppress(ProcessLookupError):
+                with suppress(ProcessLookupError, *((PermissionError,) if WINDOWS else ())):
                     proc.kill()
                 await proc.wait()
         if WINDOWS:

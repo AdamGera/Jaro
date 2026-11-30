@@ -51,7 +51,7 @@ def model_status(*, all_models=False):
 
 
 async def install_workspace_models(report, *, repair=False, pause=None):
-    await install_models(report, all_models=True, repair=repair, pause=pause)
+    return await install_models(report, all_models=True, repair=repair, pause=pause)
 
 
 async def install_models(report, *, all_models=False, repair=False, source=None, pause=None):
@@ -93,6 +93,7 @@ async def install_models(report, *, all_models=False, repair=False, source=None,
                     paused = pause is not None and pause.is_set()
         if await process.wait() or not (ready or paused):
             raise RuntimeError(failure or "Could not verify the installed models.")
+        return ready
     finally:
         if pause_task is not None:
             pause_task.cancel()
@@ -100,12 +101,12 @@ async def install_models(report, *, all_models=False, repair=False, source=None,
             process.stdin.close()
         if process.returncode is None:
             if pause_task is None:
-                with suppress(ProcessLookupError):
+                with suppress(ProcessLookupError, *((PermissionError,) if os.name == "nt" else ())):
                     process.terminate()
             try:
                 await asyncio.wait_for(process.communicate(), timeout=2)
             except TimeoutError:
-                with suppress(ProcessLookupError):
+                with suppress(ProcessLookupError, *((PermissionError,) if os.name == "nt" else ())):
                     process.kill()
                 await process.communicate()
 
@@ -138,7 +139,7 @@ def install_model(source=None, *, progress=False, all_models=False, repair=False
                     raise RuntimeError(failure or f"Could not install {label}. Retry to resume the download.")
             finally:
                 if process.poll() is None:
-                    with suppress(ProcessLookupError):
+                    with suppress(ProcessLookupError, *((PermissionError,) if os.name == "nt" else ())):
                         if os.name == "nt":
                             process.terminate()
                         else:
@@ -146,7 +147,7 @@ def install_model(source=None, *, progress=False, all_models=False, repair=False
                     try:
                         process.wait(timeout=3)
                     except subprocess.TimeoutExpired:
-                        with suppress(ProcessLookupError):
+                        with suppress(ProcessLookupError, *((PermissionError,) if os.name == "nt" else ())):
                             if os.name == "nt":
                                 process.kill()
                             else:

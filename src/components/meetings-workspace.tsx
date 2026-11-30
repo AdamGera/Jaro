@@ -167,7 +167,7 @@ export function MeetingsWorkspace({ native, options, portable, calls, busy, curr
           const settled = isSettledMeeting(row)
           const status = row.finalizationPending ? "processing" : row.status
           return <li key={row.id} className="meeting-workspace-row" data-current={currentId === row.id}>
-            <button className="meeting-workspace-open" type="button" disabled={busy}
+            <button className="meeting-workspace-open" type="button" disabled={busy || importing}
               onClick={() => onOpen(row.id)}>
               <strong dir="auto">{row.name}</strong>
               <small>
@@ -180,11 +180,11 @@ export function MeetingsWorkspace({ native, options, portable, calls, busy, curr
                 <span className="meeting-workspace-interruption" dir="auto">{t(row.interruption)}</span>}
             </button>
             <time dateTime={meetingStart(row)}>{timeFormat.format(new Date(meetingStart(row)))}</time>
-            <Button size="icon-sm" variant="ghost" disabled={!settled || busy || !!copying} onClick={() => void copyTranscript(row)}
+            <Button size="icon-sm" variant="ghost" disabled={!settled || busy || importing || !!copying} onClick={() => void copyTranscript(row)}
               aria-label={copied === row.id ? t("Copied") : t("Copy transcript")} title={t("Copy transcript")}>
               {copied === row.id ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
             </Button>
-            <Button size="icon-sm" variant="ghost" disabled={!settled || busy} onClick={event => onTrash(row, event.currentTarget)}
+            <Button size="icon-sm" variant="ghost" disabled={!settled || busy || importing} onClick={event => onTrash(row, event.currentTarget)}
               aria-label={t("Move meeting to Trash")} title={t("Move to Trash")}><Trash2 aria-hidden="true" /></Button>
           </li>
         })}</ul>

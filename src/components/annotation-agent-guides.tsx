@@ -14,8 +14,8 @@ async function requestGuide(native: DesktopBridge | undefined, command: Annotati
   const response = await fetch("/api/portable/annotation-agent-skill", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(command),
   })
-  const value = await response.json()
-  if (!response.ok) throw new Error(typeof value.detail === "string" ? value.detail : loadFailure)
+  const value = await response.json().catch(() => null)
+  if (!response.ok || value == null) throw new Error(typeof value?.detail === "string" ? value.detail : loadFailure)
   return value
 }
 

@@ -560,9 +560,9 @@ static guint32 notify_card(GDBusConnection *connection, const char *name, guint3
     }
     const char *title = options() ? name : summary();
     char *body = meeting_finished() ? g_markup_printf_escaped("%s · %d:%02d", name, seconds / 60, seconds % 60) :
-        ending ? g_strdup_printf("%s · Stops in %d seconds", name, seconds) :
+        ending ? g_markup_printf_escaped("%s · Stops in %d seconds", name, seconds) :
         meeting_live() && missing_audio ? g_markup_printf_escaped("%s\n%s", name, audio_warning()) :
-        meeting_live() ? g_markup_escape_text(name, -1) : g_strdup(options() ? summary() : name);
+        g_markup_escape_text(options() ? summary() : name, -1);
     int timeout = meeting_finished() ? finished_seconds * 1000 : offer || ending ? seconds * 1000 : options() ? 0 : -1;
     GVariant *reply = g_dbus_connection_call_sync(connection, bus, path, bus, "Notify",
         g_variant_new("(susssasa{sv}i)", "Jaro", replace, "local.jardaudio.desktop", title, body,

@@ -106,11 +106,12 @@ def helper_path():
 
 
 async def stop_process(process):
-    process.stdin.close()
+    if process.stdin is not None:
+        process.stdin.close()
     try:
         await asyncio.wait_for(process.wait(), 2)
     except TimeoutError:
-        with suppress(ProcessLookupError):
+        with suppress(ProcessLookupError, PermissionError):
             process.kill()
         await process.wait()
 
@@ -797,6 +798,13 @@ class WindowsDictation(PortableDictation):
                     stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
+
+                asyncio.create_task(self.reap_paste_notice(self.paste_notice))
+
+    async def reap_paste_notice(self, notice):
+        await notice.wait()
+        if self.paste_notice is notice:
+            self.paste_notice = None
 
     async def close_paste_notice(self):
         notice, self.paste_notice = self.paste_notice, None

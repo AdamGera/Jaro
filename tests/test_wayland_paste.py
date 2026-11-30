@@ -674,6 +674,16 @@ class WaylandPasteTests(unittest.IsolatedAsyncioTestCase):
         for mime, data in readable.items():
             self.assertEqual(await self.desktop.read_owned(mime), data)
 
+    async def test_oversized_portal_format_keeps_every_clipboard_representation(self):
+        original = self.desktop.original
+        await self.paste.approve()
+        with patch("wayland_paste.CLIPBOARD_LIMIT", 64):
+            result = await self.paste.paste("Dictated text", False, lambda: True)
+        self.assertIn("Copy last", result)
+        self.assertEqual(self.desktop.selection, original)
+        self.assertEqual(self.desktop.owners, [])
+        self.assertEqual(self.desktop.key_events, [])
+
     async def test_unreadable_portal_selection_is_not_an_empty_clipboard(self):
         self.desktop.selection = {"image/jxl": None, "image/heic": b""}
         await self.paste.approve()

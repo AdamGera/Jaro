@@ -209,5 +209,7 @@ final class ShiftStateMachineTests: XCTestCase {
         XCTAssertEqual(KeyboardFieldRouting.route(for: .numberPad), .init(field: .numberPad, initialLayer: .numbers))
         XCTAssertEqual(KeyboardFieldRouting.route(for: .asciiCapableNumberPad), .init(field: .numberPad, initialLayer: .numbers))
         XCTAssertEqual(KeyboardFieldRouting.route(for: .decimalPad), .init(field: .decimalPad, initialLayer: .numbers))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .namePhonePad), .init(field: .text))
+        XCTAssertEqual(KeyboardFieldRouting.route(for: .phonePad), .init(field: .text, initialLayer: .numbers))
     }
 }

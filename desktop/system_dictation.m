@@ -1394,7 +1394,7 @@ static BOOL JardPrivateHistoryFile(NSURL *url) {
 
 - (BOOL)quietAtLogin {
     return self.keepsRunning && [self.settings[@"onboarding"] isEqual:@"done"] &&
-        [microphoneStatus() isEqual:@"granted"] && accessibilityAllowed() && !self.listenerStartFailed;
+        [microphoneStatus() isEqual:@"granted"] && JardDictationAccessReady() && !self.listenerStartFailed;
 }
 
 - (BOOL)hasActivity {

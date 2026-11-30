@@ -53,6 +53,7 @@ internal class KeyboardView(context: Context, private val ime: JaroKeyboard) : L
         if (accessibilityPaneTitle != title) accessibilityPaneTitle = title
     }
     override fun suggestions(slots: List<Suggestion?>) = strip.suggestions(slots)
+    override fun typingStarted() = strip.typingStarted()
     fun addInlineSuggestion(chip: View, position: Int, pinned: Boolean) = strip.addInlineSuggestion(chip, position, pinned)
     fun clearInlineSuggestions() = strip.clearInlineSuggestions()
     fun notice(notice: StripNotice?) = strip.notice(notice)

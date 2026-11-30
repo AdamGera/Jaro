@@ -49,7 +49,7 @@ function __jardctl_complete
     set -l prefix (commandline -ct)
     command $words[1] completions "--query=$prefix" $words[2..-1]
 end
-complete -c jardctl -a '(__jardctl_complete)'
+complete -c jardctl -f -a '(__jardctl_complete)'
 """,
     "elvish": """\
 set edit:completion:arg-completer[jardctl] = {|_ @args|

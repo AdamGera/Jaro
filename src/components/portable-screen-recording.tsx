@@ -203,8 +203,8 @@ function OpenCodeWslSetting({ disabled }: { disabled: boolean }) {
     try {
       const response = await fetch(wslPreference, { method: "PUT", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled: next }) })
-      const value = await response.json() as { enabled: boolean; detail?: string }
-      if (!response.ok) throw new Error(value.detail || "Could not save the OpenCode in WSL setting.")
+      const value = await response.json().catch(() => null) as { enabled: boolean; detail?: string } | null
+      if (!response.ok || value == null) throw new Error(typeof value?.detail === "string" ? value.detail : "Could not save the OpenCode in WSL setting.")
       setEnabled(value.enabled)
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not save the OpenCode in WSL setting.")

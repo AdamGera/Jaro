@@ -108,8 +108,8 @@ function AnnotationPanel({ id, annotation, movie, movieName, videoExpired, unava
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ kind: packageExport ? "package" : "video", span: kind === "annotation-clip" ? clip : null }),
         })
-        const value = await response.json()
-        if (!response.ok) throw new Error(typeof value.detail === "string" ? value.detail : t("Could not export the annotation."))
+        const value = await response.json().catch(() => null)
+        if (!response.ok || value == null) throw new Error(typeof value?.detail === "string" ? value?.detail : t("Could not export the annotation."))
         if (value.saved) setShareStatus(t(packageExport ? "Saved annotation package." : kind === "annotation-clip" ? "Saved video clip." : "Saved video."))
       }
     }
@@ -275,8 +275,8 @@ function useMeetingBrief(id?: string, initial?: MeetingBrief | null) {
     setWrite({ id })
     try {
       const response = await fetch("/api/sessions/" + id + "/meeting-brief", { method: "POST", signal: abort.signal })
-      const value = await response.json()
-      if (!response.ok) throw new Error(typeof value.detail === "string" ? value.detail : "Could not queue the meeting summary.")
+      const value = await response.json().catch(() => null)
+      if (!response.ok || value == null) throw new Error(typeof value?.detail === "string" ? value?.detail : "Could not queue the meeting summary.")
       if (!abort.signal.aborted) {
         setLoaded({ id, brief: value })
         setWrite(undefined)
@@ -326,11 +326,16 @@ function CopyMeetingText({ text, kind, iconOnly = false, onError }: {
 function CopyChapter({ transcript, topic, nextStart }: { transcript: Transcript; topic: Topic; nextStart: number }) {
   const { t } = useInterfaceLanguage()
   const [outcome, setOutcome] = useState<"copied" | "error">()
+  const reset = useRef<number>(undefined)
+  useEffect(() => () => window.clearTimeout(reset.current), [])
   async function copy() {
     try {
       await navigator.clipboard.writeText(chapterForClipboard(transcript, topic, nextStart))
       setOutcome("copied")
+      window.clearTimeout(reset.current)
+      reset.current = window.setTimeout(() => setOutcome(undefined), 2000)
     } catch {
+      window.clearTimeout(reset.current)
       setOutcome("error")
     }
   }
@@ -367,8 +372,8 @@ function MeetingTitle({ id, title, onRenamed }: { id: string; title: string; onR
       const response = await fetch(`/api/sessions/${id}/meeting-title`, {
         method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ title }),
       })
-      const result = await response.json()
-      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "Could not rename the meeting.")
+      const result = await response.json().catch(() => null)
+      if (!response.ok || result == null) throw new Error(typeof result?.detail === "string" ? result?.detail : "Could not rename the meeting.")
       onRenamed(id, result.title, result.export)
       close()
     } catch (cause) {

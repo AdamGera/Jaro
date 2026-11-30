@@ -115,6 +115,7 @@ static gboolean receive(GIOChannel *pipe, GIOCondition event, gpointer data) {
     if (event & G_IO_IN) {
         char buffer[256];
         ssize_t bytes = read(STDIN_FILENO, buffer, sizeof(buffer));
+        if (bytes < 0 && (errno == EINTR || errno == EAGAIN)) return G_SOURCE_CONTINUE;
         if (bytes > 0) {
             if (meter_read(&meter, buffer, (unsigned int)bytes) && meter.processing != announced_stage) {
                 GtkWidget *status = GTK_WIDGET(data);

@@ -352,7 +352,8 @@ def stop_installation(_signum, _frame):
 
 def pause_on_parent_close(pause):
     # Read the pipe without holding Python's buffered stdin lock at exit.
-    os.read(sys.stdin.fileno(), 1)
+    with suppress(OSError):
+        os.read(sys.stdin.fileno(), 1)
     pause.set()
 
 
@@ -382,7 +383,8 @@ if __name__ == "__main__":
                 Thread(target=pause_on_parent_close, args=(pause,), daemon=True).start()
             install(args.source, args.speech_only, args.portable, repair=args.repair, pause=pause)
     except InstallationPaused:
-        emit(event="paused")
+        with suppress(BrokenPipeError):
+            emit(event="paused")
     except (OSError, ValueError, RuntimeError, tarfile.TarError, zipfile.BadZipFile) as error:
         emit(event="error", message=str(error))
         sys.exit(1)

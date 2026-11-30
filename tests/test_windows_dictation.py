@@ -13,7 +13,7 @@ from portable_dictation import OutputContext
 from windows_dictation import (
     COPY_LAST, ELEVATED_COPY_LAST, FOCUS_REQUEST, MOUSE_RECORD_REQUEST, NO_FOREGROUND, PASTE_CONTINUATION_CHANGED, PASTE_COPIED, PASTE_COPIED_MESSAGE, PASTE_REQUEST,
     PASTE_TARGET_ELEVATED, PICKER_HEADER,
-    WindowsDictation, join_dictation, windows_shortcut_parts,
+    WindowsDictation, join_dictation, stop_process, windows_shortcut_parts,
 )
 
 
@@ -26,6 +26,13 @@ class WindowsDictationTests(unittest.IsolatedAsyncioTestCase):
         self.dictation = WindowsDictation(SimpleNamespace(draining=False), AsyncMock(), history)
         self.dictation.schedule = Mock()
         self.dictation.cancel_capture = AsyncMock()
+
+    async def test_stop_notice_reaps_child_without_stdin_when_kill_races_exit(self):
+        notice = SimpleNamespace(stdin=None, wait=AsyncMock(side_effect=[TimeoutError, 0]),
+                                 kill=Mock(side_effect=PermissionError))
+        await stop_process(notice)
+        notice.kill.assert_called_once()
+        self.assertEqual(notice.wait.await_count, 2)
 
     async def test_release_site_uses_only_the_original_foreground_window(self):
         browser = (1, 2, "chrome", "Fixture tab")

@@ -45,8 +45,8 @@ export function PortableMeetingSettings({ controls, calls }: { controls: Portabl
     try {
       const response = await fetch(endpoint, { method: "PUT", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ setting, enabled }) })
-      const result = await response.json()
-      if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "Could not change the meeting voice setting.")
+      const result = await response.json().catch(() => null)
+      if (!response.ok || result == null) throw new Error(typeof result?.detail === "string" ? result.detail : "Could not change the meeting voice setting.")
       setVoice(result)
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not change the meeting voice setting.")
@@ -360,7 +360,7 @@ function MeetingCalendar({ calendar, act, pending, busy }: {
           </select>
         )}
       </SettingRow>}
-      <SettingRow icon={CalendarDays} title="Show upcoming meetings in the menu bar">
+      <SettingRow icon={CalendarDays} title={t("Show upcoming meetings in the menu bar")}>
         {labels => <input {...labels} type="checkbox" role="switch" checked={!!calendar.menuBar} disabled={pending}
           onChange={event => void act({ action: "calendarMenuBar", enabled: event.target.checked })} />}
       </SettingRow>
@@ -546,8 +546,8 @@ function RetentionPreference({ kind, portable = false }: { kind: "meeting" | "au
     setError("")
     try {
       const response = await fetch(`${endpoint}?days=${next}`, { method: "PUT" })
-      const result = await response.json()
-      if (!response.ok) throw new Error(result.detail || "Could not change meeting retention.")
+      const result = await response.json().catch(() => null)
+      if (!response.ok || result == null) throw new Error(typeof result?.detail === "string" ? result.detail : "Could not change meeting retention.")
       setDays(result.days)
       window.dispatchEvent(new Event("jard-meeting-retention"))
     } catch (reason) {

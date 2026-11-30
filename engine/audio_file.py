@@ -36,6 +36,9 @@ async def stop_process(process: asyncio.subprocess.Process):
             process.kill()
         except ProcessLookupError:
             pass
+        except PermissionError:
+            if sys.platform != "win32":
+                raise
         await process.communicate()
 
 

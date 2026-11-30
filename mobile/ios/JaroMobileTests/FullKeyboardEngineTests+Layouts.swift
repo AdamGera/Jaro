@@ -382,6 +382,12 @@ extension FullKeyboardEngineTests {
         tap(.character("5"))
         XCTAssertEqual(target.text, "2" + separator + "5")
 
+        down(1, .character("0"))
+        let opened = engine.openAccentMenuIfEligible(forTouch: 1)
+        XCTAssertFalse(opened)
+        XCTAssertNil(engine.activeAccentMenu)
+        engine.touchCancelled(id: 1)
+
         target.keyboardType = .default
         engine.configureForField()
         XCTAssertEqual(engine.field, .text)

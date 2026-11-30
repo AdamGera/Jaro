@@ -88,15 +88,15 @@ final class KeyboardParakeet {
         let multilingual = choice.multilingual
         let retrying = settings.retryModel == multilingual
         guard loadTask == nil, !isTranscribing, retrying || !setAside.contains(multilingual) else { return }
-        if memoryWarned || memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
-            settings.setKeyboardState(.unavailable, multilingual: multilingual, reason: .shortOfMemory)
-            return
-        }
         if loaded?.multilingual == multilingual {
             let report = settings.keyboardState
             if report?.state != .ready || report?.multilingual != multilingual {
                 settings.setKeyboardState(.ready, multilingual: multilingual)
             }
+            return
+        }
+        if memoryWarned || memoryWarnedAt.map({ Date().timeIntervalSince($0) < Self.reloadAfterWarning }) == true {
+            settings.setKeyboardState(.unavailable, multilingual: multilingual, reason: .shortOfMemory)
             return
         }
         let memory = Self.memory()

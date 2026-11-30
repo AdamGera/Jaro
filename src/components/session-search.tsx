@@ -99,7 +99,7 @@ function SearchContent({ onChoose }: { onChoose: (id: string) => void }) {
           {visible.map(row => <div key={row.id} className="session-search-option" {...option(row.id)}>
             {row.meeting ? <UsersRound aria-label="Meeting" /> : <AudioLines aria-hidden="true" />}
             <span dir="auto" className="session-search-name">{row.name}</span>
-            <small>{row.status === "processing" ? t("Processing") :
+            <small>{row.finalizationPending || row.status === "processing" ? t("Processing") :
               [row.meetingProvider && t(row.meetingProvider), row.status === "interrupted" ? t("Interrupted") : "", date.format(new Date(row.created)),
                 row.duration == null ? "" : clock(row.duration)].filter(Boolean).join(" · ")}</small>
           </div>)}

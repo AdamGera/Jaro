@@ -5,7 +5,7 @@ export async function changePortableOnboarding(action: "restart" | "finish" | "m
   const response = await fetch("/api/portable/onboarding", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, id }),
   })
-  const result = await response.json()
-  if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : "Could not change dictation setup.")
+  const result = await response.json().catch(() => null)
+  if (!response.ok || result == null) throw new Error(typeof result?.detail === "string" ? result.detail : "Could not change dictation setup.")
   return result as { id: string | null }
 }
