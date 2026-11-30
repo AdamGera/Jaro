@@ -552,6 +552,18 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     [NSRunLoop.mainRunLoop addTimer:self.capturePermissionTimer forMode:NSRunLoopCommonModes];
 }
 
+- (void)navigateWorkspaceToPane:(NSString *)pane session:(NSString *)session {
+    NSMutableDictionary *navigation = [@{@"id": NSUUID.UUID.UUIDString, @"pane": pane} mutableCopy];
+    if (session) navigation[@"session"] = session;
+    self.windowNavigation = navigation;
+    [self showWorkspace];
+    [NSApp activate];
+    if (self.showingApp) {
+        NSData *detail = [NSJSONSerialization dataWithJSONObject:navigation options:0 error:nil];
+        if (detail) native_sdk_appkit_emit_window_event(self.host, 1, SDK_BYTES(@"jard-window-navigation"), detail.bytes, detail.length);
+    }
+}
+
 - (void)controlWindowAction:(NSString *)action pane:(NSString *)pane reply:(JardDictationReply)reply {
     if (self.updating || self.closing) { reply(nil, @"Jaro is preparing to close."); return; }
     if (!self.window) { reply(nil, @"The Jaro workspace is unavailable."); return; }
@@ -570,13 +582,7 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
         reply(nil, @"Unknown Jaro workspace pane.");
         return;
     }
-    self.windowNavigation = @{@"id": NSUUID.UUID.UUIDString, @"pane": pane};
-    [self showWorkspace];
-    [NSApp activate];
-    if (self.showingApp) {
-        NSData *detail = [NSJSONSerialization dataWithJSONObject:self.windowNavigation options:0 error:nil];
-        if (detail) native_sdk_appkit_emit_window_event(self.host, 1, SDK_BYTES(@"jard-window-navigation"), detail.bytes, detail.length);
-    }
+    [self navigateWorkspaceToPane:pane session:nil];
     reply(@{@"windowVisible": @(self.window.visible), @"requestedPane": pane}, nil);
 }
 
@@ -2433,11 +2439,16 @@ int main(int argc, const char *argv[]) {
         }];
         app.meetings.sessionLockedOrAsleep = ^BOOL{ return [weakApp.systemDictation sessionLockedOrAsleep]; };
         app.meetings.showSystemAudioSettings = ^{ [weakApp.meetingAudioAccess showSettings]; };
-        app.meetings.openWorkspace = ^{
+        app.meetings.openWorkspace = ^BOOL(NSString *session) {
             JardHost *owner = weakApp;
-            if (!owner || owner.closing) return;
-            [owner.window makeKeyAndOrderFront:nil];
-            [NSApp activateIgnoringOtherApps:YES];
+            if (!owner.window || owner.closing || owner.updating) return NO;
+            if (session) {
+                [owner navigateWorkspaceToPane:@"meeting-library" session:session];
+            } else {
+                [owner.window makeKeyAndOrderFront:nil];
+                [NSApp activateIgnoringOtherApps:YES];
+            }
+            return YES;
         };
         [app.systemDictation setMeetingPasteAction:^{
             JardHost *owner = weakApp;

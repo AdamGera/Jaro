@@ -35,7 +35,7 @@ Run `jardctl meetings chapters latest` to list saved chapters, then `jardctl mee
 
 Choose **Copy agent prompt** in the workspace toolbar for a saved Session or Meeting, or while viewing an active Meeting. Paste it into your agent chat to give it local CLI and MCP instructions for that recording. The clipboard contains the recording ID and commands. The agent reads the transcript through Jaro when you ask.
 
-On Windows and Linux, Jaro shows a card when a recorded meeting's transcript is ready. Open that meeting, copy its transcript, or copy its agent prompt from the card. The card stays open while you hover over it. Linux desktops that use system notifications show these actions in the notification.
+When a recorded meeting's transcript is ready, its card can open that meeting directly, copy its transcript, or copy its agent prompt. The card stays open while you hover over it. Linux desktops that use system notifications show these actions in the notification.
 
 Jaro preserves external edits to managed Markdown. If an editor saves while a descriptive filename is changing, both filenames may remain so the edited copy stays available.
 

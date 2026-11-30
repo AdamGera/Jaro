@@ -260,7 +260,8 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
   useEffect(() => {
     if (!windowNavigation || (busy && !["live-meeting", "meeting-library", "vocabulary", "add-term"].includes(windowNavigation.pane)) || deleting ||
         handledNavigation.current === windowNavigation.id) return
-    const frame = requestAnimationFrame(() => {
+    // The native host can send navigation before the reopened WebView paints.
+    const timer = window.setTimeout(() => {
       handledNavigation.current = windowNavigation.id
       if (!native) {
         void fetch(`/api/portable/workspace/window-navigation/${windowNavigation.id}`, { method: "POST" }).catch(() => {})
@@ -297,8 +298,8 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
         setSettingsPage(destination === "settings" ? "general" : destination)
         openPane("settings")
       }
-    })
-    return () => cancelAnimationFrame(frame)
+    }, 0)
+    return () => window.clearTimeout(timer)
   }, [windowNavigation, busy, deleting, openPane, onOpenVocabulary, native])
   useEffect(() => {
     if (!pane) return

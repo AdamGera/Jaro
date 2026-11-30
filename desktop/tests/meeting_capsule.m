@@ -473,6 +473,7 @@ static void testMeetingWindow(void) {
     assert(recoveries == 1 && [[meeting status][@"session"] isEqual:draft] && !meeting.busy);
     assert(meeting.panel.visible && meeting.keepsRunning && readCompletion && !meeting.recordingMeter);
     assert([meeting.completionBody.stringValue isEqual:@"Transcribing the saved meeting…"]);
+    assert(button(meeting.panel, @"Open in Jaro") && !button(meeting.panel, @"Open in Jaro").enabled);
     assert(!button(meeting.panel, @"Copy New").enabled && !button(meeting.panel, @"Copy Agent Prompt").enabled);
     NSDictionary *ready = @{@"status": @"complete", @"duration": @125, @"title": @"Approved plan",
                             @"summaryStatus": @"queued", @"hasSpeech": @YES};
@@ -528,6 +529,10 @@ static void testMeetingWindow(void) {
     readCompletion = nil;
     reply(lateSummary, nil);
     assert([meeting.completionBody.stringValue isEqual:@"The group approved the plan."]);
+    __block NSString *openedSession = nil;
+    meeting.openWorkspace = ^BOOL(NSString *session) { openedSession = session; return NO; };
+    [button(meeting.panel, @"Open in Jaro") performClick:nil];
+    assert([openedSession isEqual:draft] && meeting.panel.visible);
     [meeting updateCompletionAt:meeting.completionDeadline + 1 pointer:NSMakePoint(-100000, -100000)];
     assert(!meeting.panel);
     [meeting shutdown];
@@ -679,6 +684,15 @@ static void testTitledMeeting(void) {
     tickRecordingPanel(meeting, &clock, outside, NO);
     JardMeetingPanel *panel = meeting.panel;
     NSView *surface = panel.contentView;
+    NSMutableArray *opened = NSMutableArray.array;
+    meeting.openWorkspace = ^BOOL(NSString *identifier) {
+        [opened addObject:identifier ?: NSNull.null];
+        return YES;
+    };
+    NSButton *open = button(panel, @"Open in Jaro");
+    assert(open.enabled);
+    [open performClick:nil];
+    assert([opened isEqual:@[NSNull.null]] && panel.visible);
     [meeting handleCapture:@{@"meeting": take, @"event": @"levels", @"seconds": @6.3, @"meetingRms": @.45}];
     for (NSUInteger i = 0; i < 30; i++)
         [meeting.recordingMeter advanceAt:clock + i / 30.0 rms:.45];
@@ -717,7 +731,7 @@ static void testTitledMeeting(void) {
     [meeting handleCapture:@{@"meeting": take, @"event": @"accepted", @"id": session}];
     assert(completion && meeting.panel == panel && panel.contentView == surface);
     completion(@{@"status": @"processing", @"title": title, @"duration": @6.5}, nil);
-    assert(!copy.enabled && meeting.recordingDisclosure.hidden);
+    assert(!copy.enabled && !open.enabled && meeting.recordingDisclosure.hidden);
     [meeting updateCompletionAt:resultAt + .4 pointer:outside];
     completion(@{@"status": @"complete", @"duration": @6.5, @"title": title, @"hasSpeech": @YES, @"summaryStatus": @"queued"}, nil);
     assert([[meeting status][@"title"] isEqual:title] && [meeting.recordingResultTitle.stringValue isEqual:title]);
@@ -733,8 +747,9 @@ static void testTitledMeeting(void) {
     for (NSUInteger i = 0; i < 90; i++) [meeting updateRecordingMeterAt:clock + 1 + i / 30.0];
     [meeting layoutRecordingResultAt:resultAt + 1];
     assert(!meeting.recordingMeter && !meeting.meterTimer);
-    [meeting.recordingDisclosure performClick:nil];
-    assert(!meeting.panel);
+    assert(open.enabled);
+    [open performClick:nil];
+    assert(([opened isEqual:@[NSNull.null, session]]) && !meeting.panel);
     [meeting shutdown];
 }
 

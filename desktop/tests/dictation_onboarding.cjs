@@ -2399,6 +2399,24 @@ async function run() {
     await list.getByRole("button", { name: /After clearing/ }).waitFor()
     showSaved = true
     await page.setViewportSize({ width: 1100, height: 750 })
+    // An occluded WebView receives the native request before its next paint.
+    const openFinishedMeeting = await page.evaluateHandle(session => {
+      const paint = window.requestAnimationFrame
+      window.requestAnimationFrame = () => 0
+      window.dispatchEvent(new CustomEvent("native-sdk:jard-window-navigation", {
+        detail: { id: "finished-meeting-fixture", pane: "meeting-library", session },
+      }))
+      return () => { window.requestAnimationFrame = paint }
+    }, meetingId)
+    try {
+      await page.waitForFunction(() => sessionStorage.getItem("jard.windowNavigation") === "finished-meeting-fixture",
+        undefined, { polling: 50 })
+      await page.waitForURL(url => url.searchParams.get("session") === meetingId)
+    } finally {
+      await openFinishedMeeting.evaluate(restore => restore())
+      await openFinishedMeeting.dispose()
+    }
+    await heading("Fixture meeting").waitFor()
     await button("Meetings").click()
     await heading("Meetings").waitFor()
     const meetingWorkspace = page.locator('[data-pane="meetings"]')

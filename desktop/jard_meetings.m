@@ -99,6 +99,7 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
 @property(nonatomic, weak) NSTextField *completionBody;
 @property(nonatomic, weak) NSButton *incrementalTextButton, *fullTextButton;
 @property(nonatomic, weak) NSButton *agentPromptButton;
+@property(nonatomic, weak) NSButton *meetingWorkspaceButton;
 @property(nonatomic, copy) NSString *phase, *message, *recordingID, *sessionID, *lastSavedSessionID, *providerLabel;
 @property(nonatomic, copy) NSString *provisionalTitle, *meetingTitle;
 @property(nonatomic) BOOL microphoneSilent;
@@ -1793,7 +1794,13 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
 }
 
 - (void)openWorkspaceButton:(id)sender {
-    if (self.openWorkspace) self.openWorkspace();
+    if (self.closed || !self.openWorkspace || sender != self.meetingWorkspaceButton ||
+        [sender superview] != self.panel.contentView) return;
+    if (self.recording) {
+        self.openWorkspace(nil);
+    } else if (self.completionDeadline && self.completionSession && self.openWorkspace(self.completionSession)) {
+        [self dismissCompletion:nil];
+    }
 }
 
 - (void)claimMeetingOverlayDockOnScreen:(NSScreen *)screen {
@@ -1866,6 +1873,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     self.incrementalTextButton = newText;
     self.fullTextButton = all;
     self.agentPromptButton = prompt;
+    self.meetingWorkspaceButton = openApp;
     self.recordingHoverHeld = NSPointInRect(NSEvent.mouseLocation, self.panel.frame);
     [self updateCaption];
     [self updateCopyControls];
@@ -1977,6 +1985,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     self.fullTextButton.enabled = availableControls && !self.copying && available;
     BOOL livePrompt = self.recording && self.textMeetingID && ![self.textMeetingID isEqual:self.recordingID];
     self.agentPromptButton.enabled = availableControls && (livePrompt || self.completionDeadline > 0);
+    self.meetingWorkspaceButton.enabled = availableControls && (self.recording || self.completionDeadline > 0);
     self.incrementalTextButton.title = self.copying ? @"Preparing…" : self.excerptFeedback ?: @"Copy New";
     [self.incrementalTextButton setAccessibilityLabel:self.copying ? @"Preparing new meeting transcript" : @"Copy new meeting transcript"];
     [self.fullTextButton setAccessibilityLabel:@"Copy entire meeting transcript"];
@@ -1999,6 +2008,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     } else {
         self.caption.stringValue = [NSString stringWithFormat:@"%@ · %@", meetingClock(seconds), title];
         self.caption.accessibilityLabel = self.caption.stringValue;
+        self.caption.toolTip = title;
     }
     NSString *summary = [self.completion[@"summary"] isKindOfClass:NSString.class] ? self.completion[@"summary"] : nil;
     NSString *error = [self.completion[@"error"] isKindOfClass:NSString.class] ? self.completion[@"error"] : nil;
@@ -2106,7 +2116,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     self.caption.frame = NSMakeRect(14, 49, 332, 32);
     [surface addSubview:self.caption];
     if (completed) {
-        self.caption.frame = NSMakeRect(14, 106, 327, 23);
+        self.caption.frame = NSMakeRect(14, 106, 217, 23);
         self.caption.maximumNumberOfLines = 1;
         self.caption.lineBreakMode = NSLineBreakByTruncatingTail;
         NSTextField *body = [JardMeetingCaption wrappingLabelWithString:@""];
@@ -2118,6 +2128,8 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
         self.completionBody = body;
         NSButton *close = [self button:@"×" action:@selector(dismissCompletion:) area:NSMakeRect(348, 108, 28, 23) into:surface];
         [close setAccessibilityLabel:@"Close meeting capsule"];
+        self.meetingWorkspaceButton = [self button:@"Open in Jaro" action:@selector(openWorkspaceButton:)
+            area:NSMakeRect(237, 108, 105, 23) into:surface];
         self.incrementalTextButton = [self button:@"Copy New" action:@selector(copyCompletedNewButton:)
             area:NSMakeRect(12, 10, 94, 27) into:surface];
         self.fullTextButton = [self button:@"Copy All" action:@selector(copyCompletedAllButton:)
