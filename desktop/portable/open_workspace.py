@@ -138,7 +138,8 @@ def run_owned_workspace(instance, host, *, installed, background):
         scheduled = False
         try:
             result = run_workspace(instance, host, command, environment, background=background)
-            if not staging or not (staging / "restart.json").is_file():
+            # Apply the prepared update only after the workspace shuts down cleanly.
+            if result or not staging or not (staging / "restart.json").is_file():
                 return result
             try:
                 if direct:
@@ -167,7 +168,8 @@ def run_workspace(instance, host, command, environment, *, background):
         tray = Path(directory)
         environment["JARO_DESKTOP_TRAY"] = str(tray)
         with owned_service(command, stderr=None, env=environment) as (record, engine):
-            return run_desktop(instance, host, record, engine, tray, background=background, update_startup=update_startup)
+            result = run_desktop(instance, host, record, engine, tray, background=background, update_startup=update_startup)
+        return result or engine.returncode
 
 
 def take_open(instance, tray, *, window_available=False):

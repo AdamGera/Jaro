@@ -542,6 +542,47 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(fresh.exists())
                     worker.assert_called_once()
 
+    def test_update_handoff_requires_a_clean_workspace_exit(self):
+        launcher = Path(__file__).resolve().parents[1] / "desktop/portable/open_workspace.py"
+        launch = run_path(str(launcher))["run_owned_workspace"]
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / "portable-release.json").write_text('{"version":"0.0.15"}')
+            for platform, status in (("linux", -9), ("win32", 7)):
+                with self.subTest(platform=platform):
+                    staging = root / f"jaro-update-{platform}"
+                    staging.mkdir()
+                    (staging / "restart.json").write_text(json.dumps({"version": "0.0.16", "digest": "a" * 64}))
+                    host = root / "bin" / "jaro"
+                    worker = Mock()
+                    with (patch.dict(launch.__globals__, ROOT=root, run_workspace=Mock(return_value=status),
+                                     start_windows_update=worker, os=SimpleNamespace(
+                                         name="nt" if platform == "win32" else "posix", environ={}
+                                     ), sys=SimpleNamespace(platform=platform, executable=sys.executable)),
+                          patch("portable_login.installed_launcher", return_value=host),
+                          patch("linux_direct.managed_root", return_value=root),
+                          patch("tempfile.mkdtemp", return_value=str(staging)),
+                          patch("subprocess.Popen", worker)):
+                        self.assertEqual(launch(object(), host, installed=True, background=False), status)
+                    worker.assert_not_called()
+                    self.assertFalse(staging.exists())
+
+    def test_workspace_accounts_for_engine_exit_after_the_window_closes(self):
+        launcher = Path(__file__).resolve().parents[1] / "desktop/portable/open_workspace.py"
+        workspace = run_path(str(launcher))["run_workspace"]
+        for window_status, engine_status, expected in ((0, 0, 0), (0, 7, 7), (8, 7, 8)):
+            with self.subTest(window=window_status, engine=engine_status):
+                engine = SimpleNamespace(returncode=None)
+
+                @contextmanager
+                def service(*_args, **_kwargs):
+                    yield {}, engine
+                    engine.returncode = engine_status
+
+                with patch.dict(workspace.__globals__, owned_service=service,
+                                run_desktop=Mock(return_value=window_status)):
+                    self.assertEqual(workspace(object(), None, [], {}, background=True), expected)
+
     def test_desktop_relaunch_queues_activation_and_unlocks_on_exit(self):
         from desktop_owner import wait_for_desktop_release
 
