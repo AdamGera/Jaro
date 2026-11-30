@@ -172,6 +172,7 @@ class CallWatcher:
         self.active = None
         self.message = ""
         self.completed = None
+        self.completion_notice = None
         self.last_observation = None
         self.transition = asyncio.Lock()
 

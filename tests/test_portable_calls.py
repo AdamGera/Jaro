@@ -1,4 +1,6 @@
+import asyncio
 import json
+import os
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +12,7 @@ from uuid import uuid4
 import httpx
 from fastapi import FastAPI, HTTPException
 from portable_call_pages import BrowserPage, Call, displayed_meet_room, select_call
-from portable_call_surface import act, current_control
+from portable_call_surface import act, current_control, present
 from portable_calls import CallWatcher
 from session_store import SessionStore
 from windows_capture import parse_browser_calls
@@ -49,6 +51,70 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
             key = await self.watch.observe(streams, playback, pages)
             if key:
                 await self.watch.stop(key, monitoring=True)
+
+    async def test_finished_notice_and_actions_use_the_exact_saved_meeting(self):
+        from server import finished_meeting_action, offer_finished_meeting
+
+        def save(title, *, complete=True):
+            waveform = self.state.library.root / "fixture.wav"
+            waveform.write_bytes(b"original")
+            key, _ = self.state.library.create(waveform, title, "audio/wav",
+                                               {"recording": True, "meeting": True, "diarization": False}, 12)
+            self.state.library.append(key, {"text": title, "language": "en", "words": [],
+                "segments": [{"speaker": 1, "start": 0, "end": 1, "text": title}]}, 12)
+            if complete:
+                self.state.library.finish(key)
+            return key
+
+        first = save("First meeting")
+        save("Second meeting")
+        pending = save("Not ready", complete=False)
+        self.state.portable_workspace = True
+        self.state.portable_calls = self.watch
+        self.state.draining = False
+        await offer_finished_meeting(self.state, pending)
+        self.assertIsNone(current_control(self.watch))
+        await offer_finished_meeting(self.state, first)
+        control = current_control(self.watch)
+        self.assertEqual((control.key, control.name, control.seconds(120)), (first, "First meeting", 12))
+        tray = self.state.library.root / "tray"
+        tray.mkdir(mode=0o700)
+        with (patch.dict(os.environ, JARO_DESKTOP_TRAY=str(tray)),
+              patch("desktop_clipboard.copy_text", new_callable=AsyncMock) as clipboard,
+              patch("server.portable_cli_path", return_value="jardctl")):
+            action = lambda key, choice: finished_meeting_action(self.state, key, choice)
+            self.assertTrue(await act(self.watch, control, b"copy", action))
+            self.assertIn("First meeting", clipboard.await_args.args[0])
+            self.assertNotIn("Second meeting", clipboard.await_args.args[0])
+            self.assertTrue(await act(self.watch, control, b"prompt", action))
+            prompt = clipboard.await_args.args[0]
+            self.assertIn(f"meetings show {first} --md", prompt)
+            self.assertIn(f"meetings search --meeting {first}", prompt)
+            self.assertTrue(await act(self.watch, control, b"open", action))
+            navigation = self.state.portable_window_navigation
+            self.assertEqual((navigation["pane"], navigation["session"]), ("meeting-library", first))
+
+            await offer_finished_meeting(self.state, save("Newer completed meeting"))
+            self.assertFalse(await act(self.watch, control, b"copy", action))
+            self.assertEqual(clipboard.await_count, 2)
+
+    @unittest.skipIf(os.name == "nt", "Uses a POSIX fixture executable")
+    async def test_finished_notice_can_copy_both_actions_before_opening(self):
+        from portable_call_surface import CallControl
+
+        key = str(uuid4())
+        control = self.watch.completion_notice = CallControl(key, "finished", "Test", self.time, duration=10)
+        executable = self.state.library.root / "fixture-helper"
+        executable.write_text("#!/bin/sh\n"
+                              "printf 'copy\\n'\n"
+                              "test \"$(dd bs=1 count=1 2>/dev/null)\" = c || exit 1\n"
+                              "printf 'prompt\\n'\n"
+                              "test \"$(dd bs=1 count=1 2>/dev/null)\" = P || exit 1\n"
+                              "printf 'open\\n'\n")
+        executable.chmod(0o700)
+        finished = AsyncMock(side_effect=[None, HTTPException(409, "Could not copy")])
+        self.assertEqual(await asyncio.wait_for(present(self.watch, executable, control, finished), 5), b"open")
+        self.assertEqual([call.args for call in finished.await_args_list], [(key, b"copy"), (key, b"prompt")])
 
     async def test_permissions_ask_and_snooze_without_starting_capture(self):
         await self.observe({"slack"}, 5)

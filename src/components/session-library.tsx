@@ -6,6 +6,7 @@ import { canRevealPortableFile, type DesktopBridge, type WindowNavigation } from
 import { copySavedAnnotation, revealSavedAnnotation } from "@/desktop-annotation"
 import { readSession, type SavedSession } from "@/audio"
 import { useSessionList, type SessionSummary } from "@/session-list"
+import { isSessionIdentifier, writeSessionRoute } from "@/session-route"
 import { flushWorkspaceDrafts, hasSessionDrafts, readWorkspacePreference, writeWorkspacePreference } from "@/workspace-drafts"
 import { SessionSearch } from "./session-search"
 import { MeetingsWorkspace, type MeetingWorkspaceOptions, type PortableMeetingControls } from "./meetings-workspace"
@@ -269,7 +270,7 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
         sessionStorage.setItem("jard.windowNavigation", windowNavigation.id)
       } catch { /* The current workspace still handles the request once. */ }
       setSearchOpen(false)
-      const { id, pane: destination } = windowNavigation
+      const { id, pane: destination, session } = windowNavigation
       if (destination === "vocabulary" || destination === "add-term") {
         onOpenVocabulary?.(destination === "add-term")
       } else if (destination === "home" || destination === "live-meeting") {
@@ -285,7 +286,13 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
         openPane("settings")
         setOutputRequest(id)
       } else if (destination === "meeting-library") {
-        openPane("meetings")
+        if (session && isSessionIdentifier(session)) {
+          openPane()
+          writeSessionRoute(session)
+          window.dispatchEvent(new PopStateEvent("popstate"))
+        } else {
+          openPane("meetings")
+        }
       } else {
         setSettingsPage(destination === "settings" ? "general" : destination)
         openPane("settings")

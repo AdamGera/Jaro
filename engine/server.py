@@ -7,6 +7,7 @@ import socket
 import logging
 import os
 import re
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -857,7 +858,9 @@ async def lifespan(app: FastAPI):
                                               lambda: state.status == "ready" and not portable_recording_busy(state),
                                               browser_pages=browser_pages)
             call_tasks = [asyncio.create_task(state.portable_calls.run()),
-                          asyncio.create_task(watch_desktop_calls(state.portable_calls))]
+                          asyncio.create_task(watch_desktop_calls(
+                              state.portable_calls, lambda key, action: finished_meeting_action(state, key, action)
+                          ))]
         if portable:
             tray_directory = Path(os.environ.get("JARO_DESKTOP_TRAY", ""))
             if tray_directory.is_absolute() and tray_directory.is_dir():
@@ -2926,7 +2929,10 @@ def native_meeting_excerpt(request: Request, key: UUID):
 @app.get("/api/native/meetings/{key}/completion")
 def native_meeting_completion(request: Request, key: UUID):
     check_native(request)
-    library = request.app.state.library
+    return meeting_completion(request.app.state.library, str(key))
+
+
+def meeting_completion(library, key):
     with library.connection() as db:
         row = db.execute(f"""SELECT s.name,s.options,s.status,s.duration,s.processed,s.error,
             length(trim(s.search_text)) AS speech,
@@ -3101,15 +3107,18 @@ class AnnotationAgentSkillCommand(BaseModel):
     agent: Literal["claude", "codex", "opencode", "pi"] | None = None
 
 
+def portable_cli_path():
+    from portable_login import installed_launcher
+
+    launcher = installed_launcher(WORKSPACE_ROOT)
+    return str(launcher.with_name("jardctl.exe" if os.name == "nt" else "jardctl")) if launcher else "jardctl"
+
+
 @app.get("/api/portable/agent-setup")
 def portable_agent_setup(request: Request):
     if not getattr(request.app.state, "portable_workspace", False):
         raise HTTPException(404, "Agent setup is unavailable in this workspace.")
-    from portable_login import installed_launcher
-
-    launcher = installed_launcher(WORKSPACE_ROOT)
-    cli = str(launcher.with_name("jardctl.exe" if os.name == "nt" else "jardctl")) if launcher else "jardctl"
-    return JSONResponse({"cli": cli}, headers={"Cache-Control": "no-store"})
+    return JSONResponse({"cli": portable_cli_path()}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/portable/annotation-agent-skill")
@@ -3717,7 +3726,8 @@ async def accept_audio(state, source, name, mime, languages, recording, diarizat
                        notes_draft=None, tracks=None, meeting_provider=None, meeting_calendar=None, meeting_started=None,
                        rolling=(), applies_retention=True, annotation=None, annotation_location=None,
                        provisional_title=None, meeting_title=None,
-                       meeting_microphone_warning=None, meeting_voice_input=None, imported_meeting=False):
+                       meeting_microphone_warning=None, meeting_voice_input=None, imported_meeting=False,
+                       show_meeting_completion=False):
     library = state.library
     if state.draining:
         raise HTTPException(409, "Jaro is preparing to restart.")
@@ -3790,7 +3800,7 @@ async def accept_audio(state, source, name, mime, languages, recording, diarizat
 
     job = start_job(state, process_saved_audio(
         state, key, source, options, duration,
-        progress_only=progress_only, emit=emit,
+        progress_only=progress_only, emit=emit, show_meeting_completion=show_meeting_completion,
     ))
     if recording and stage_id is not None:
         # The session and its pending finalization are already committed in SQLite.
@@ -4429,7 +4439,7 @@ class PortableWindowCommand(BaseModel):
     pane: Literal["settings", "general", "dictation", "history", "output", "meetings", "meeting-library", "annotate", "home"] | None = None
 
 
-def run_portable_window_command(state, command):
+def run_portable_window_command(state, command, *, session=None):
     from desktop_owner import replace_private
     from linux_direct import WINDOW_REQUEST
 
@@ -4446,7 +4456,10 @@ def run_portable_window_command(state, command):
         raise HTTPException(503, "The running Jaro desktop could not accept the window command.") from error
     if command.action == "show":
         pane = command.pane or "settings"
-        state.portable_window_navigation = {"id": str(uuid4()), "pane": pane}
+        navigation = {"id": str(uuid4()), "pane": pane}
+        if session is not None:
+            navigation["session"] = session
+        state.portable_window_navigation = navigation
         changed = getattr(state, "portable_window_changed", None)
         state.portable_window_changed = asyncio.Event()
         if changed is not None:
@@ -4755,6 +4768,33 @@ async def copy_latest_portable_meeting(state):
     except (OSError, sqlite3.Error, ValueError, MissingSession) as error:
         raise HTTPException(409, "Could not copy the latest meeting transcript.") from error
     return {"id": key, "copied": True}
+
+
+async def finished_meeting_action(state, key, action):
+    from desktop_clipboard import copy_text
+
+    try:
+        if state.draining:
+            raise HTTPException(409, "Jaro is preparing to close.")
+        if action == b"copy":
+            await copy_text(await run_in_threadpool(saved_meeting_clipboard, state.library, key))
+            return
+        meeting = await run_in_threadpool(meeting_completion, state.library, key)
+        if meeting["status"] != "complete" or not meeting["hasSpeech"]:
+            raise MissingSession(key)
+        if action == b"open":
+            run_portable_window_command(state, PortableWindowCommand(action="show", pane="meeting-library"), session=key)
+        elif action == b"prompt":
+            cli = portable_cli_path()
+            command = "& '" + cli.replace("'", "''") + "'" if os.name == "nt" and cli != "jardctl" else shlex.quote(cli)
+            await copy_text(
+                f"Use Jaro’s local transcript to answer questions about this meeting ({key}).\n\n"
+                f"Read it with {command} meetings show {key} --md\n"
+                f"Search it with {command} meetings search --meeting {key} \"keyword\"\n\n"
+                "Cite timestamps. Ask before sharing recording content outside this chat."
+            )
+    except (MissingSession, OSError, ValueError, sqlite3.Error) as error:
+        raise HTTPException(409, "This meeting is unavailable.") from error
 
 
 async def portable_microphone_options(dictation):
@@ -5573,7 +5613,8 @@ async def finish_portable_capture(state, key, languages, *, name="", diarization
                                               stage_id=str(key), notes_draft=resolved_draft, tracks=tracks,
                                               meeting_provider=provider if explicit_meeting else None,
                                               meeting_started=started, meeting_title=title, meeting_voice_input=voice,
-                                              rolling=rolling, applies_retention=explicit_meeting)
+                                              rolling=rolling, applies_retention=explicit_meeting,
+                                              show_meeting_completion=capture is not None and explicit_meeting)
         with suppress(OSError):
             clear_draft(path)
         return accepted
@@ -5612,7 +5653,7 @@ def publish_finished_meeting(state, key):
 
 
 async def process_saved_audio(state, key, source, options, duration, *, tracks=None, checkpoint=0,
-                              recovered=False, progress_only=True, emit=lambda **_: None):
+                              recovered=False, progress_only=True, emit=lambda **_: None, show_meeting_completion=False):
     library = state.library
     meeting = options.get("meeting", options.get("sourceSpeakerTurns", False))
     languages = options["languageHints"]
@@ -5660,6 +5701,25 @@ async def process_saved_audio(state, key, source, options, duration, *, tracks=N
             await run_in_threadpool(library.finish, key, message)
         finally:
             emit(error=message)
+    else:
+        if meeting and show_meeting_completion:
+            await offer_finished_meeting(state, key)
+
+
+async def offer_finished_meeting(state, key):
+    from portable_call_surface import CallControl
+
+    watcher = getattr(state, "portable_calls", None)
+    if not watcher or state.draining:
+        return
+    try:
+        meeting = await run_in_threadpool(meeting_completion, state.library, key)
+        if meeting["status"] == "complete" and meeting["hasSpeech"] and not state.draining:
+            title = str(meeting["title"] or "Meeting").replace("\x00", "") or "Meeting"
+            duration = min(86400, max(0, int(meeting["duration"] or 0)))
+            watcher.completion_notice = CallControl(key, "finished", title, watcher.clock(), duration=duration)
+    except (MissingSession, OSError, ValueError, OverflowError, sqlite3.Error):
+        logger.info("Could not show the finished meeting.", exc_info=True)
 
 
 async def meeting_recognition_audio(state, pcm, microphone, voice):

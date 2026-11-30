@@ -10,6 +10,7 @@ static guint32 notification;
 static gboolean notification_closed;
 static GMainLoop *loop;
 static GtkLabel *detail;
+static GtkButton *finished_copy, *finished_prompt;
 static const char *mode;
 static const char *action;
 static gint64 started;
@@ -18,6 +19,11 @@ static gboolean allow_always;
 static GtkWindow *annotation_window;
 static gboolean annotation_layer, annotation_held, annotation_shown;
 static gint64 annotation_remaining;
+static const int finished_seconds = 15;
+
+static gboolean meeting_finished(void) {
+    return !strcmp(mode, "finished");
+}
 
 static gboolean annotation_send(void) {
     return !strcmp(mode, "annotation-send");
@@ -63,6 +69,7 @@ static const char *summary(void) {
     if (!strcmp(mode, "ending")) return "Call ended";
     if (!strcmp(mode, "switching")) return "Call changed";
     if (!strcmp(mode, "saving")) return "Saving meeting";
+    if (meeting_finished()) return "Meeting transcript is ready";
     if (!strcmp(mode, "automatic")) return "Recording automatically";
     if (!strcmp(mode, "screen")) return "Recording screen";
     if (annotation_send()) return "Send annotation to OpenCode";
@@ -82,7 +89,7 @@ static gboolean tick(gpointer data) {
         else if (annotation_held) g_snprintf(label, sizeof(label), "Automatic send paused");
         else if (left > 0) g_snprintf(label, sizeof(label), "Sending to OpenCode in %d…", (int)((left + G_USEC_PER_SEC - 1) / G_USEC_PER_SEC));
         else g_snprintf(label, sizeof(label), "Verifying the OpenCode destination…");
-    } else if (!strcmp(mode, "annotation-undo")) {
+    } else if (!strcmp(mode, "annotation-undo") || meeting_finished()) {
         if (!annotation_held && g_get_monotonic_time() - started >= annotation_remaining) g_main_loop_quit(loop);
         return G_SOURCE_CONTINUE;
     } else if (countdown())
@@ -108,6 +115,17 @@ static gboolean disconnected(GIOChannel *pipe, GIOCondition event, gpointer data
         }
         g_free(line);
         if (status == G_IO_STATUS_NORMAL || status == G_IO_STATUS_AGAIN) return G_SOURCE_CONTINUE;
+    }
+    if (meeting_finished() && finished_copy && (event & G_IO_IN)) {
+        char message;
+        gsize bytes;
+        GIOStatus status = g_io_channel_read_chars(pipe, &message, 1, &bytes, NULL);
+        if (status == G_IO_STATUS_NORMAL && bytes == 1) {
+            GtkButton *button = message == 'p' || message == 'P' ? finished_prompt : finished_copy;
+            gtk_button_set_label(button, message == 'c' || message == 'p' ? "Copied" : "Copy failed");
+            return G_SOURCE_CONTINUE;
+        }
+        if (status == G_IO_STATUS_AGAIN) return G_SOURCE_CONTINUE;
     }
     g_main_loop_quit(loop);
     return G_SOURCE_REMOVE;
@@ -146,17 +164,22 @@ static gboolean annotation_key(GtkEventControllerKey *keys, guint key, guint cod
 }
 
 static void clicked(GtkButton *button, gpointer choice) {
-    (void)button;
+    if (meeting_finished() && (!strcmp(choice, "copy") || !strcmp(choice, "prompt"))) {
+        gtk_button_set_label(button, "Copying…");
+        announce(choice);
+        return;
+    }
     action = choice;
     g_main_loop_quit(loop);
 }
 
-static void add_button(GtkBox *buttons, const char *label, const char *choice, gboolean primary) {
+static GtkButton *add_button(GtkBox *buttons, const char *label, const char *choice, gboolean primary) {
     GtkWidget *button = gtk_button_new_with_label(label);
     gtk_widget_set_focusable(button, FALSE);
     if (primary) gtk_widget_add_css_class(button, "primary");
     g_signal_connect(button, "clicked", G_CALLBACK(clicked), (gpointer)choice);
     gtk_box_append(buttons, button);
+    return GTK_BUTTON(button);
 }
 
 static void place_x11(GdkSurface *surface) {
@@ -194,7 +217,7 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
     GtkWindow *window = GTK_WINDOW(gtk_window_new());
     gboolean screen = !strcmp(mode, "screen");
     gboolean receipt = !strcmp(mode, "annotation-undo"), finished = !strcmp(mode, "annotation-result");
-    const char *title = screen ? "Jaro Screen Recording" : annotation_send() ? "Jaro Automatic Send" :
+    const char *title = meeting_finished() ? "Jaro Finished Meeting" : screen ? "Jaro Screen Recording" : annotation_send() ? "Jaro Automatic Send" :
         receipt || finished ? "Jaro Annotation Delivery" : "Jaro Meeting Controls";
     gtk_window_set_title(window, title);
     gtk_window_set_decorated(window, FALSE);
@@ -234,11 +257,18 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
         GtkWidget *heading = gtk_label_new(name);
         gtk_widget_add_css_class(heading, "call-name");
         gtk_label_set_xalign(GTK_LABEL(heading), 0);
-        if (annotation_panel()) {
+        if (annotation_panel() || meeting_finished()) {
             gtk_label_set_ellipsize(GTK_LABEL(heading), PANGO_ELLIPSIZE_END);
             gtk_label_set_max_width_chars(GTK_LABEL(heading), 32);
         }
-        gtk_box_append(GTK_BOX(card), heading);
+        if (meeting_finished()) {
+            GtkBox *header = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4));
+            gtk_widget_set_hexpand(heading, TRUE);
+            gtk_box_append(header, heading);
+            add_button(header, "Open", "open", TRUE);
+            add_button(header, "Close", "dismiss", FALSE);
+            gtk_box_append(GTK_BOX(card), GTK_WIDGET(header));
+        } else gtk_box_append(GTK_BOX(card), heading);
     }
     detail = GTK_LABEL(gtk_label_new(summary()));
     gtk_widget_add_css_class(GTK_WIDGET(detail), "call-detail");
@@ -248,8 +278,8 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
     gtk_widget_set_halign(GTK_WIDGET(buttons), GTK_ALIGN_END);
     gtk_widget_set_margin_top(GTK_WIDGET(buttons), 8);
     gboolean timer = FALSE;
-    if (annotation_send() || receipt) {
-        annotation_remaining = (gint64)seconds * G_USEC_PER_SEC;
+    if (annotation_send() || receipt || meeting_finished()) {
+        annotation_remaining = (gint64)(meeting_finished() ? finished_seconds : seconds) * G_USEC_PER_SEC;
         GtkEventController *motion = gtk_event_controller_motion_new();
         g_signal_connect(motion, "enter", G_CALLBACK(annotation_enter), NULL);
         g_signal_connect(motion, "leave", G_CALLBACK(annotation_leave), NULL);
@@ -257,7 +287,13 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
         g_signal_connect(window, "close-request", G_CALLBACK(annotation_closed), NULL);
         timer = TRUE;
     }
-    if (annotation_send()) {
+    if (meeting_finished()) {
+        char time[96];
+        g_snprintf(time, sizeof(time), "%s · %d:%02d", summary(), seconds / 60, seconds % 60);
+        gtk_label_set_text(detail, time);
+        finished_copy = add_button(buttons, "Copy transcript", "copy", FALSE);
+        finished_prompt = add_button(buttons, "Copy agent prompt", "prompt", FALSE);
+    } else if (annotation_send()) {
         annotation_window = window;
         annotation_layer = x11 || layer_shell;
         add_button(buttons, "Cancel send", "cancel", FALSE);
@@ -307,7 +343,11 @@ static void invoked(GDBusConnection *connection, const gchar *sender, const gcha
     const char *choice;
     g_variant_get(parameters, "(u&s)", &id, &choice);
     if (id != notification) return;
-    if (!strcmp(choice, "record")) action = "record";
+    if (meeting_finished()) {
+        if (!strcmp(choice, "default") || !strcmp(choice, "open")) action = "open";
+        else if (!strcmp(choice, "copy")) action = "copy";
+        else if (!strcmp(choice, "prompt")) action = "prompt";
+    } else if (!strcmp(choice, "record")) action = "record";
     else if (!strcmp(choice, "dismiss")) action = "dismiss";
     else if (!strcmp(choice, "more")) action = "more";
     else if (!strcmp(choice, "back")) action = "back";
@@ -335,6 +375,12 @@ static void notification_button(GVariantBuilder *buttons, const char *action_id,
     g_variant_builder_add(buttons, "s", label);
 }
 
+static gboolean expire_finished_notification(gpointer data) {
+    (void)data;
+    g_main_loop_quit(loop);
+    return G_SOURCE_CONTINUE;
+}
+
 static gboolean show_notification(const char *name) {
     if (!strcmp(mode, "saving")) return TRUE;
     GDBusConnection *connection = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
@@ -344,7 +390,12 @@ static gboolean show_notification(const char *name) {
     g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string("local.jardaudio.desktop"));
     g_variant_builder_init(&actions, G_VARIANT_TYPE_STRING_ARRAY);
     gboolean offer = !strcmp(mode, "offer"), ending = countdown();
-    if (offer) {
+    if (meeting_finished()) {
+        notification_button(&actions, "default", "Open meeting");
+        notification_button(&actions, "open", "Open");
+        notification_button(&actions, "copy", "Copy transcript");
+        notification_button(&actions, "prompt", "Copy agent prompt");
+    } else if (offer) {
         notification_button(&actions, "record", "Record");
         notification_button(&actions, "dismiss", "Not now");
         notification_button(&actions, "more", "Options");
@@ -357,8 +408,9 @@ static gboolean show_notification(const char *name) {
         if (ending) notification_button(&actions, "keep", "Keep recording");
     }
     const char *title = options() ? name : summary();
-    char *body = ending ? g_strdup_printf("%s · Stops in %d seconds", name, seconds) : g_strdup(options() ? summary() : name);
-    int timeout = offer || ending ? seconds * 1000 : options() ? 0 : -1;
+    char *body = meeting_finished() ? g_markup_printf_escaped("%s · %d:%02d", name, seconds / 60, seconds % 60) :
+        ending ? g_strdup_printf("%s · Stops in %d seconds", name, seconds) : g_strdup(options() ? summary() : name);
+    int timeout = meeting_finished() ? finished_seconds * 1000 : offer || ending ? seconds * 1000 : options() ? 0 : -1;
     guint subscription = g_dbus_connection_signal_subscribe(connection, bus, bus, "ActionInvoked",
         path, NULL, G_DBUS_SIGNAL_FLAGS_NONE, invoked, NULL, NULL);
     guint close_subscription = g_dbus_connection_signal_subscribe(connection, bus, bus, "NotificationClosed",
@@ -371,7 +423,11 @@ static gboolean show_notification(const char *name) {
     if (reply) {
         g_variant_get(reply, "(u)", &notification);
         g_variant_unref(reply);
-        if (notification) g_main_loop_run(loop);
+        if (notification) {
+            guint timer = meeting_finished() ? g_timeout_add(timeout, expire_finished_notification, NULL) : 0;
+            g_main_loop_run(loop);
+            if (timer) g_source_remove(timer);
+        }
         if (notification && !notification_closed) {
             reply = g_dbus_connection_call_sync(connection, bus, path, bus, "CloseNotification",
                 g_variant_new("(u)", notification), NULL, G_DBUS_CALL_FLAGS_NONE, 600, NULL, NULL);
@@ -388,7 +444,7 @@ int main(int argc, char **argv) {
     if (argc != 4 && argc != 5) return 2;
     mode = argv[1];
     gboolean screen = !strcmp(mode, "screen");
-    if (!screen && !annotation_panel() && strcmp(mode, "offer") && strcmp(mode, "recording") && strcmp(mode, "automatic") &&
+    if (!screen && !annotation_panel() && !meeting_finished() && strcmp(mode, "offer") && strcmp(mode, "recording") && strcmp(mode, "automatic") &&
         !countdown() && !options() && strcmp(mode, "saving")) return 2;
     if (argc == 5 && (!options() || strcmp(argv[4], "always"))) return 2;
     allow_always = argc == 5;

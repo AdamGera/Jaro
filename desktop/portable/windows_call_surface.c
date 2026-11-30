@@ -9,7 +9,7 @@
 #include <wctype.h>
 
 enum { OFFER, OFFER_OPTIONS, RECORDING, AUTOMATIC, ENDING, SWITCHING, SAVING, SCREEN,
-       ANNOTATION_SEND, ANNOTATION_UNDO, ANNOTATION_RESULT };
+       ANNOTATION_SEND, ANNOTATION_UNDO, ANNOTATION_RESULT, FINISHED };
 static int mode, seconds;
 static const wchar_t *provider;
 static const char *result;
@@ -64,6 +64,7 @@ static const wchar_t *summary(void) {
     case ENDING: return L"Call ended";
     case SWITCHING: return L"Call changed";
     case SAVING: return L"Saving meeting";
+    case FINISHED: return L"Meeting transcript is ready";
     case SCREEN: return L"Recording screen";
     case ANNOTATION_SEND: return L"Send annotation to OpenCode";
     case ANNOTATION_UNDO: return L"Queued in OpenCode";
@@ -88,7 +89,7 @@ static void panel_paint(HWND window) {
     HBRUSH background = CreateSolidBrush(RGB(32, 32, 41));
     FillRect(dc, &paint.rcPaint, background);
     DeleteObject(background);
-    RECT title = {scale(15), scale(11), area.right - scale(15), scale(33)};
+    RECT title = {scale(15), scale(11), area.right - scale(mode == FINISHED ? 76 : 15), scale(33)};
     write_text(dc, title, provider, title_font, RGB(240, 238, 246), DT_LEFT);
     wchar_t status[112];
     int time = (int)((GetTickCount64() - started) / 1000);
@@ -105,18 +106,19 @@ static void panel_paint(HWND window) {
         time = seconds > time ? seconds - time : 1;
         swprintf(status, ARRAYSIZE(status), L"%ls · Stops in %d seconds", summary(), time);
         subtitle = status;
-    } else if (mode == RECORDING || mode == AUTOMATIC || mode == SCREEN) {
-        time += seconds;
+    } else if (mode == RECORDING || mode == AUTOMATIC || mode == SCREEN || mode == FINISHED) {
+        time = seconds + (mode == FINISHED ? 0 : time);
         swprintf(status, ARRAYSIZE(status), L"%ls · %d:%02d", summary(), time / 60, time % 60);
         subtitle = status;
     }
-    RECT detail = {title.left, title.bottom, title.right, scale(54)};
+    RECT detail = {title.left, title.bottom, area.right - scale(15), scale(54)};
     write_text(dc, detail, subtitle, body_font, mode == SCREEN ? RGB(255, 167, 171) : RGB(181, 177, 193), DT_LEFT);
     EndPaint(window, &paint);
 }
 
 static void button_paint(const DRAWITEMSTRUCT *item) {
-    BOOL primary = item->CtlID == 1 && (mode == OFFER || mode == OFFER_OPTIONS || mode == ANNOTATION_UNDO || countdown());
+    BOOL primary = item->CtlID == 1 && (mode == OFFER || mode == OFFER_OPTIONS || mode == ANNOTATION_UNDO ||
+                                       mode == FINISHED || countdown());
     BOOL pressed = (item->itemState & ODS_SELECTED) != 0;
     HBRUSH fill = CreateSolidBrush(primary ? (pressed ? RGB(193, 180, 238) : RGB(222, 214, 255)) :
                                            (pressed ? RGB(68, 66, 82) : RGB(49, 48, 63)));
@@ -147,9 +149,17 @@ static LRESULT CALLBACK panel(HWND window, UINT message, WPARAM w, LPARAM l) {
             announce(reply);
         }
         return 0;
+    case WM_APP + 2:
+        if (mode == FINISHED) {
+            HWND button = GetDlgItem(window, w == 'p' || w == 'P' ? 3 : 2);
+            SetWindowTextW(button, w == 'c' || w == 'p' ? L"Copied" : L"Copy failed");
+            InvalidateRect(button, NULL, TRUE);
+        }
+        return 0;
     case WM_TIMER: {
-        if (mode == ANNOTATION_SEND || mode == ANNOTATION_UNDO) annotation_pointer(window);
-        if (mode == ANNOTATION_UNDO && !annotation_held && GetTickCount64() - annotation_changed >= annotation_remaining) {
+        if (mode == ANNOTATION_SEND || mode == ANNOTATION_UNDO || mode == FINISHED) annotation_pointer(window);
+        if ((mode == ANNOTATION_UNDO || mode == FINISHED) && !annotation_held &&
+            GetTickCount64() - annotation_changed >= annotation_remaining) {
             DestroyWindow(window);
             return 0;
         }
@@ -173,6 +183,13 @@ static LRESULT CALLBACK panel(HWND window, UINT message, WPARAM w, LPARAM l) {
             result = "cancel";
         } else if (mode == ANNOTATION_UNDO && LOWORD(w) == 1) {
             result = "undo";
+        } else if (mode == FINISHED) {
+            if (LOWORD(w) == 2 || LOWORD(w) == 3) {
+                SetWindowTextW((HWND)l, L"Copying…");
+                InvalidateRect((HWND)l, NULL, TRUE);
+                if (!announce(LOWORD(w) == 2 ? "copy\n" : "prompt\n")) DestroyWindow(window);
+            } else if (LOWORD(w) == 1) result = "open";
+            else if (LOWORD(w) == 4) result = "dismiss";
         } else if (LOWORD(w) == 1) {
             result = countdown() ? "keep" : "stop";
         } else if (LOWORD(w) == 2) result = "stop";
@@ -203,14 +220,19 @@ static DWORD WINAPI watch_parent(void *window) {
     }
     char ignored;
     DWORD count;
-    ReadFile(input, &ignored, 1, &count, NULL);
+    if (mode == FINISHED) {
+        while (ReadFile(input, &ignored, 1, &count, NULL) && count)
+            PostMessageW(window, WM_APP + 2, (WPARAM)ignored, 0);
+    } else ReadFile(input, &ignored, 1, &count, NULL);
     PostMessageW(window, WM_CLOSE, 0, 0);
     return 0;
 }
 
 static BOOL button(HWND window, HINSTANCE instance, const wchar_t *label, int id, int x, int width) {
+    BOOL close = mode == FINISHED && id == 4;
     return CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-        scale(x), scale(64), scale(width), scale(29), window, (HMENU)(INT_PTR)id, instance, NULL) != NULL;
+        scale(x), scale(close ? 8 : 64), scale(width), scale(close ? 25 : 29),
+        window, (HMENU)(INT_PTR)id, instance, NULL) != NULL;
 }
 
 static BOOL announce(const char *message) {
@@ -239,7 +261,7 @@ static HMONITOR screen_monitor(const wchar_t *target) {
 int wmain(int argc, wchar_t **argv) {
     if (argc < 4 || argc > 6) return 2;
     const wchar_t *const modes[] = {L"offer", L"offer-options", L"recording", L"automatic", L"ending", L"switching",
-        L"saving", L"screen", L"annotation-send", L"annotation-undo", L"annotation-result"};
+        L"saving", L"screen", L"annotation-send", L"annotation-undo", L"annotation-result", L"finished"};
     while (mode < (int)ARRAYSIZE(modes) && wcscmp(modes[mode], argv[1])) mode++;
     wchar_t *end;
     long parsed = wcstol(argv[3], &end, 10);
@@ -265,7 +287,8 @@ int wmain(int argc, wchar_t **argv) {
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     body_font = CreateFontW(-scale(14), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
-    const wchar_t *title = mode == SCREEN ? L"Jaro Screen Recording" : mode == ANNOTATION_SEND ? L"Jaro Automatic Send" :
+    const wchar_t *title = mode == FINISHED ? L"Jaro Finished Meeting" : mode == SCREEN ? L"Jaro Screen Recording" :
+        mode == ANNOTATION_SEND ? L"Jaro Automatic Send" :
         mode == ANNOTATION_UNDO || mode == ANNOTATION_RESULT ? L"Jaro Annotation Delivery" : L"Jaro Meeting Controls";
     HWND window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         kind.lpszClassName, title,
@@ -289,6 +312,10 @@ int wmain(int argc, wchar_t **argv) {
     case ANNOTATION_RESULT: controls = TRUE; break;
     case ANNOTATION_SEND: controls = button(window, instance, L"Cancel send", 1, 204, 109); break;
     case ANNOTATION_UNDO: controls = button(window, instance, L"Undo send", 1, 204, 109); break;
+    case FINISHED: controls = button(window, instance, L"Open", 1, 15, 56) &&
+                             button(window, instance, L"Copy transcript", 2, 78, 107) &&
+                             button(window, instance, L"Copy agent prompt", 3, 192, 121) &&
+                             button(window, instance, L"Close", 4, 260, 53); break;
     case SCREEN: controls = button(window, instance, L"Stop & Save", 1, 204, 109) &&
                             (!allow_pen || button(window, instance, L"Toggle pen", 2, 96, 100)); break;
     default: controls = button(window, instance, L"Stop & Save", 1, 204, 109); break;
@@ -299,7 +326,7 @@ int wmain(int argc, wchar_t **argv) {
     if (region && !SetWindowRgn(window, region, FALSE)) DeleteObject(region);
     started = GetTickCount64();
     annotation_changed = started;
-    annotation_remaining = seconds * 1000ULL;
+    annotation_remaining = (mode == FINISHED ? 15 : seconds) * 1000ULL;
     HANDLE parent = CreateThread(NULL, 0, watch_parent, window, 0, NULL);
     if (!parent || !SetTimer(window, 1, mode == ANNOTATION_SEND ? 100 : 250, NULL) ||
         !SetWindowPos(window, HWND_TOPMOST, screen.rcWork.right - width - scale(24), screen.rcWork.top + scale(38),

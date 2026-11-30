@@ -223,6 +223,7 @@ type ActiveCapture = { sourceStatus?: CaptureSourceStatus; session?: string; dic
 export type DictationDestination = "dictation" | "history" | "output"
 export type WindowNavigation = {
   id: string
+  session?: string
   pane: DictationDestination | "settings" | "general" | "meetings" | "annotate" | "home" | "live-meeting" | "meeting-library" | "vocabulary" | "add-term"
 }
 
