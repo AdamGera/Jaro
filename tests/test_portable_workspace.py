@@ -32,6 +32,48 @@ from windows_capture import parse_audio_devices, WindowsMeetingRecording, Window
 
 
 class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_finished_meetings_stream_requires_a_local_sdk_subscriber(self):
+        from server import publish_finished_meeting, sdk_router
+
+        app = FastAPI()
+        app.include_router(sdk_router)
+        origin = "http://127.0.0.1:43721"
+        token = "a" * 64
+        configure_workspace(app, {"port": 43721, "token": token}, origin)
+        state = app.state
+        state.draining = False
+        state.meeting_subscriber = None
+        path = "/api/sdk/v1/meetings/events"
+        authorization = {"Authorization": f"Bearer {token}"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as client:
+            self.assertEqual((await client.get(path)).status_code, 401)
+            self.assertEqual((await client.get(path, headers={"Authorization": "Bearer wrong"})).status_code, 401)
+            self.assertEqual((await client.get(path, headers={**authorization, "Origin": origin})).status_code, 403)
+            self.assertIsNone(state.meeting_subscriber)
+            state.draining = True
+            self.assertEqual((await client.get(path, headers=authorization)).status_code, 503)
+            state.draining = False
+
+            identifier = str(uuid4())
+            subscriber = asyncio.create_task(client.get(path, headers=authorization))
+            try:
+                async with asyncio.timeout(2):
+                    while state.meeting_subscriber is None:
+                        await asyncio.sleep(0)
+                    self.assertEqual((await client.get(path, headers=authorization)).status_code, 409)
+                    publish_finished_meeting(state, identifier)
+                    state.meeting_subscriber.put_nowait(None)
+                    response = await subscriber
+                    self.assertEqual(response.status_code, 200)
+                    event, = response.text.strip().splitlines()
+                    self.assertEqual(json.loads(event.removeprefix("data: ")),
+                                     {"type": "meeting.finished", "id": identifier})
+                    self.assertIsNone(state.meeting_subscriber)
+            finally:
+                if not subscriber.done():
+                    subscriber.cancel()
+                    await asyncio.gather(subscriber, return_exceptions=True)
+
     @unittest.skipUnless(find_spec("dbus_fast"), "requires D-Bus client")
     async def test_wayland_portal_uses_persistence_only_for_supported_display_sessions(self):
         from linux_desktop_portal import ScreenCastPortal, Variant

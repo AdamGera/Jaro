@@ -1320,6 +1320,12 @@ async def meeting_events(request: Request):
     state = request.app.state
     if scheme.lower() != "bearer" or not hmac.compare_digest(token.encode(), state.native_token.encode()):
         raise HTTPException(401, "Valid Jard credentials are required.", headers={"WWW-Authenticate": "Bearer"})
+    return finished_meeting_stream(state)
+
+
+def finished_meeting_stream(state):
+    if state.draining:
+        raise HTTPException(503, "Jaro is preparing to close.")
     if state.meeting_subscriber is not None:
         raise HTTPException(409, "subscriber-busy")
     events = asyncio.Queue(maxsize=32)
@@ -6500,6 +6506,15 @@ async def sdk_models(request: Request):
     sdk_record(request)
     return {"models": [{"id": MODEL_ID, "ready": request.app.state.status == "ready",
                         "supportsLanguageDetection": True, "languages": LANGUAGE_OPTIONS}]}
+
+
+@sdk_router.get("/meetings/events")
+async def sdk_meeting_events(request: Request):
+    sdk_record(request)
+    state = request.app.state
+    if not getattr(state, "portable_workspace", False):
+        raise HTTPException(404, "This endpoint requires the portable Jaro desktop workspace.")
+    return finished_meeting_stream(state)
 
 
 async def sdk_desktop_request(state, action, *, timeout=11, **options):

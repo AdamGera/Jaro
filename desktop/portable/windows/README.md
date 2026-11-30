@@ -64,6 +64,8 @@ With Jaro running, use `jardctl meetings record --title "Design review"` to reco
 your microphone and computer audio. The title is optional. Use `jardctl meetings status`
 to check the recording, `jardctl meetings stop` to save it, and
 `jardctl meetings copy-last` to copy the active transcript once speech is available.
+
+Run `jardctl meetings watch` to receive the ID of each meeting as its final transcript commits. Each event is one JSON line. Use `jardctl meetings show <uuid>` to read the saved recording details. One watcher can connect to the running app at a time.
 Before then, Copy Last uses the latest finished transcript. With the engine running,
 `jardctl meetings show <uuid>` and `jardctl mcp` can read available live speech while
 the workspace is closed.

@@ -3,7 +3,7 @@ import argparse
 import asyncio
 from contextlib import ExitStack, closing, suppress
 import errno
-from http.client import IncompleteRead
+from http.client import HTTPConnection, HTTPException as HTTPProtocolError, IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -324,6 +324,34 @@ def watch_meetings(token):
             for line in response.iter_lines():
                 if line.startswith("data: "):
                     print(line.removeprefix("data: "), flush=True)
+
+
+def watch_portable_meetings(root):
+    from sdk_discovery import read_sdk_record
+    from sdk_embedded import SDK_PATH, verify_service
+
+    try:
+        record = read_sdk_record(root)
+    except RuntimeError as error:
+        if isinstance(error.__cause__, FileNotFoundError):
+            raise RuntimeError("Open Jaro before watching for finished meetings.") from error
+        raise
+    try:
+        with closing(HTTPConnection("127.0.0.1", record["port"], timeout=3)) as connection:
+            verify_service(connection, record)
+            connection.sock.settimeout(30)
+            connection.request("GET", SDK_PATH + "/meetings/events",
+                               headers={"Authorization": "Bearer " + record["token"]})
+            with connection.getresponse() as response:
+                if response.status == 409:
+                    raise RuntimeError("Another subscriber is already watching for finished meetings.")
+                if response.status != 200:
+                    raise RuntimeError("This Jaro workspace cannot stream finished meetings.")
+                for line in response:
+                    if line.startswith(b"data: "):
+                        print(line[6:].decode("utf-8").rstrip("\r\n"), flush=True)
+    except HTTPProtocolError as error:
+        raise RuntimeError("Could not read finished meetings from the running Jaro workspace.") from error
 
 
 def portable_engine_health(root, *, require_desktop=False):
@@ -798,7 +826,7 @@ def build_parser():
     meeting_record.add_argument("--title", help="Name the meeting when recording starts.")
     meeting_delete = meeting_actions.add_parser("delete", parents=[json_parent], help="Move a saved meeting and its files to Trash.")
     meeting_delete.add_argument("id", type=UUID, help="Full meeting UUID from meetings list.")
-    meeting_actions.add_parser("watch", help="Stream finished meeting IDs as JSON lines (macOS).")
+    meeting_actions.add_parser("watch", help="Stream finished meeting IDs as JSON lines.")
     _add_recording_read_subparsers(meeting_actions, target_flag="--meeting", json_parent=json_parent)
 
     annotate = actions.add_parser("annotate", aliases=["capture"], help="Control live annotations and read saved captures.")
@@ -1099,7 +1127,6 @@ def main():
             dictate.error("--print requires start or stop")
     if sys.platform != "darwin" and (
         args.command in MACOS_ONLY_COMMANDS
-        or (args.command == "meetings" and args.action == "watch")
         or (os.name == "nt" and args.command == "transforms")
     ):
         parser.error(f"`jardctl {args.command}` is only available on macOS.")
@@ -1246,6 +1273,9 @@ def main():
             else:
                 print("The meeting is archived and waiting to move to Trash." if result["trashPending"]
                       else "Moved the meeting to Trash.")
+            return
+        if args.command == "meetings" and args.action == "watch" and sys.platform in ("win32", "linux"):
+            watch_portable_meetings(root)
             return
         if args.command == "meetings" and args.action in ("status", "record", "stop", "copy-last") and sys.platform in ("win32", "linux"):
             title = getattr(args, "title", None) or ""
