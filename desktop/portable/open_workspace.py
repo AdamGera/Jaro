@@ -271,7 +271,7 @@ def run_window(instance, host, engine, tray, environment, *, update_startup=None
                 forwarding = False
             pending = b""
             while engine.poll() is None:
-                if update_startup is not None:
+                if update_startup is not None and window.poll() is None:
                     if confirm_update_startup(update_startup, tray):
                         update_startup = None
                     elif time.monotonic() >= startup_deadline:
@@ -285,7 +285,7 @@ def run_window(instance, host, engine, tray, environment, *, update_startup=None
                     result = window.wait(timeout=0.2)
                 except subprocess.TimeoutExpired:
                     continue
-                if update_startup is not None and not confirm_update_startup(update_startup, tray):
+                if result == 0 and update_startup is not None and not confirm_update_startup(update_startup, tray):
                     return 1
                 return result
             return 1 if update_startup is not None else engine.returncode

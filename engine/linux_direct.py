@@ -381,10 +381,17 @@ def start_updated_workspace(launcher, payload, staging, environment, *, legacy_t
                                start_new_session=sys.platform != "win32")
     until = time.monotonic() + UPDATE_STARTUP_SECONDS
     while True:
-        if startup_confirmed(staging):
+        # A startup receipt can outlive a launcher that has already crashed.
+        confirmed = startup_confirmed(staging)
+        result = process.poll()
+        if result is not None:
+            if result != 0:
+                with suppress(OSError):
+                    receipt.unlink(missing_ok=True)
+                return False
+            return confirmed or startup_confirmed(staging)
+        if confirmed:
             return True
-        if process.poll() is not None:
-            return startup_confirmed(staging)
         if time.monotonic() >= until:
             if sys.platform == "win32" and not (payload / WINDOWS_OWNED_STARTUP).is_file():
                 return None  # An older launcher can leave its children running.

@@ -598,6 +598,33 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse((tray / linux_direct.WINDOW_REQUEST).exists())
             self.assertFalse((tray / "window-pid").exists())
 
+    def test_workspace_crash_after_connecting_does_not_confirm_update(self):
+        portable = Path(__file__).resolve().parents[1] / "desktop/portable"
+        with patch.object(sys, "path", [str(portable), *sys.path]):
+            run_window = run_path(str(portable / "open_workspace.py"))["run_window"]
+        for exit_status in (0, 1):
+            for before_poll in (False, True):
+                with self.subTest(exit_status=exit_status, before_poll=before_poll), TemporaryDirectory() as directory:
+                    tray = Path(directory)
+                    instance = SimpleNamespace(pid=tray / "instance-pid", set_window=Mock(), take_activation=lambda: None)
+                    engine = SimpleNamespace(poll=lambda: None)
+                    connected = tray / linux_direct.WORKSPACE_CONNECTED
+                    if before_poll:
+                        connected.touch()
+
+                    def finish(timeout):
+                        connected.touch()
+                        window.poll.return_value = exit_status
+                        return exit_status
+
+                    with (patch("subprocess.Popen") as start, patch("os.set_blocking")):
+                        window = start.return_value.__enter__.return_value
+                        window.poll.return_value = exit_status if before_poll else None
+                        window.wait.side_effect = finish
+                        actual = run_window(instance, "host", engine, tray, dict(os.environ), update_startup=tray)
+                    self.assertEqual(actual, exit_status)
+                    self.assertEqual((tray / linux_direct.STARTUP_RECEIPT).exists(), exit_status == 0)
+
     def test_windows_webview_profile_stays_with_the_library_across_versions(self):
         portable = Path(__file__).resolve().parents[1] / "desktop/portable"
         with patch.object(sys, "path", [str(portable), *sys.path]):
@@ -1657,6 +1684,26 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse(linux_direct.start_updated_workspace("launcher", payload, payload, environment, legacy_timeout=1))
                 command = f"from pathlib import Path; import time; time.sleep(.1); Path({str(receipt)!r}).write_bytes(b'ready\\n')"
                 self.assertTrue(linux_direct.start_updated_workspace("launcher", payload, payload, environment, legacy_timeout=1))
+
+    def test_update_rejects_a_ready_receipt_from_a_launcher_that_failed(self):
+        with TemporaryDirectory() as directory:
+            payload = Path(directory)
+            (payload / linux_direct.STARTUP_CAPABILITY).touch()
+            receipt = payload / linux_direct.STARTUP_RECEIPT
+            real_popen = subprocess.Popen
+            for exit_status in (0, 1):
+                with self.subTest(exit_status=exit_status):
+                    command = f"from pathlib import Path; Path({str(receipt)!r}).write_bytes(b'ready\\n'); raise SystemExit({exit_status})"
+
+                    def start(_args, **options):
+                        process = real_popen([sys.executable, "-c", command], **options)
+                        process.wait(timeout=3)
+                        return process
+
+                    with patch("linux_direct.subprocess.Popen", side_effect=start):
+                        self.assertEqual(linux_direct.start_updated_workspace("launcher", payload, payload, os.environ,
+                                                                              legacy_timeout=1), exit_status == 0)
+                    self.assertEqual(receipt.exists(), exit_status == 0)
 
     @unittest.skipIf(sys.platform == "win32", "POSIX startup process group")
     def test_startup_timeout_stops_only_the_owned_probe_group(self):
