@@ -1,5 +1,6 @@
 #import "../jard_updater.h"
 #import <assert.h>
+#import <unistd.h>
 
 int main(int argc, const char **argv) {
     @autoreleasepool {
@@ -28,7 +29,18 @@ int main(int argc, const char **argv) {
             assert(JardIsUpdateStartupProbe() != quitOnly);
             [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.3]];
             assert([NSFileManager.defaultManager fileExistsAtPath:stagePath]);
-            if ([[bundle objectForInfoDictionaryKey:@"FixtureFailsAtLaunch"] boolValue]) return 2;
+            NSString *action = [bundle objectForInfoDictionaryKey:@"FixtureLaunchAction"];
+            if ([action isEqual:@"failed launch"]) return 2;
+            if ([action isEqual:@"failed after receipt"]) {
+                JardConfirmUpdateStartup();
+                _exit(2);
+            }
+            if ([action isEqual:@"clean early quit"] || [action isEqual:@"legacy early quit"]) {
+                if ([action isEqual:@"legacy early quit"]) JardConfirmUpdateStartup();
+                else JardConfirmUpdateQuit();
+                [@"new version quit intentionally" writeToURL:marker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                return 0;
+            }
             [updater confirmStartup];
             NSDate *until = [NSDate dateWithTimeIntervalSinceNow:8];
             while ([NSFileManager.defaultManager fileExistsAtPath:stagePath] && until.timeIntervalSinceNow > 0)

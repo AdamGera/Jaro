@@ -89,7 +89,6 @@ def run(package, models, menu_host=None, *, clone_models=False, drafts_only=Fals
             # Exercise the final refresh against an unavailable feed without reaching the production channel.
             info["JardUpdates"]["feed_url"] = "https://127.0.0.1:9/native-update.json"
             info["JardUpdates"].pop("rollout_url", None)
-            info["JardUpdateStartupConfirmation"] = True
             executable.unlink()
             subprocess.run(["/bin/cp", "-p", menu_host, executable], check=True)
         manifest.unlink()

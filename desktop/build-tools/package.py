@@ -331,7 +331,7 @@ def assemble(app, updates, transforms, speech, cli):
         info = plistlib.load(data)
     info.update({
         "JardUpdates": updates,
-        "JardUpdateStartupConfirmation": 2,
+        "JardUpdateStartupConfirmation": 3,
         "JardOfflineSettingsProtocol": 1,
         "LSMinimumSystemVersion": "26.0",
         "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},

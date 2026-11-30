@@ -6,6 +6,7 @@ NSTask *JardScheduleRelaunch(NSURL *bundle, NSString **reason);
 int JardRunUpdateRelaunch(int argc, const char *argv[]);
 BOOL JardIsUpdateStartupProbe(void);
 void JardConfirmUpdateStartup(void);
+void JardConfirmUpdateQuit(void);
 
 typedef void (^JardUpdateInstallReply)(BOOL applied, NSString *reason);
 

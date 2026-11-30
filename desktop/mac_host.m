@@ -2270,6 +2270,7 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     [self.input closeAndReturnError:nil];
     self.input = nil;
     // EOF lets the helper finalize any accepted audio and release its client lease.
+    if (!self.closingFailedUpdate) JardConfirmUpdateQuit();
 }
 @end
 

@@ -4,8 +4,10 @@
 #import <Security/Security.h>
 #import <errno.h>
 #import <fcntl.h>
+#import <libproc.h>
 #import <stdio.h>
 #import <sys/file.h>
+#import <sys/proc.h>
 #import <sys/stat.h>
 #import <unistd.h>
 
@@ -21,6 +23,7 @@ static NSString *const channelKey = @"JardUpdateChannel";
 static NSString *const rolloutBucketKey = @"JardUpdateRolloutBucket";
 static NSString *const stagePrefix = @".jard-update-";
 static const char startupReceipt[] = ".startup-ready";
+static const char startupQuitReceipt[] = ".startup-quit";
 static const int64_t feedLimit = 64 * 1024;
 static const int64_t rolloutFeedLimit = 128 * 1024;
 static const uint64_t archiveLimit = 4ULL * 1024 * 1024 * 1024;
@@ -572,33 +575,48 @@ BOOL JardIsUpdateStartupProbe(void) {
     return updateStartupStage() != nil;
 }
 
-void JardConfirmUpdateStartup(void) {
+static void writeUpdateStartupReceipt(const char *name) {
     NSURL *stage = updateStartupStage();
     if (!stage) return;
     int directory = open(stage.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (directory < 0) return;
-    int receipt = openat(directory, startupReceipt, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    int receipt = openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (receipt >= 0) {
         pid_t process = getpid();
-        if (write(receipt, &process, sizeof(process)) != sizeof(process)) unlinkat(directory, startupReceipt, 0);
+        if (write(receipt, &process, sizeof(process)) != sizeof(process)) unlinkat(directory, name, 0);
         close(receipt);
     }
     close(directory);
 }
 
-static BOOL updateStartupConfirmed(int directory) {
-    int receipt = openat(directory, startupReceipt, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (receipt < 0) return NO;
+void JardConfirmUpdateStartup(void) {
+    writeUpdateStartupReceipt(startupReceipt);
+}
+
+void JardConfirmUpdateQuit(void) {
+    writeUpdateStartupReceipt(startupQuitReceipt);
+    JardConfirmUpdateStartup();  // Older update supervisors only read the ready receipt.
+}
+
+static pid_t updateStartupProcess(int directory, const char *name) {
+    int receipt = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (receipt < 0) return 0;
     pid_t confirmed = 0;
     BOOL ready = read(receipt, &confirmed, sizeof(confirmed)) == sizeof(confirmed) && confirmed > 1;
     close(receipt);
-    return ready;
+    return ready ? confirmed : 0;
+}
+
+static BOOL updateStartupProcessRunning(pid_t process) {
+    struct proc_bsdinfo info;
+    return proc_pidinfo(process, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) == sizeof(info) && info.pbi_status != SZOMB;
 }
 
 static JardUpdateStartup reopenUpdate(NSURL *installed, NSURL *stage, int lease) {
     BOOL rolledBack = stage == nil;
     NSInteger confirmation = rolledBack ? 0 : [updateBundleInfo(installed)[@"JardUpdateStartupConfirmation"] integerValue];
     BOOL canConfirm = confirmation > 0;
+    BOOL distinguishesQuit = confirmation >= 3;
     NSMutableArray *arguments = NSMutableArray.array;
     if (!rolledBack) [arguments addObject:@"-W"];
     appendRelaunchEnvironment(arguments);
@@ -619,9 +637,15 @@ static JardUpdateStartup reopenUpdate(NSURL *installed, NSURL *stage, int lease)
     NSTimeInterval until = NSProcessInfo.processInfo.systemUptime + grace;
     @try {
         do {
-            if (canConfirm && updateStartupConfirmed(lease)) return JardUpdateStartupReady;
-            if (!task.running)
-                return rolledBack && task.terminationStatus == 0 ? JardUpdateStartupReady : JardUpdateStartupFailed;
+            pid_t confirmed = canConfirm ? updateStartupProcess(lease, startupReceipt) : 0;
+            BOOL waiting = task.running;
+            if (confirmed && (!distinguishesQuit || (waiting && updateStartupProcessRunning(confirmed))))
+                return JardUpdateStartupReady;
+            if (!waiting) {
+                // open -W reports the launch, not the app's exit status.
+                BOOL quit = distinguishesQuit && updateStartupProcess(lease, startupQuitReceipt);
+                return task.terminationStatus == 0 && (rolledBack || quit) ? JardUpdateStartupReady : JardUpdateStartupFailed;
+            }
             usleep(50 * 1000);
         } while (NSProcessInfo.processInfo.systemUptime < until);
         return canConfirm || rolledBack ? JardUpdateStartupPending : JardUpdateStartupReady;
@@ -654,6 +678,7 @@ int JardRunUpdateRelaunch(int argc, const char *argv[]) {
         // The parent may have failed or aborted before the exchange.
         if (!directoryMatchesIdentity(installed, &incoming) || !directoryMatchesIdentity(candidate, &previous)) return 1;
         unlinkat(lease, startupReceipt, 0);
+        unlinkat(lease, startupQuitReceipt, 0);
         JardUpdateStartup startup = reopenUpdate(installed, stage, lease);
         if (startup == JardUpdateStartupPending) return 1;
         if (startup == JardUpdateStartupFailed) {
