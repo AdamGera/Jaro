@@ -110,6 +110,8 @@ In the same section, choose **Language** to give Rumble2 Flash a spoken-language
 
 Choose **Top**, **Bottom**, or **Off** under **Settings → Dictation → Feedback** to place the recording indicator. It leaves the focused app and pointer input alone. Wayland uses a layer-shell surface where available, or the existing XWayland display on desktops without layer-shell.
 
+The visible indicator exposes **Recording** and **Transcribing** to screen readers and announces each change without moving focus.
+
 Use the same section to mute dictation cues, choose a sound style, preview its start sound, or set cue volume. Jaro uses the default playback device.
 
 Under **While dictating**, choose whether to leave playback alone, mute or lower other apps on the default output, or pause compatible media players. Jaro restores playback when the take ends and preserves volume changes you make during the take.

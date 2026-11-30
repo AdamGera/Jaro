@@ -23,7 +23,8 @@ typedef struct {
     double level;
 } Meter;
 
-static inline void meter_read(Meter *meter, const char *data, unsigned int length) {
+static inline int meter_read(Meter *meter, const char *data, unsigned int length) {
+    int received = 0;
     for (unsigned int i = 0; i < length; i++) {
         if (data[i] != '\n') {
             if (meter->used < sizeof(meter->line) - 1) meter->line[meter->used++] = data[i];
@@ -32,6 +33,7 @@ static inline void meter_read(Meter *meter, const char *data, unsigned int lengt
         meter->line[meter->used] = '\0';
         if (meter->used == 1 && meter->line[0] == 'P') {
             meter->processing = 1;
+            received = 1;
         } else if (meter->line[0] == 'R') {
             unsigned int level = 0;
             for (unsigned int j = 1; j < meter->used && level < 100; j++) {
@@ -41,9 +43,11 @@ static inline void meter_read(Meter *meter, const char *data, unsigned int lengt
             }
             meter->processing = 0;
             meter->level = (level > 100 ? 100 : level) / 100.0;
+            received = 1;
         }
         meter->used = 0;
     }
+    return received;
 }
 
 #endif

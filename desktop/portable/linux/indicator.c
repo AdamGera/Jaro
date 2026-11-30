@@ -14,6 +14,7 @@
 static Meter meter;
 static gint64 started;
 static GMainLoop *loop;
+static int announced_stage = -1;
 
 static gboolean clear_capture_cards(gpointer data) {
     GtkWindow *window = data;
@@ -110,12 +111,20 @@ static gboolean frame(GtkWidget *widget, GdkFrameClock *clock, gpointer data) {
 }
 
 static gboolean receive(GIOChannel *pipe, GIOCondition event, gpointer data) {
-    (void)pipe; (void)data;
+    (void)pipe;
     if (event & G_IO_IN) {
         char buffer[256];
         ssize_t bytes = read(STDIN_FILENO, buffer, sizeof(buffer));
         if (bytes > 0) {
-            meter_read(&meter, buffer, (unsigned int)bytes);
+            if (meter_read(&meter, buffer, (unsigned int)bytes) && meter.processing != announced_stage) {
+                GtkWidget *status = GTK_WIDGET(data);
+                const char *label = meter.processing ? "Transcribing" : "Recording";
+                announced_stage = meter.processing;
+                gtk_accessible_update_property(GTK_ACCESSIBLE(status), GTK_ACCESSIBLE_PROPERTY_LABEL, label, -1);
+                // The window can announce before a screen reader queries the label.
+                gtk_accessible_announce(GTK_ACCESSIBLE(gtk_widget_get_root(status)), label,
+                                        GTK_ACCESSIBLE_ANNOUNCEMENT_PRIORITY_LOW);
+            }
             return G_SOURCE_CONTINUE;
         }
     }
@@ -184,6 +193,7 @@ int main(int argc, char **argv) {
     gboolean bottom = strcmp(argv[1], "bottom") == 0;
     GtkWindow *window = GTK_WINDOW(gtk_window_new());
     gtk_window_set_title(window, "Jaro Dictation Indicator");
+    gtk_accessible_update_property(GTK_ACCESSIBLE(window), GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, "Dictation", -1);
     gtk_window_set_decorated(window, FALSE);
     gtk_window_set_resizable(window, FALSE);
     gtk_window_set_default_size(window, METER_WIDTH, METER_HEIGHT);
@@ -204,7 +214,8 @@ int main(int argc, char **argv) {
         gtk_layer_set_margin(window, edge, METER_MARGIN);
         gtk_layer_set_exclusive_zone(window, 0);
     }
-    GtkWidget *area = gtk_drawing_area_new();
+    GtkWidget *area = g_object_new(GTK_TYPE_DRAWING_AREA, "accessible-role", GTK_ACCESSIBLE_ROLE_LABEL, NULL);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(area), GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, "Dictation", -1);
     gtk_window_set_child(window, area);
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(area), paint, NULL, NULL);
     gtk_widget_realize(GTK_WIDGET(window));
@@ -214,7 +225,7 @@ int main(int argc, char **argv) {
     gdk_surface_set_input_region(surface, empty);
     cairo_region_destroy(empty);
     GIOChannel *pipe = g_io_channel_unix_new(STDIN_FILENO);
-    g_io_add_watch(pipe, G_IO_IN | G_IO_HUP | G_IO_ERR | G_IO_NVAL, receive, NULL);
+    g_io_add_watch(pipe, G_IO_IN | G_IO_HUP | G_IO_ERR | G_IO_NVAL, receive, area);
     g_io_channel_unref(pipe);
     started = g_get_monotonic_time();
     gtk_widget_add_tick_callback(area, frame, NULL, NULL);
