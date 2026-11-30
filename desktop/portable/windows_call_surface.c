@@ -11,6 +11,7 @@
 enum { OFFER, OFFER_OPTIONS, RECORDING, AUTOMATIC, ENDING, SWITCHING, SAVING, SCREEN,
        ANNOTATION_SEND, ANNOTATION_UNDO, ANNOTATION_RESULT, FINISHED };
 enum { CARD_WIDTH = 328, LIVE_HEIGHT = 145, LIVE_WARNING_HEIGHT = 169, AUDIO_NOTICE = 5 };
+enum { FINISHED_STAY_MS = 15000 };
 static int mode, seconds;
 static const wchar_t *provider;
 static const char *result;
@@ -59,6 +60,15 @@ static BOOL meeting_live(void) {
 
 static int scale(int px) {
     return MulDiv(px, dpi, 96);
+}
+
+static ULONGLONG panel_remaining(ULONGLONG now) {
+    ULONGLONG elapsed = annotation_held ? 0 : now - annotation_changed;
+    return elapsed < annotation_remaining ? annotation_remaining - elapsed : 0;
+}
+
+static RECT finished_track(void) {
+    return (RECT){scale(15), scale(98), scale(CARD_WIDTH - 15), scale(101)};
 }
 
 static void round_card(HWND window, int width, int height) {
@@ -118,11 +128,11 @@ static void panel_paint(HWND window) {
     RECT title = {scale(15), scale(11), area.right - scale(mode == FINISHED ? 76 : 15), scale(33)};
     write_text(dc, title, provider, title_font, RGB(240, 238, 246), DT_LEFT);
     wchar_t status[112];
-    int time = (int)((GetTickCount64() - started) / 1000);
+    ULONGLONG now = GetTickCount64();
+    int time = (int)((now - started) / 1000);
     const wchar_t *subtitle = summary();
     if (mode == ANNOTATION_SEND && !annotation_held) {
-        ULONGLONG elapsed = GetTickCount64() - annotation_changed;
-        time = elapsed < annotation_remaining ? (int)((annotation_remaining - elapsed + 999) / 1000) : 0;
+        time = (int)((panel_remaining(now) + 999) / 1000);
         if (time) swprintf(status, ARRAYSIZE(status), L"Sending to OpenCode in %d…", time);
         else swprintf(status, ARRAYSIZE(status), L"Verifying the OpenCode destination…");
         subtitle = status;
@@ -139,6 +149,15 @@ static void panel_paint(HWND window) {
     }
     RECT detail = {title.left, title.bottom, area.right - scale(15), scale(54)};
     write_text(dc, detail, subtitle, body_font, mode == SCREEN ? RGB(255, 167, 171) : RGB(181, 177, 193), DT_LEFT);
+    if (mode == FINISHED) {
+        RECT track = finished_track();
+        HBRUSH brush = (HBRUSH)GetStockObject(DC_BRUSH);
+        SetDCBrushColor(dc, RGB(73, 72, 88));
+        FillRect(dc, &track, brush);
+        track.right = track.left + MulDiv(track.right - track.left, (int)panel_remaining(now), FINISHED_STAY_MS);
+        SetDCBrushColor(dc, RGB(191, 179, 238));
+        FillRect(dc, &track, brush);
+    }
     EndPaint(window, &paint);
 }
 
@@ -196,13 +215,12 @@ static LRESULT CALLBACK panel(HWND window, UINT message, WPARAM w, LPARAM l) {
         return 0;
     case WM_TIMER: {
         if (mode == ANNOTATION_SEND || mode == ANNOTATION_UNDO || mode == FINISHED) annotation_pointer(window);
-        if ((mode == ANNOTATION_UNDO || mode == FINISHED) && !annotation_held &&
-            GetTickCount64() - annotation_changed >= annotation_remaining) {
+        if ((mode == ANNOTATION_UNDO || mode == FINISHED) && !annotation_held && !panel_remaining(GetTickCount64())) {
             DestroyWindow(window);
             return 0;
         }
-        RECT status = {0, scale(33), scale(CARD_WIDTH), scale(54)};
-        InvalidateRect(window, &status, FALSE);
+        RECT change = mode == FINISHED ? finished_track() : (RECT){0, scale(33), scale(CARD_WIDTH), scale(54)};
+        InvalidateRect(window, &change, FALSE);
         return 0;
     }
     case WM_COMMAND:
@@ -378,9 +396,9 @@ int wmain(int argc, wchar_t **argv) {
     round_card(window, width, height);
     started = GetTickCount64();
     annotation_changed = started;
-    annotation_remaining = (mode == FINISHED ? 15 : seconds) * 1000ULL;
+    annotation_remaining = mode == FINISHED ? FINISHED_STAY_MS : seconds * 1000ULL;
     HANDLE parent = CreateThread(NULL, 0, watch_parent, window, 0, NULL);
-    if (!parent || !SetTimer(window, 1, mode == ANNOTATION_SEND ? 100 : 250, NULL) ||
+    if (!parent || !SetTimer(window, 1, mode == ANNOTATION_SEND || mode == FINISHED ? 100 : 250, NULL) ||
         !SetWindowPos(window, HWND_TOPMOST, screen.rcWork.right - width - scale(24), screen.rcWork.top + scale(38),
                       width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE)) return 3;
     if (mode == SCREEN && !announce("ready\n")) return 3;

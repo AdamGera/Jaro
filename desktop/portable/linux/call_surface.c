@@ -11,6 +11,7 @@ static gboolean notification_closed;
 static GMainLoop *loop;
 static GtkLabel *detail, *audio_notice;
 static GtkButton *copy_transcript, *copy_prompt;
+static GtkProgressBar *finished_progress;
 static GDBusConnection *notification_connection;
 static const char *notification_name;
 static unsigned int missing_audio;
@@ -96,7 +97,8 @@ static const char *summary(void) {
 
 static gboolean tick(gpointer data) {
     (void)data;
-    int elapsed = (int)((g_get_monotonic_time() - started) / G_USEC_PER_SEC);
+    gint64 elapsed = g_get_monotonic_time() - started;
+    int elapsed_seconds = (int)(elapsed / G_USEC_PER_SEC);
     char label[96];
     if (annotation_send()) {
         show_annotation_countdown();
@@ -106,12 +108,14 @@ static gboolean tick(gpointer data) {
         else if (left > 0) g_snprintf(label, sizeof(label), "Sending to OpenCode in %d…", (int)((left + G_USEC_PER_SEC - 1) / G_USEC_PER_SEC));
         else g_snprintf(label, sizeof(label), "Verifying the OpenCode destination…");
     } else if (!strcmp(mode, "annotation-undo") || meeting_finished()) {
-        if (!annotation_held && g_get_monotonic_time() - started >= annotation_remaining) g_main_loop_quit(loop);
+        gint64 left = MAX(0, annotation_remaining - (annotation_held ? 0 : elapsed));
+        if (finished_progress) gtk_progress_bar_set_fraction(finished_progress, (double)left / (finished_seconds * G_USEC_PER_SEC));
+        if (!annotation_held && !left) g_main_loop_quit(loop);
         return G_SOURCE_CONTINUE;
     } else if (countdown())
-        g_snprintf(label, sizeof(label), "%s · Stops in %d seconds", summary(), MAX(1, seconds - elapsed));
+        g_snprintf(label, sizeof(label), "%s · Stops in %d seconds", summary(), MAX(1, seconds - elapsed_seconds));
     else {
-        int time = seconds + elapsed;
+        int time = seconds + elapsed_seconds;
         g_snprintf(label, sizeof(label), "%s · %d:%02d", summary(), time / 60, time % 60);
     }
     gtk_label_set_text(detail, label);
@@ -275,7 +279,10 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
         ".call-card button { padding: 3px 11px; background: #30303c; color: #f0eef6; border: 1px solid #494858;"
         " border-radius: 9px; box-shadow: none; text-shadow: none; }"
         ".call-card button.primary { background: #ded6ff; color: #252238; border-color: #ded6ff; }"
-        ".call-card button:hover { opacity: .86; }");
+        ".call-card button:hover { opacity: .86; }"
+        ".call-expiry trough, .call-expiry progress { min-height: 3px; min-width: 0; border: 0; border-radius: 2px; }"
+        ".call-expiry trough { background: #494858; }"
+        ".call-expiry progress { background: #bfb3ee; }");
     gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
                                                GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);
@@ -367,6 +374,14 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
     }
     if (gtk_widget_get_first_child(GTK_WIDGET(buttons))) gtk_box_append(GTK_BOX(card), GTK_WIDGET(buttons));
     else g_object_unref(g_object_ref_sink(buttons));
+    if (meeting_finished()) {
+        GtkWidget *track = gtk_progress_bar_new();
+        finished_progress = GTK_PROGRESS_BAR(track);
+        gtk_widget_add_css_class(track, "call-expiry");
+        gtk_widget_set_margin_top(track, 4);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(track), GTK_ACCESSIBLE_PROPERTY_LABEL, "Time before card closes", -1);
+        gtk_box_append(GTK_BOX(card), track);
+    }
     if (meeting_live()) {
         audio_notice = GTK_LABEL(gtk_label_new(NULL));
         gtk_label_set_xalign(audio_notice, 0);
@@ -377,7 +392,7 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
     gtk_widget_realize(GTK_WIDGET(window));
     if (x11) place_x11(gtk_native_get_surface(GTK_NATIVE(window)));
     if (timer) tick(NULL);
-    guint timer_id = timer ? g_timeout_add(250, tick, NULL) : 0;
+    guint timer_id = timer ? g_timeout_add(meeting_finished() ? 100 : 250, tick, NULL) : 0;
     if (annotation_send() && !annotation_layer) gtk_window_present(window);
     else gtk_widget_set_visible(GTK_WIDGET(window), TRUE);
     if (annotation_send()) show_annotation_countdown();
