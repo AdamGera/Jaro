@@ -37,6 +37,7 @@ type DictationStatus = {
   configurable: boolean
   keyboardAllowed?: boolean
   pasteAuthorizing?: boolean
+  pasteNeedsWtype?: boolean
   savedVirtualPaste?: boolean
   commandPrefix?: string
   commandMode?: boolean
@@ -647,14 +648,16 @@ export function PortableDictationSettings({ visible, disabled, languages, output
         </div>
       </SettingRow>}
       {wayland && status.enabled && <SettingRow icon={Clipboard} title={t("Automatic paste")} label={false}
-        detail={t("Allow keyboard and clipboard access to paste into the active field. Supported desktops can remember this access.")}>
+        detail={t(status.pasteNeedsWtype ? "Install wtype to enable automatic paste on this desktop."
+          : "Allow keyboard and clipboard access to paste into the active field. Supported desktops can remember this access.")}>
         <div className="dictation-row-actions">
           {status.savedVirtualPaste && !status.keyboardAllowed && !status.pasteAuthorizing &&
             <Button size="sm" variant="outline" disabled={pending || status.phase !== "idle"}
               onClick={() => void configure("/disable-paste")}>{t("Forget saved access")}</Button>}
           <Button size="sm" variant="outline" disabled={pending || status.phase !== "idle"}
             onClick={() => void configure(status.pasteAuthorizing ? "/cancel-approval" : status.keyboardAllowed ? "/disable-paste" : "/allow-paste")}>
-            {t(status.pasteAuthorizing ? "Cancel approval" : status.keyboardAllowed ? "Disable paste" : "Allow paste")}
+            {t(status.pasteAuthorizing ? "Cancel approval" : status.keyboardAllowed ? "Disable paste"
+              : status.pasteNeedsWtype ? "Try again" : "Allow paste")}
           </Button>
         </div>
       </SettingRow>}

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from annotation_assets import staged_annotation_paths
 import cli_completion
@@ -473,6 +473,20 @@ class CliAndMcpTests(unittest.TestCase):
             self.assertEqual(jardctl.start_portable_desktop(self.library_root),
                              {"status": "running", "engine": "ready", "changed": False})
             spawn.assert_not_called()
+
+    def test_windows_start_retries_without_breakaway_if_the_job_forbids_it(self):
+        launcher = self.root / "Jaro.exe"
+        child = Mock()
+        child.poll.return_value = None
+        with (patch.object(jardctl.sys, "platform", "win32"),
+              patch.object(jardctl, "portable_engine_health", side_effect=[None, {"status": "ready", "workspaceOpen": True}]),
+              patch.object(jardctl, "open_log", return_value=io.BytesIO()),
+              patch.object(jardctl.subprocess, "DETACHED_PROCESS", 8, create=True),
+              patch.object(jardctl.subprocess, "CREATE_NEW_PROCESS_GROUP", 512, create=True),
+              patch.object(jardctl.subprocess, "CREATE_BREAKAWAY_FROM_JOB", 16_777_216, create=True),
+              patch.object(jardctl.subprocess, "Popen", side_effect=[PermissionError, child]) as spawn):
+            self.assertEqual(jardctl.start_portable_desktop(self.library_root, launcher=launcher)["status"], "running")
+        self.assertEqual([call.kwargs["creationflags"] for call in spawn.call_args_list], [16_777_736, 520])
 
     def test_mac_restart_opens_closed_app_and_leaves_busy_or_unreachable_hosts_alone(self):
         launcher = self.root / "Jaro.app"

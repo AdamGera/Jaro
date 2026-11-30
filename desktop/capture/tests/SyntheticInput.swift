@@ -8,6 +8,7 @@ private struct SyntheticSystemFallback: MeetingSystemAudioConnection {
     let packets: Task<Void, Never>?
     var onStop: (() -> Void)?
     var failsAfter: Double? = nil
+    var hasDeliveredAudio: Bool { packets != nil }
 
     var readiness: MeetingSystemAudioReadiness {
         if let failsAfter, hostSeconds() - openedAt >= failsAfter { return .failed }

@@ -1540,6 +1540,7 @@ class MacBridge:
                         system=event["system"],
                         microphone=event["microphone"],
                         **({"micRms": event["micRms"]} if "micRms" in event else {}),
+                        **({"hasMicSamples": event["hasMicSamples"]} if "hasMicSamples" in event else {}),
                         **({"meetingRms": event["meetingRms"]} if meeting and "meetingRms" in event else {}),
                     )
                 elif kind == "sourceChanged" and take.started:

@@ -14,6 +14,7 @@
   },
   "messages": {
     "pl": {
+      "Install wtype to enable automatic paste on this desktop.": "Zainstaluj wtype, aby włączyć automatyczne wklejanie na tym pulpicie.",
       "Markup tools": "Narzędzia adnotacji",
       "Select": "Wybierz",
       "Pen": "Pióro",
@@ -370,6 +371,7 @@
       "Image copying is unavailable. You can save the image instead.": "Nie można skopiować obrazu. Możesz go zapisać."
     },
     "zh": {
+      "Install wtype to enable automatic paste on this desktop.": "安装 wtype 以在此桌面启用自动粘贴。",
       "Markup tools": "标注工具",
       "Select": "选择",
       "Pen": "画笔",
@@ -726,6 +728,7 @@
       "Image copying is unavailable. You can save the image instead.": "无法复制图像。你可以保存图像。"
     },
     "zh-Hant": {
+      "Install wtype to enable automatic paste on this desktop.": "安裝 wtype 以在此桌面啟用自動貼上。",
       "Markup tools": "標註工具",
       "Select": "選取",
       "Pen": "畫筆",
@@ -1082,6 +1085,7 @@
       "Image copying is unavailable. You can save the image instead.": "無法複製影像。你可以儲存影像。"
     },
     "ja": {
+      "Install wtype to enable automatic paste on this desktop.": "このデスクトップで自動ペーストを有効にするには wtype をインストールしてください。",
       "Markup tools": "マークアップツール",
       "Select": "選択",
       "Pen": "ペン",
@@ -1438,6 +1442,7 @@
       "Image copying is unavailable. You can save the image instead.": "画像をコピーできません。画像は保存できます。"
     },
     "de": {
+      "Install wtype to enable automatic paste on this desktop.": "Installiere wtype, um automatisches Einfügen auf diesem Desktop zu aktivieren.",
       "Markup tools": "Anmerkungswerkzeuge",
       "Select": "Auswählen",
       "Pen": "Stift",
@@ -1794,6 +1799,7 @@
       "Image copying is unavailable. You can save the image instead.": "Das Bild kann nicht kopiert werden. Du kannst es speichern."
     },
     "es": {
+      "Install wtype to enable automatic paste on this desktop.": "Instala wtype para activar el pegado automático en este escritorio.",
       "Markup tools": "Herramientas de anotación",
       "Select": "Seleccionar",
       "Pen": "Lápiz",
@@ -2150,6 +2156,7 @@
       "Image copying is unavailable. You can save the image instead.": "No se puede copiar la imagen. Puedes guardarla."
     },
     "uk": {
+      "Install wtype to enable automatic paste on this desktop.": "Установіть wtype, щоб увімкнути автоматичне вставлення на цьому робочому столі.",
       "Markup tools": "Інструменти розмітки",
       "Select": "Вибрати",
       "Pen": "Перо",
@@ -2506,6 +2513,7 @@
       "Image copying is unavailable. You can save the image instead.": "Не вдалося скопіювати зображення. Його можна зберегти."
     },
     "pt": {
+      "Install wtype to enable automatic paste on this desktop.": "Instale o wtype para ativar a colagem automática neste ambiente de trabalho.",
       "Markup tools": "Ferramentas de anotação",
       "Select": "Selecionar",
       "Pen": "Caneta",
@@ -2862,6 +2870,7 @@
       "Image copying is unavailable. You can save the image instead.": "Não é possível copiar a imagem. Você pode salvá-la."
     },
     "fr": {
+      "Install wtype to enable automatic paste on this desktop.": "Installez wtype pour activer le collage automatique sur ce bureau.",
       "Markup tools": "Outils d’annotation",
       "Select": "Sélectionner",
       "Pen": "Stylo",
@@ -3218,6 +3227,7 @@
       "Image copying is unavailable. You can save the image instead.": "Impossible de copier l’image. Vous pouvez l’enregistrer."
     },
     "ru": {
+      "Install wtype to enable automatic paste on this desktop.": "Установите wtype, чтобы включить автоматическую вставку в этой среде рабочего стола.",
       "Markup tools": "Инструменты разметки",
       "Select": "Выбрать",
       "Pen": "Перо",

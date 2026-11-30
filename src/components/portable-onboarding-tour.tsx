@@ -146,10 +146,11 @@ export function PortableOnboardingTour({ id, modelReady, modelFailed, modelSetup
             {modelReady && hasShortcut && manualPaste && <div className="portable-tour-checks">
               <div className="dictation-permission">
                 <span><Clipboard size={17} />{t(status?.pasteAuthorizing ? "Approve keyboard and clipboard access in the desktop dialog."
+                  : status?.pasteNeedsWtype ? "Install wtype to enable automatic paste on this desktop."
                   : "Allow keyboard and clipboard access to paste your words.")}</span>
                 <Button size="sm" variant="outline" disabled={status?.pasteAuthorizing ? recordingBusy : busy}
                   onClick={() => void configure(status?.pasteAuthorizing ? "/cancel-approval" : "/allow-paste")}>
-                  {t(status?.pasteAuthorizing ? "Cancel approval" : "Allow paste")}</Button>
+                  {t(status?.pasteAuthorizing ? "Cancel approval" : status?.pasteNeedsWtype ? "Try again" : "Allow paste")}</Button>
               </div>
               {skippedPasteMessage === null && <Button size="sm" variant="ghost" disabled={busy} onClick={() => {
                 setSkippedPasteMessage(status?.message || "")

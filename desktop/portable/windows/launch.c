@@ -395,6 +395,13 @@ static int run_version(const wchar_t *payload, HANDLE worker, const wchar_t *tri
     length = swprintf(command, PATH_CAPACITY, L"\"%ls\" -B -X utf8 \"%ls\\desktop\\portable\\open_workspace.py\" --installed \"%ls\\bin\\jaro.exe\"%ls",
                       python, payload, payload, argument_tail());
     DWORD flags = CREATE_NO_WINDOW;
+    // Keep redirected log files, but never hold a caller's standard pipes open for the workspace lifetime.
+    const DWORD streams[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+    for (size_t i = 0; i < sizeof(streams) / sizeof(streams[0]); i++) {
+        HANDLE stream = GetStdHandle(streams[i]);
+        if (stream && stream != INVALID_HANDLE_VALUE && GetFileType(stream) == FILE_TYPE_PIPE)
+            SetHandleInformation(stream, HANDLE_FLAG_INHERIT, 0);
+    }
 #endif
     if (length < 0 || length >= PATH_CAPACITY)
         return fail(L"The Jaro command is too long.");

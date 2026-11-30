@@ -540,12 +540,28 @@ final class DictationControllerTests: XCTestCase {
         controller.startRecording(keyboardJobID: "call-job")
         try await settle()
         XCTAssertEqual(controller.phase, .recording)
+        controller.handleAudioSystemEvent(.routeOldDeviceUnavailable(lostInput: false))
+        XCTAssertEqual(controller.phase, .recording, "An output-only disconnect keeps the active microphone")
 
+        audio.keepaliveShouldThrow = true
+        let keepaliveStarts = audio.keepaliveStarts
         controller.handleAudioSystemEvent(.interruptionBegan)
         try await settle()
         XCTAssertEqual(controller.phase, .ready)
         XCTAssertEqual(controller.transcript, "Saved before call.")
         XCTAssertNotEqual(bridge.snapshot().state, .recording)
+        controller.handleAudioSystemEvent(.routeNewDeviceAvailable)
+        XCTAssertEqual(audio.keepaliveStarts, keepaliveStarts, "Route changes must not reactivate a suspended session")
+        audio.keepaliveShouldThrow = false
+        controller.appBecameActive()
+        XCTAssertTrue(audio.isKeepaliveRunning)
+
+        await transcriber.setCannedOutput("saved after reset")
+        controller.startRecording()
+        try await settle()
+        controller.handleAudioSystemEvent(.mediaServicesReset)
+        try await settle()
+        XCTAssertEqual(controller.transcript, "Saved after reset.")
 
         // Short capture (< 0.3s) interrupted cancels cleanly out of recording.
         audio.nextCaptureDuration = 0.1
@@ -3613,6 +3629,8 @@ private final class FakeAudioSession: AudioSessionControlling {
     var microphones: [Microphone] {
         connected.filter { allowsBluetooth || ($0.port != .bluetoothHFP && $0.port != .bluetoothLE) }
     }
+
+    var currentInputs: [Microphone] { microphones }
 
     func setCategory(
         _ category: AVAudioSession.Category,

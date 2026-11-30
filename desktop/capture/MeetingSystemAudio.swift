@@ -375,6 +375,21 @@ private func defaultOutputUID() -> String? {
     defaultMeetingOutput().flatMap { audioDeviceString(kAudioDevicePropertyDeviceUID, of: $0) }
 }
 
+private func meetingOutputIsPlaying(excluding excluded: Set<pid_t>) -> Bool {
+    (audioSystemObjectIDs(kAudioHardwarePropertyProcessObjectList) ?? []).contains { object in
+        var address = AudioObjectPropertyAddress(mSelector: kAudioProcessPropertyIsRunningOutput,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout.size(ofValue: running))
+        guard AudioObjectGetPropertyData(object, &address, 0, nil, &size, &running) == noErr,
+              running != 0 else { return false }
+        address.mSelector = kAudioProcessPropertyPID
+        var pid: pid_t = 0
+        size = UInt32(MemoryLayout.size(ofValue: pid))
+        return AudioObjectGetPropertyData(object, &address, 0, nil, &size, &pid) == noErr && !excluded.contains(pid)
+    }
+}
+
 // Only the process tap binds to the default output. Check it from the supervisor, outside audio callbacks.
 struct MeetingOutputRoute {
     private var original: String?
@@ -405,6 +420,7 @@ struct MeetingSystemAudioHealth {
     var failed = false
     var permissionDenied = false
     private var lastPacketAt: Double?
+    var hasDeliveredAudio: Bool { lastPacketAt != nil }
     // MonoConverter delivers Timeline.rate frames per second. Silence before the first signal is normal.
     private var zeroFramesAfterSignal: Int?
     private static let silenceLimit = 15 * Timeline.rate
@@ -414,10 +430,12 @@ struct MeetingSystemAudioHealth {
     func readiness(for backend: MeetingSystemAudioMode, at now: Double,
                    scoped: Bool = false, expectedSince: Double? = nil) -> MeetingSystemAudioReadiness {
         if permissionDenied { return .permissionDenied }
-        if failed || (!scoped && (zeroFramesAfterSignal ?? 0) >= Self.silenceLimit) { return .failed }
-        // ScreenCaptureKit can pause audio callbacks while the Mac is quiet.
-        if backend == .screen || (scoped && expectedSince == nil) { return .ready }
-        if now - max(lastPacketAt ?? openedAt, expectedSince ?? openedAt) >= 3 { return .failed }
+        if failed { return .failed }
+        // A quiet output can legitimately stop delivering callbacks on either backend.
+        guard backend == .tap, let expectedSince else { return .ready }
+        if !scoped && (zeroFramesAfterSignal ?? 0) >= Self.silenceLimit
+            && now - expectedSince >= 15 && now - openedAt >= 30 { return .failed }
+        if now - max(lastPacketAt ?? openedAt, expectedSince) >= 3 { return .failed }
         return lastPacketAt == nil ? .waiting : .ready
     }
 
@@ -436,6 +454,7 @@ struct MeetingSystemAudioHealth {
 
 protocol MeetingSystemAudioConnection {
     var readiness: MeetingSystemAudioReadiness { get }
+    var hasDeliveredAudio: Bool { get }
     func stop() async
 }
 
@@ -551,6 +570,8 @@ private final class MeetingSystemAudioSource: NSObject, SCStreamDelegate, SCStre
     private var selectedOutput: SelectedMeetingOutput?
     private var selectedApplication: SelectedMeetingApplication?
     private var hostPID: pid_t?
+    private var nextOutputPoll = -Double.infinity
+    private var outputActiveSince: Double?
 
     init(backend: MeetingSystemAudioMode, receive: @escaping ([Float], Double) -> Void) {
         self.backend = backend
@@ -616,15 +637,22 @@ private final class MeetingSystemAudioSource: NSObject, SCStreamDelegate, SCStre
 
     var readiness: MeetingSystemAudioReadiness {
         let now = hostSeconds()
-        if outputRoute?.changed(at: now, read: defaultOutputUID) == true { return .failed }
+        if outputRoute?.changed(at: now, read: defaultOutputUID) == true { return .routeChanged }
+        if outputRoute != nil && now >= nextOutputPoll {
+            nextOutputPoll = now + 1
+            let excluded = Set([getpid(), getppid(), hostPID].compactMap { $0 })
+            outputActiveSince = meetingOutputIsPlaying(excluding: excluded) ? outputActiveSince ?? now : nil
+        }
         selectedOutput?.refresh(at: now)
         selectedApplication?.refresh(at: now, hostPID: hostPID)
         if selectedOutput?.missing == true || selectedApplication?.changed == true { return .routeChanged }
         return healthLock.withLock {
             health.readiness(for: backend, at: now, scoped: selectedOutput != nil || selectedApplication != nil,
-                             expectedSince: selectedOutput?.activeSince ?? selectedApplication?.activeSince)
+                             expectedSince: selectedOutput?.activeSince ?? selectedApplication?.activeSince ?? outputActiveSince)
         }
     }
+
+    var hasDeliveredAudio: Bool { healthLock.withLock { health.hasDeliveredAudio } }
 
     private func fail() { healthLock.withLock { health.failed = true } }
 
@@ -779,7 +807,8 @@ func superviseMeetingSystemAudio(mode: MeetingSystemAudioMode, hostPID: pid_t?,
                 reportUnavailable()
                 continue
             }
-            var readyAt: Double?
+            var reportedAvailable = false
+            var firstPacketAt: Double?
             var failure: MeetingSystemAudioReadiness?
             while !Task.isCancelled && selectedSourceID() == selected {
                 let readiness = source.readiness
@@ -787,12 +816,13 @@ func superviseMeetingSystemAudio(mode: MeetingSystemAudioMode, hostPID: pid_t?,
                     failure = readiness
                     break
                 }
-                if readiness == .ready && readyAt == nil {
-                    readyAt = hostSeconds()
+                if readiness == .ready && !reportedAvailable {
+                    reportedAvailable = true
                     change(true, backend)
                     unavailable = false
                     deniedOutput = nil
                 }
+                if firstPacketAt == nil && source.hasDeliveredAudio { firstPacketAt = hostSeconds() }
                 if !(await pause(.milliseconds(250))) { break }
             }
             let nextSelection = selectedSourceID()
@@ -803,7 +833,7 @@ func superviseMeetingSystemAudio(mode: MeetingSystemAudioMode, hostPID: pid_t?,
                 slots.release(backend)
                 return
             }
-            let stable = readyAt.map { hostSeconds() - $0 >= 6 } ?? false
+            let stable = firstPacketAt.map { hostSeconds() - $0 >= 6 } ?? false
             attempt.retire()
             Task.detached {
                 await source.stop()

@@ -572,10 +572,10 @@ impl Worker {
                             stream.feed(&samples)?;
                             if config.partials {
                                 let text = stream.text();
-                                let next = Partial {
+                                let next = crate::cjk_spacing::tidy_partial(Partial {
                                     stable: text.committed.trim_start().to_string(),
                                     tentative: text.tentative,
-                                };
+                                });
                                 if next != last_partial {
                                     last_partial = next.clone();
                                     let _ = events.send(StreamEvent::Partial {
@@ -594,7 +594,7 @@ impl Worker {
                             // Trailing 250 ms silence helps FastConformer emit closing punctuation.
                             let _ = stream.feed(&vec![0.0f32; SAMPLE_RATE / 4]);
                             stream.finalize()?;
-                            let text = stream.text().full.trim().to_string();
+                            let text = crate::cjk_spacing::tidy(stream.text().full.trim());
                             return Ok(Some(text));
                         }
                         Ok(Command::CancelStream { id: cmd_id }) if cmd_id == id => {
@@ -740,7 +740,7 @@ impl Worker {
                             committed_through = cut;
                             last_preview_len = cut;
                             let _ = events.send(StreamEvent::Partial {
-                                stable: committed_parts.join(" "),
+                                stable: crate::cjk_spacing::tidy(&committed_parts.join(" ")),
                                 tentative: String::new(),
                             });
                             continue;
@@ -771,6 +771,8 @@ impl Worker {
                             } else {
                                 format!(" {tentative}")
                             };
+                            let Partial { stable, tentative } =
+                                crate::cjk_spacing::tidy_partial(Partial { stable, tentative });
                             let _ = events.send(StreamEvent::Partial { stable, tentative });
                         }
                     }
@@ -814,7 +816,7 @@ impl Worker {
                                 committed_parts.push(t.trim().to_string());
                             }
                             TranscriptionResult {
-                                text: committed_parts.join(" "),
+                                text: crate::cjk_spacing::tidy(&committed_parts.join(" ")),
                                 inference_ms: started.elapsed().as_millis() as u64,
                                 duration_ms,
                                 source: "rolling-tail".into(),

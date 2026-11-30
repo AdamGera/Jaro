@@ -8,10 +8,24 @@ _WORD_END = r"(?=[,.!?]?(?:\s|$))"
 _PAUSE = r"[ \t]*(?:…|\.{3}|—)[ \t]*"
 _SUBJECT = r"i|you|he|she|we|they"
 _AUXILIARY = r"did|do|does|was|were|have|has|had|can|could|will|would|should"
+# A spoken "no wait" introduces a repair and is not a negation of the next value.
+_NEGATED_PIVOT = re.compile(
+    r"(?:\b(?:not|never|without|no(?!,?[ \t]+wait\b))\b|n['’]t\b)[^.!?;\r\n]*$", re.I,
+)
+_SENTENCE_START = re.compile(r"(?:^|[.!?]\s+)\s*$")
 # Repeats of content words, emphatic words and grammatically repeated words stay.
 _REPEAT = re.compile(
-    rf"(?<!\S)(?P<drop>(?P<word>i|you|we|they|he|she|the|a|an|to|of|for|with),?[ \t]+)(?=(?P=word){_WORD_END})",
+    rf"(?<!\S)(?P<drop>(?P<word>i|you|we|they|he|she|the|a|an|of|for|with)"
+    rf",?[ \t]+)(?=(?P=word){_WORD_END})",
     re.I,
+)
+_CONTRACTION_REPEAT = re.compile(
+    rf"(?<!\S)(?P<drop>(?P<stem>don|doesn|didn|isn|aren|wasn|weren|can|couldn|won|wouldn|shouldn)"
+    rf"['’]t[ \t]+)(?P<keep>(?P=stem)['’]t){_WORD_END}", re.I,
+)
+_CONTRACTION_RESTART = re.compile(
+    rf"(?<!\S)(?P<drop>(?:{_AUXILIARY})[ \t]+(?P<subject>{_SUBJECT}))[,—][ \t]+"
+    rf"(?P<keep>(?P=subject)['’](?:re|m|s|ll|ve|d)){_WORD_END}", re.I,
 )
 _FALSE_STARTS = (
     re.compile(
@@ -50,10 +64,23 @@ def clean_speech(text, vocabulary):
         for word in _WORD.findall(dropped):
             if word.casefold() in protected or (word.isupper() and word != "I"):
                 return match[0]
+        if match.re in _CORRECTIONS and _NEGATED_PIVOT.search(match.string, 0, match.start()):
+            return match[0]
+        if match.re in (_CONTRACTION_REPEAT, _CONTRACTION_RESTART):
+            start = _SENTENCE_START.search(match.string, 0, match.start())
+            if not start and match.re is _CONTRACTION_RESTART:
+                return match[0]
+            kept = match["keep"]
+            return kept[0].upper() + kept[1:] if start else kept
         return ""
 
     # Match repairs and restarts before taking out their surrounding hesitation.
     cleaned = text
-    for rule in (*_CORRECTIONS, *_FALSE_STARTS, _REPEAT, _FILLER):
+    for rule in (*_CORRECTIONS, *_FALSE_STARTS, _CONTRACTION_RESTART, _REPEAT, _CONTRACTION_REPEAT):
         cleaned = rule.sub(remove, cleaned)
+    leading = _FILLER.match(cleaned)
+    recapitalize = leading is not None and cleaned[0].isupper() and remove(leading) == ""
+    cleaned = _FILLER.sub(remove, cleaned)
+    if recapitalize and cleaned:
+        cleaned = cleaned[0].upper() + cleaned[1:]
     return cleaned if cleaned.strip() else text

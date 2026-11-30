@@ -86,22 +86,24 @@ private func checkMeetingInputRoute() throws {
 private struct FixtureSystemAudio: MeetingSystemAudioConnection {
     let read: () -> MeetingSystemAudioReadiness
     var readiness: MeetingSystemAudioReadiness { read() }
+    var hasDeliveredAudio: Bool { true }
     let closed: () async -> Void
     func stop() async { await closed() }
 }
 
 private func checkMeetingSystemAudioReadiness() throws {
     var tap = MeetingSystemAudioHealth(openedAt: 100)
-    try check(tap.readiness(for: .tap, at: 102) == .waiting, "opening a tap does not establish audio delivery")
+    try check(tap.readiness(for: .tap, at: 102, expectedSince: 100) == .waiting, "opening a tap does not establish audio delivery")
     try check(!tap.receive([], timestamp: 102, at: 102), "an empty buffer does not establish contact")
-    try check(tap.readiness(for: .tap, at: 103) == .failed, "empty callbacks do not extend the startup deadline")
+    try check(tap.readiness(for: .tap, at: 103, expectedSince: 100) == .failed, "empty callbacks do not extend the startup deadline")
+    try check(tap.readiness(for: .tap, at: 130) == .ready, "no output is expected from a quiet Mac")
 
     tap = MeetingSystemAudioHealth(openedAt: 100)
     let silence = [Float](repeating: 0, count: 512)
     try check(tap.receive(silence, timestamp: 102, at: 102), "silent PCM is valid")
     try check(tap.readiness(for: .tap, at: 104) == .ready, "a real buffer brings the tap online")
     try check(!tap.receive([], timestamp: 104, at: 104), "empty buffers do not confirm ongoing delivery")
-    try check(tap.readiness(for: .tap, at: 105) == .failed, "the running tap detects stalled audio")
+    try check(tap.readiness(for: .tap, at: 105, expectedSince: 100) == .failed, "the running tap detects stalled audio")
 
     let fifteenSeconds = [Float](repeating: 0, count: 15 * Timeline.rate)
     for backend in [MeetingSystemAudioMode.tap, .screen] {
@@ -115,7 +117,9 @@ private func checkMeetingSystemAudioReadiness() throws {
         _ = health.receive(Array(fifteenSeconds.dropLast(2)), timestamp: 46, at: 46)
         try check(health.readiness(for: backend, at: 46) == .ready, "quiet speech resets the zero count")
         _ = health.receive([0], timestamp: 46, at: 46)
-        try check(health.readiness(for: backend, at: 46) == .failed, "continuous silent packets can mask a lost output")
+        try check(health.readiness(for: backend, at: 46) == .ready, "silence during idle output is normal")
+        try check(health.readiness(for: backend, at: 46, expectedSince: 16) == (backend == .tap ? .failed : .ready),
+                  "continuous silent packets during active output can mask a lost tap")
     }
 
     var initiallyEmpty = MeetingOutputRoute(at: 10, uid: "")

@@ -545,7 +545,8 @@ def correct_vocabulary(text, aliases):
     for alias, term in sorted(aliases, key=lambda pair: -len(pair[0])):
         terms.setdefault(alias.casefold(), (alias, term))
     options = "|".join(regex.escape(spelling) for spelling, _ in terms.values())
-    pattern = rf"(?<![\p{{L}}\p{{N}}_])(?:{options})(?![\p{{L}}\p{{N}}_])"
+    word_character = rf"[[\p{{L}}\p{{N}}_]--{UNSPACED.pattern}]"
+    pattern = rf"(?<!{word_character})(?:{options})(?!{word_character})"
     return regex.sub(pattern, lambda match: terms.get(match[0].casefold(), ("", match[0]))[1],
                      text, flags=regex.IGNORECASE | regex.VERSION1)
 

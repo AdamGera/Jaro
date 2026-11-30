@@ -32,9 +32,15 @@ RESTORE_DELAY = 1.5
 PASTE_SETTLE = .1
 PASTE_SENT = "Paste shortcut sent."
 PASTE_FALLBACK = "Dictation is ready. Use Copy last to paste it into your app."
+WTYPE_REQUIRED = "Install wtype to enable automatic paste on this desktop."
 TRANSFER_ERRORS = (DBusError, OSError, TimeoutError, EOFError, CaptureError)
 INITIAL_CLIPBOARD_TIMEOUT = .8
 EMPTY_RESTORE_FORMAT = "application/octet-stream"
+
+
+class MissingWtype(CaptureError):
+    def __init__(self):
+        super().__init__(WTYPE_REQUIRED)
 
 
 async def clipboard_is_empty():
@@ -139,20 +145,40 @@ class WaylandPaste(DesktopPortal):
             return self.ready
         return self.ready and self.session is not None and self.bus is not None and self.bus.connected
 
+    async def needs_wtype(self):
+        if shutil.which("wtype"):
+            return False
+        _, virtual_keyboard = await clipboard_capabilities()
+        return virtual_keyboard and not await self.portal_has_keyboard()
+
+    async def portal_has_keyboard(self):
+        try:
+            await self.connect()
+            return bool(await self.property(REMOTE, "AvailableDeviceTypes") & KEYBOARD)
+        except DBusError:
+            return False
+
     async def approve(self, restore_token="", *, virtual_only=False):
         self.compositor_clipboard, virtual_keyboard = await clipboard_capabilities()
-        self.wtype = shutil.which("wtype") if virtual_keyboard and not restore_token else None
+        wtype = shutil.which("wtype") if virtual_keyboard else None
+        self.wtype = wtype if not restore_token else None
         if self.wtype:
             self.ready = True
             return
         if virtual_only:
+            if virtual_keyboard and not await self.portal_has_keyboard():
+                raise MissingWtype()
             raise CaptureError("Saved automatic paste is unavailable on this desktop. Choose Allow paste to approve it here.")
         try:
             await self.connect()
             devices = await self.property(REMOTE, "AvailableDeviceTypes")
         except DBusError as failure:
+            if virtual_keyboard and not wtype:
+                raise MissingWtype() from failure
             raise CaptureError("This desktop doesn't offer keyboard access for paste. Use Copy last to paste.") from failure
         if not devices & KEYBOARD:
+            if virtual_keyboard and not wtype:
+                raise MissingWtype()
             raise CaptureError("This desktop doesn't offer keyboard access for paste. Use Copy last to paste.")
         portal_clipboard = False
         if self.compositor_clipboard is None:

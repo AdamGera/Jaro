@@ -247,6 +247,7 @@ extension DictationController {
         RumbleModel.shared.appBecameActive()
         #endif
         refreshWarmDuration()
+        resumeInterruptedWarmSession()
         multilingualDownload.appBecameActive()
         guard preparationFailedInBackground else { return }
         preparationFailedInBackground = false

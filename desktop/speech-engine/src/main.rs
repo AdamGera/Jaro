@@ -3,6 +3,7 @@
 //! partials (`Partial { stable, tentative }`), Silero VAD, and per-run scratch
 //! rotation.
 
+mod cjk_spacing;
 mod diarizer;
 mod engine;
 mod gguf_header;

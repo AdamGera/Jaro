@@ -733,7 +733,7 @@ final class DictationController {
 
             do {
                 try audio.startKeepalive()
-                enableWarmSessionBookkeeping()
+                enableWarmSessionBookkeeping(preservingSuspension: false)
                 transition(capture: .idle)
                 startKeyboardSessionLoop()
                 publishKeyboardSnapshot()
@@ -751,9 +751,10 @@ final class DictationController {
         }
     }
 
-    private func enableWarmSessionBookkeeping() {
+    private func enableWarmSessionBookkeeping(preservingSuspension: Bool = true) {
         let seconds = warmDuration.seconds ?? (15 * 60)
-        setWarmSession(.warm(expiresAt: now() + seconds), remaining: seconds)
+        let suspended = preservingSuspension && warmSession.isSuspendedOnInterruption
+        setWarmSession(.warm(expiresAt: now() + seconds, suspendedOnInterruption: suspended), remaining: seconds)
     }
 
     private func refreshWarmExpiry() {
@@ -850,6 +851,7 @@ final class DictationController {
                     copyToPasteboard: copyToPasteboard,
                     language: language
                 )
+                setWarmSession(warmSession.clearingInterruption())
                 refreshWarmExpiry()
                 audioLevel = 0
                 loudnessDB = -120
@@ -1046,11 +1048,15 @@ final class DictationController {
     }
 
     private func restoreAudioAfterCapture() {
-        guard case .warm(let expiresAt, _) = warmSession,
+        guard case .warm(let expiresAt, let suspended) = warmSession,
               let seconds = warmDuration.seconds, seconds > 0,
               expiresAt - now() > 0 else {
             setWarmSession(.cold)
             audio.deactivateSession()
+            return
+        }
+        if suspended {
+            audio.stopKeepalive()
             return
         }
         do {
@@ -1295,19 +1301,51 @@ final class DictationController {
         }
     }
 
+    func resumeInterruptedWarmSession() {
+        guard warmSession.isSuspendedOnInterruption, warmSession.remaining(at: now()) > 0 else { return }
+        switch capture {
+        case .opening, .recording:
+            return
+        case .idle, .transcribing, .failed:
+            break
+        }
+        do {
+            if !audio.isKeepaliveRunning { try audio.startKeepalive() }
+            setWarmSession(warmSession.clearingInterruption())
+            publishKeyboardSnapshot()
+        } catch {
+            // iOS may still reject activation. Keep the session until its normal expiry.
+            audio.stopKeepalive()
+        }
+    }
+
+    private func restartWarmKeepalive() {
+        do {
+            try audio.startKeepalive()
+            publishKeyboardSnapshot()
+        } catch {
+            endWarmSession()
+        }
+    }
+
+    private func finishInterruptedRecording(_ session: ActiveCaptureSession) {
+        if max(recordingDuration, session.capture.currentTime) >= Self.minCaptureDuration {
+            finishRecording()
+        } else {
+            cancelCurrentJob()
+            setKeyboardMessage(String(localized: "Interrupted"))
+        }
+    }
+
     func handleAudioSystemEvent(_ event: AudioSystemEvent) {
         switch event {
         case .interruptionBegan:
             setWarmSession(warmSession.suspendingForInterruption())
             if case .recording(let session) = capture {
-                // Save spoken audio if >= 300ms; otherwise cancel cleanly so "Listening" never sticks during a call.
-                if max(recordingDuration, session.capture.currentTime) >= Self.minCaptureDuration {
-                    audio.stopKeepalive()
-                    finishRecording()
-                } else {
-                    cancelCurrentJob()
-                    setKeyboardMessage(String(localized: "Interrupted"))
-                }
+                finishInterruptedRecording(session)
+            } else if case .opening = capture {
+                cancelCurrentJob()
+                setKeyboardMessage(String(localized: "Interrupted"))
             } else {
                 audio.stopKeepalive()
             }
@@ -1315,58 +1353,36 @@ final class DictationController {
 
         case .interruptionEnded(let shouldResume):
             guard warmSession.isSuspendedOnInterruption else { return }
-            setWarmSession(warmSession.clearingInterruption())
-            guard warmSession.isWarm, warmSession.remaining(at: now()) > 0 else {
+            guard warmSession.remaining(at: now()) > 0 else {
                 endWarmSession()
                 return
             }
             if shouldResume || UIApplication.shared.applicationState == .active {
-                do {
-                    try audio.startKeepalive()
-                    publishKeyboardSnapshot()
-                } catch {
-                    endWarmSession()
-                }
-            } else {
-                endWarmSession()
+                resumeInterruptedWarmSession()
             }
 
-        case .routeOldDeviceUnavailable:
-            // e.g. AirPods placed in case: finish active speech >= 300ms or rebind keepalive tap to built-in mic.
+        case .routeOldDeviceUnavailable(let lostInput):
             if case .recording(let session) = capture {
-                if max(recordingDuration, session.capture.currentTime) >= Self.minCaptureDuration {
-                    finishRecording()
-                } else {
-                    cancelCurrentJob()
-                }
-            } else if warmSession.isWarm && phase == .ready {
-                do {
-                    try audio.startKeepalive()
-                    publishKeyboardSnapshot()
-                } catch {
-                    endWarmSession()
-                }
+                if lostInput { finishInterruptedRecording(session) }
+            } else if warmSession.canRestartKeepalive && phase == .ready {
+                restartWarmKeepalive()
             }
 
         case .routeNewDeviceAvailable:
             // A headset or car that just connected can take the input: the keepalive goes back
             // to the iPhone's microphone, on a fresh engine for the route's format.
-            if warmSession.isWarm && phase == .ready {
+            if warmSession.canRestartKeepalive && phase == .ready {
                 try? audio.startKeepalive()
                 publishKeyboardSnapshot()
             }
 
         case .mediaServicesReset:
-            if capture.isRecording {
+            if case .recording(let session) = capture {
+                finishInterruptedRecording(session)
+            } else if case .opening = capture {
                 cancelCurrentJob()
-            }
-            if warmSession.isWarm {
-                do {
-                    try audio.startKeepalive()
-                    publishKeyboardSnapshot()
-                } catch {
-                    endWarmSession()
-                }
+            } else if warmSession.canRestartKeepalive {
+                restartWarmKeepalive()
             }
         }
     }

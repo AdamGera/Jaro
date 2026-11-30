@@ -492,7 +492,7 @@ impl GgufSession {
             }
         }
         Ok(OfflineOutput {
-            text: parts.join(" "),
+            text: crate::cjk_spacing::tidy(&parts.join(" ")),
             language: detected_language,
             ln_post_frames,
             ln_post_dim,

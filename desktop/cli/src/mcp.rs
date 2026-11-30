@@ -509,7 +509,7 @@ pub fn reply(library: &SessionStore, root: &Path, incoming: &Value) -> Option<Va
             json!({
                 "protocolVersion": chosen,
                 "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "jaro", "version": "0.0.15"},
+                "serverInfo": {"name": "jaro", "version": "0.0.16"},
                 "instructions": INSTRUCTIONS,
             })
         }

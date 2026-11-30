@@ -61,7 +61,18 @@ static const CGEventFlags shortcutModifiers = kCGEventFlagMaskAlternate | kCGEve
 static const CGEventFlags defaultAnnotationFlags = kCGEventFlagMaskAlternate | kCGEventFlagMaskShift;
 static const CGEventFlags meetingPasteFlags = kCGEventFlagMaskAlternate | kCGEventFlagMaskControl;
 static const NSUInteger clipboardLimit = 16 * 1024 * 1024;
-static const int64_t caretPasteKeyGap = 15 * NSEC_PER_MSEC;
+static int64_t caretPasteKeyGapForBundle(NSString *bundleID) {
+    if (!bundleID.length) return 15 * NSEC_PER_MSEC;
+    NSString *bundle = bundleID.lowercaseString;
+    for (NSString *prefix in @[@"com.microsoft.rdc.", @"com.microsoft.windowsapp", @"com.apple.screensharing",
+        @"com.philandro.anydesk", @"com.amazon.workspaces", @"com.vmware.", @"com.omnissa.", @"com.parallels.",
+        @"com.utmapp.", @"org.virtualbox.", @"com.citrix.", @"com.p5sys.jump.", @"com.edovia.screens",
+        @"com.realvnc.", @"com.teamviewer.", @"tv.parsec.", @"com.lemonmojo.royaltsx",
+        @"com.devolutions.", @"com.splashtop.", @"com.moonlight-stream."]) {
+        if ([bundle hasPrefix:prefix]) return 15 * NSEC_PER_MSEC;
+    }
+    return 3 * NSEC_PER_MSEC;
+}
 static const int64_t remoteTypingLeadIn = 50 * NSEC_PER_MSEC;
 static const int64_t pasteSettle = 100 * NSEC_PER_MSEC;
 static const int64_t pasteRestoreDelay = 500 * NSEC_PER_MSEC;
@@ -3354,6 +3365,11 @@ static JardClipboardSnapshot *captureClipboardItems(PasteboardRef pasteboard) {
         for (NSString *type in types) {
             PasteboardFlavorFlags flags = 0;
             if (PasteboardGetItemFlavorFlags(pasteboard, item, (__bridge CFStringRef)type, &flags) != noErr) return nil;
+            NSString *format = type.lowercaseString;
+            // Only the owner can fulfill a file promise. Leave the selection intact and use
+            // the existing manual-paste fallback before requesting any of the item's data.
+            if ((flags & (1u << 9)) && ([format hasPrefix:@"com.apple.pasteboard.promised-"] ||
+                [format isEqualToString:@"com.apple.nsfilepromiseitemmetadata"])) return nil;
             JardClipboardFlavor *flavor = JardClipboardFlavor.new;
             flavor.type = type;
             flavor.flags = flags;
@@ -3614,6 +3630,7 @@ static NSArray<NSPasteboardItem *> *annotationPasteItems(NSString *markdown, NSD
     // WebKit and other clients need the physical modifier edges even when
     // they don't expose a focused accessibility element.
     if (JardNeedsPastePermission()) { completion(NO); return; }
+    int64_t caretPasteKeyGap = caretPasteKeyGapForBundle(self.destination.bundleIdentifier);
     CGKeyCode key = JardCurrentPasteKeyCode();
     CGKeyCode codes[] = {kVK_Command, key, key, kVK_Command};
     NSMutableArray *events = [NSMutableArray arrayWithCapacity:4];
@@ -4479,7 +4496,7 @@ static NSTimeInterval microphoneFailureAt(NSDictionary *event) {
     if ([kind isEqual:@"started"]) {
         self.captureOpenedAt = captureClock(event[@"openedAt"]);
         self.captureUsesSharedMicrophone = [event[@"warm"] isEqual:@YES];
-        self.captureMicReady = YES;
+        self.captureMicReady = self.captureUsesSharedMicrophone;
         if (!self.stopping && !self.cancelled) {
             NSString *message = [event[@"usingDefaultMicrophone"] isEqual:@YES] && [event[@"microphone"] isKindOfClass:NSString.class]
                 ? [NSString stringWithFormat:@"Listening with %@ as the fallback microphone.", event[@"microphone"]]
@@ -4490,6 +4507,10 @@ static NSTimeInterval microphoneFailureAt(NSDictionary *event) {
         }
     } else if ([kind isEqual:@"levels"]) {
         self.inputRMS = [event[@"micRms"] doubleValue];
+        if (!self.captureMicReady && [event[@"hasMicSamples"] isEqual:@YES]) {
+            self.captureMicReady = YES;
+            [self announceCaptureStartIfReady];
+        }
     } else if ([kind isEqual:@"sourceChanged"] && !self.stopping && !self.cancelled) {
         self.message = event[@"message"] ?: @"The microphone changed.";
     } else if ([kind isEqual:@"preview"] && !self.cancelled && !self.stopping) {

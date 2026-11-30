@@ -7,11 +7,32 @@ import sys
 import tempfile
 import unittest
 
-from dictation_output import (inspect_output_script, keeps_rewrite_numbers, merge_vocabulary, numbers_only, parse_profiles, process, profile_for, review_output_script,
+from dictation_cleanup import clean_speech
+from dictation_output import (correct_vocabulary, inspect_output_script, keeps_rewrite_numbers, merge_vocabulary, numbers_only, parse_profiles, process, profile_for, review_output_script,
                               remove_trailing_punctuation, scoped_replacements)
 
 
 class DictationOutputTests(unittest.IsolatedAsyncioTestCase):
+    def test_cleanup_preserves_negation_and_grammatical_repeats(self):
+        for text in (
+            "It's not Tuesday, make that Wednesday.",
+            "It's not on Tuesday, make that Wednesday.",
+            "I don’t want Tuesday, make that Wednesday.",
+            "I pushed to to test.",
+            "Don't, don't!",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(clean_speech(text, ()), text)
+        self.assertEqual(clean_speech("Um, we're ready. Don't don't wait.", ()), "We're ready. Don't wait.")
+        self.assertEqual(clean_speech("Meet Tuesday, make that Wednesday.", ()), "Meet Wednesday.")
+        self.assertEqual(clean_speech("Not today. Meet Tuesday, make that Wednesday.", ()), "Not today. Meet Wednesday.")
+        self.assertEqual(clean_speech("Do we, we're going tomorrow.", ()), "We're going tomorrow.")
+
+    def test_vocabulary_matches_latin_aliases_between_cjk_characters(self):
+        aliases = [("jard", "Jaro")]
+        self.assertEqual(correct_vocabulary("開くjard設定。打开jard应用。", aliases), "開くJaro設定。打开Jaro应用。")
+        self.assertEqual(correct_vocabulary("jardctl __jard", aliases), "jardctl __jard")
+
     async def test_domain_then_app_then_default(self):
         rules = parse_profiles("default | compact\napp:Notes | replace, trim\nsite:*.example.com | format")
         self.assertEqual(profile_for(rules, "Notes", "com.apple.Notes", "m.example.com").steps, ("format",))

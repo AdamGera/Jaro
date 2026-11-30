@@ -403,17 +403,20 @@ def start_portable_desktop(root, *, hidden=False, launcher=None):
     environment = {**os.environ, "RUMBLE_DATA_DIR": str(root)}
     for name in ("JARO_UPDATE_STARTUP", "JARO_UPDATE_PROBE", "JARO_UPDATE_WORKER", "JARO_UPDATE_ERROR"):
         environment.pop(name, None)
-    if sys.platform == "win32":
-        detach = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
-    else:
-        detach = {"start_new_session": True}
     command = [launcher, "--background"] if hidden else [launcher]
     with ExitStack() as files:
         output = subprocess.DEVNULL
         with suppress(OSError):
             output = files.enter_context(open_log(PROCESS_LOG, mode="a+b", create=True))
-        child = subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL, stdout=output,
-                                 stderr=subprocess.STDOUT, **detach)
+        streams = dict(env=environment, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
+        if sys.platform == "win32":
+            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            try:
+                child = subprocess.Popen(command, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **streams)
+            except PermissionError:
+                child = subprocess.Popen(command, creationflags=flags, **streams)
+        else:
+            child = subprocess.Popen(command, start_new_session=True, **streams)
     deadline = time.monotonic() + 20
     exited = None
     while time.monotonic() < deadline:

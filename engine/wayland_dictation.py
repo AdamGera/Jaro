@@ -16,7 +16,7 @@ from linux_dictation import LinuxDictation
 from portable_dictation import HISTORY_ERRORS, OutputContext, PASTE_SENT, join_dictation
 from wayland_dictation_commands import GNOME_ACTIONS
 from wayland_field import ERRORS as FOCUS_ERRORS, SwayFocus, WaylandField, output_window
-from wayland_paste import PASTE_FALLBACK, WaylandPaste
+from wayland_paste import MissingWtype, PASTE_FALLBACK, WaylandPaste
 
 
 logger = logging.getLogger(__name__)
@@ -207,6 +207,7 @@ class WaylandDictation(LinuxDictation):
         self.keyboard_task = None
         self.paste_grant_tasks = set()
         self.paste_authorizing = False
+        self.paste_needs_wtype = False
         self.saved_virtual_paste = False
         self.paste_target = None
         self.paste_revision = 0
@@ -244,7 +245,8 @@ class WaylandDictation(LinuxDictation):
 
     def snapshot(self):
         return {**super().snapshot(), "keyboardAllowed": self.keyboard_allowed,
-                "pasteAuthorizing": self.paste_authorizing, "savedVirtualPaste": self.saved_virtual_paste,
+                "pasteAuthorizing": self.paste_authorizing, "pasteNeedsWtype": self.paste_needs_wtype,
+                "savedVirtualPaste": self.saved_virtual_paste,
                 "commandPrefix": self.command_prefix,
                 "commandMode": self.command_mode, "recoveryShortcut": self.recovery_shortcut,
                 "portalRawShortcut": self.raw_shortcut, "portalRawRequested": self.raw_shortcut_requested,
@@ -617,12 +619,18 @@ class WaylandDictation(LinuxDictation):
                 token = ""
             virtual_only = restoring and self.saved_virtual_paste and not token
             if restoring and not (token or virtual_only):
+                probe = WaylandPaste(lambda: None)
+                try:
+                    self.paste_needs_wtype = await probe.needs_wtype()
+                finally:
+                    await probe.close()
                 return
             if self.keyboard is not None:
                 previous, self.keyboard = self.keyboard, None
                 await previous.close()
             keyboard = self.keyboard = WaylandPaste(self.paste_revoked)
             await keyboard.approve(token, virtual_only=virtual_only)
+            self.paste_needs_wtype = False
             remembered = virtual_only or await self.save_keyboard_grant(keyboard)
             if keyboard.active:
                 if socket := os.environ.get("SWAYSOCK"):
@@ -639,6 +647,9 @@ class WaylandDictation(LinuxDictation):
             if keyboard.active:
                 self.feedback = ("Automatic paste is ready." if remembered else
                                  "Automatic paste is ready for this launch. Your desktop may ask again after restart.")
+        except MissingWtype as failure:
+            self.paste_needs_wtype = True
+            self.feedback = str(failure)
         except CaptureError as failure:
             self.feedback = str(failure)
         except TimeoutError:

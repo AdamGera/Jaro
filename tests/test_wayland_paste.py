@@ -509,6 +509,20 @@ class WaylandPasteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(history.consume_paste_grant(), ("", False))
             self.assertEqual(self.desktop.started, 0)
 
+    async def test_missing_wtype_reports_requirement_without_opening_a_portal_session(self):
+        _, _, reopen = self.dictation_workspace()
+        dictation = reopen()
+        with (patch("wayland_paste.clipboard_capabilities", return_value=(Path("/fixture/clipboard"), True)),
+              patch("wayland_paste.shutil.which", return_value=None),
+              patch.object(WaylandPaste, "property", return_value=0)):
+            await dictation.ask_keyboard(restoring=True)
+            self.assertTrue(dictation.snapshot()["pasteNeedsWtype"])
+            dictation.allow_paste()
+            await dictation.keyboard_task
+            self.assertIn("Install wtype", dictation.feedback)
+            self.assertFalse(dictation.keyboard_allowed)
+            self.assertEqual(self.desktop.started, 0)
+
     async def test_explicit_portal_approval_replaces_saved_virtual_keyboard_choice(self):
         from server import restore_portable_shortcut
 

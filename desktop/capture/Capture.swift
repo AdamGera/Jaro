@@ -1510,6 +1510,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
                                    "seconds": max(0, elapsed), "microphone": input.name]
         if detailedMeter {
             meter["micRms"] = micFrames > 0 ? sqrt(micEnergy / Double(micFrames)) : 0
+            meter["hasMicSamples"] = timeline.micEnd > 0
             micEnergy = 0
             micFrames = 0
         }
