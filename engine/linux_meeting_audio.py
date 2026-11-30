@@ -422,6 +422,15 @@ class LinuxMeetingRecording(LinuxDualRecording):
     meeting_output_settings = None
     output_choice = meeting_output.DEFAULT
 
+    @property
+    def unavailable(self):
+        missing = super().unavailable
+        enabled, scope, _ = self.output_choice
+        # A selected app may have no playback stream until it plays again.
+        if enabled and scope.startswith("app:") and not self.outputs:
+            missing.discard("system")
+        return missing
+
     async def playback_sources(self):
         was_scoped, previous, _ = self.output_choice
         if self.meeting_output_settings:

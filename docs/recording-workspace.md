@@ -55,6 +55,8 @@ Automatic meeting expiry moves the library recording to Trash and keeps exported
 
 Capture adapters can choose different devices for a call. A regular dual-source Session follows the default playback output on Windows and Linux. A Meeting can also capture audio from a call app using a different output. On macOS, Windows, and Linux, both combined Sessions and Meetings retain the original microphone and computer-audio tracks. Use the audio player to listen to either source or the mix. The synchronized mix drives the timestamped final transcript and speaker analysis.
 
+On Windows and Linux, the live meeting card shows which audio source is reconnecting and clears the warning when it comes back. You can keep recording, open Conversation, or stop and save from the same card.
+
 After an unexpected shutdown on Windows or Linux, Jaro recovers new Sessions and Meetings when the speech model is ready and the recorder is idle. It uses the saved language and speaker settings and attaches any saved My Notes. If Jaro cannot import a recording automatically, Home offers recovery for available audio. Older Session drafts can also be recovered from Home.
 
 When the microphone picks up a clearly matching, delayed copy of computer audio, Jaro reduces that echo for live and final transcription and speaker analysis. Playback and exports use the saved audio. An interrupted finalization resumes with the audio policy it started with.

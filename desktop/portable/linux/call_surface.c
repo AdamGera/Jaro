@@ -9,8 +9,11 @@ static const char *const path = "/org/freedesktop/Notifications";
 static guint32 notification;
 static gboolean notification_closed;
 static GMainLoop *loop;
-static GtkLabel *detail;
+static GtkLabel *detail, *audio_notice;
 static GtkButton *copy_transcript, *copy_prompt;
+static GDBusConnection *notification_connection;
+static const char *notification_name;
+static unsigned int missing_audio;
 static const char *mode;
 static const char *action;
 static gint64 started;
@@ -28,6 +31,15 @@ static gboolean meeting_finished(void) {
 static gboolean meeting_live(void) {
     return !strcmp(mode, "recording") || !strcmp(mode, "automatic");
 }
+
+static const char *audio_warning(void) {
+    static const char *const messages[] = {
+        "", "Microphone reconnecting…", "Computer audio reconnecting…", "Both audio inputs reconnecting…",
+    };
+    return messages[missing_audio];
+}
+
+static guint32 notify_card(GDBusConnection *connection, const char *name, guint32 replace);
 
 static gboolean annotation_send(void) {
     return !strcmp(mode, "annotation-send");
@@ -120,14 +132,25 @@ static gboolean disconnected(GIOChannel *pipe, GIOCondition event, gpointer data
         g_free(line);
         if (status == G_IO_STATUS_NORMAL || status == G_IO_STATUS_AGAIN) return G_SOURCE_CONTINUE;
     }
-    if (copy_transcript && (event & G_IO_IN)) {
+    if ((copy_transcript || (meeting_live() && notification_connection)) && (event & G_IO_IN)) {
         char message;
         gsize bytes;
         GIOStatus status = g_io_channel_read_chars(pipe, &message, 1, &bytes, NULL);
         if (status == G_IO_STATUS_NORMAL && bytes == 1) {
-            GtkButton *button = message == 'p' || message == 'P' ? copy_prompt : copy_transcript;
-            gtk_button_set_label(button, message == 'c' || message == 'p' ? "Copied" : "Copy failed");
-            gtk_widget_set_sensitive(GTK_WIDGET(button), TRUE);
+            if (meeting_live() && message >= '0' && message <= '3') {
+                missing_audio = message - '0';
+                if (audio_notice) {
+                    gtk_label_set_text(audio_notice, audio_warning());
+                    gtk_widget_set_visible(GTK_WIDGET(audio_notice), missing_audio != 0);
+                } else if (notification) {
+                    guint32 updated = notify_card(notification_connection, notification_name, notification);
+                    if (updated) notification = updated;
+                }
+            } else if (copy_transcript && message && strchr("cCpP", message)) {
+                GtkButton *button = message == 'p' || message == 'P' ? copy_prompt : copy_transcript;
+                gtk_button_set_label(button, message == 'c' || message == 'p' ? "Copied" : "Copy failed");
+                gtk_widget_set_sensitive(GTK_WIDGET(button), TRUE);
+            }
             return G_SOURCE_CONTINUE;
         }
         if (status == G_IO_STATUS_AGAIN) return G_SOURCE_CONTINUE;
@@ -247,6 +270,7 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
         ".call-card { background: #202029; border: 1px solid #464453; border-radius: 15px; padding: 14px; color: #f0eef6; }"
         ".call-name { font-weight: bold; font-size: 16px; }"
         ".call-detail { color: #b5b1c1; }"
+        ".call-audio-notice { color: #ffd193; }"
         ".jaro-screen-recording .call-detail { color: #ffb6b1; font-weight: bold; }"
         ".call-card button { padding: 3px 11px; background: #30303c; color: #f0eef6; border: 1px solid #494858;"
         " border-radius: 9px; box-shadow: none; text-shadow: none; }"
@@ -343,6 +367,13 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
     }
     if (gtk_widget_get_first_child(GTK_WIDGET(buttons))) gtk_box_append(GTK_BOX(card), GTK_WIDGET(buttons));
     else g_object_unref(g_object_ref_sink(buttons));
+    if (meeting_live()) {
+        audio_notice = GTK_LABEL(gtk_label_new(NULL));
+        gtk_label_set_xalign(audio_notice, 0);
+        gtk_widget_add_css_class(GTK_WIDGET(audio_notice), "call-audio-notice");
+        gtk_widget_set_visible(GTK_WIDGET(audio_notice), FALSE);
+        gtk_box_append(GTK_BOX(card), GTK_WIDGET(audio_notice));
+    }
     gtk_widget_realize(GTK_WIDGET(window));
     if (x11) place_x11(gtk_native_get_surface(GTK_NATIVE(window)));
     if (timer) tick(NULL);
@@ -407,10 +438,7 @@ static gboolean expire_finished_notification(gpointer data) {
     return G_SOURCE_CONTINUE;
 }
 
-static gboolean show_notification(const char *name) {
-    if (!strcmp(mode, "saving")) return TRUE;
-    GDBusConnection *connection = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
-    if (!connection) return FALSE;
+static guint32 notify_card(GDBusConnection *connection, const char *name, guint32 replace) {
     GVariantBuilder hints, actions;
     g_variant_builder_init(&hints, G_VARIANT_TYPE_VARDICT);
     g_variant_builder_add(&hints, "{sv}", "desktop-entry", g_variant_new_string("local.jardaudio.desktop"));
@@ -442,27 +470,39 @@ static gboolean show_notification(const char *name) {
     const char *title = options() ? name : summary();
     char *body = meeting_finished() ? g_markup_printf_escaped("%s · %d:%02d", name, seconds / 60, seconds % 60) :
         ending ? g_strdup_printf("%s · Stops in %d seconds", name, seconds) :
+        meeting_live() && missing_audio ? g_markup_printf_escaped("%s\n%s", name, audio_warning()) :
         meeting_live() ? g_markup_escape_text(name, -1) : g_strdup(options() ? summary() : name);
     int timeout = meeting_finished() ? finished_seconds * 1000 : offer || ending ? seconds * 1000 : options() ? 0 : -1;
+    GVariant *reply = g_dbus_connection_call_sync(connection, bus, path, bus, "Notify",
+        g_variant_new("(susssasa{sv}i)", "Jaro", replace, "local.jardaudio.desktop", title, body,
+                      &actions, &hints, timeout),
+        G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
+    g_free(body);
+    guint32 id = 0;
+    if (reply) {
+        g_variant_get(reply, "(u)", &id);
+        g_variant_unref(reply);
+    }
+    return id;
+}
+
+static gboolean show_notification(const char *name) {
+    if (!strcmp(mode, "saving")) return TRUE;
+    GDBusConnection *connection = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    if (!connection) return FALSE;
     guint subscription = g_dbus_connection_signal_subscribe(connection, bus, bus, "ActionInvoked",
         path, NULL, G_DBUS_SIGNAL_FLAGS_NONE, invoked, NULL, NULL);
     guint close_subscription = g_dbus_connection_signal_subscribe(connection, bus, bus, "NotificationClosed",
         path, NULL, G_DBUS_SIGNAL_FLAGS_NONE, closed, NULL, NULL);
-    GVariant *reply = g_dbus_connection_call_sync(connection, bus, path, bus, "Notify",
-        g_variant_new("(susssasa{sv}i)", "Jaro", 0u, "local.jardaudio.desktop", title, body,
-                      &actions, &hints, timeout),
-        G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NONE, 1500, NULL, NULL);
-    g_free(body);
-    if (reply) {
-        g_variant_get(reply, "(u)", &notification);
-        g_variant_unref(reply);
-        if (notification) {
-            guint timer = meeting_finished() ? g_timeout_add(timeout, expire_finished_notification, NULL) : 0;
-            g_main_loop_run(loop);
-            if (timer) g_source_remove(timer);
-        }
+    notification = notify_card(connection, name, 0);
+    if (notification) {
+        notification_connection = connection;
+        notification_name = name;
+        guint timer = meeting_finished() ? g_timeout_add(finished_seconds * 1000, expire_finished_notification, NULL) : 0;
+        g_main_loop_run(loop);
+        if (timer) g_source_remove(timer);
         if (notification && !notification_closed) {
-            reply = g_dbus_connection_call_sync(connection, bus, path, bus, "CloseNotification",
+            GVariant *reply = g_dbus_connection_call_sync(connection, bus, path, bus, "CloseNotification",
                 g_variant_new("(u)", notification), NULL, G_DBUS_CALL_FLAGS_NONE, 600, NULL, NULL);
             if (reply) g_variant_unref(reply);
         }

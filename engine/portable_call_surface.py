@@ -93,16 +93,28 @@ async def present(watcher, executable, control, meeting_action=None):
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
 
+    async def send_status(status):
+        with suppress(BrokenPipeError, ConnectionResetError):
+            child.stdin.write(status)
+            await child.stdin.drain()
+
     async def reply_to_copy(action, *, busy=False):
         copied = not busy and await act(watcher, control, action, meeting_action)
-        with suppress(BrokenPipeError, ConnectionResetError):
-            child.stdin.write(action[:1] if copied else action[:1].upper())
-            await child.stdin.drain()
+        await send_status(action[:1] if copied else action[:1].upper())
 
     line = b""
     copying = None
+    missing_audio = 0
     try:
         while current_control(watcher) == control:
+            if control.mode in LIVE_CARD_MODES:
+                capture = watcher.state.portable_recording
+                unavailable = getattr(capture, "unavailable", ()) if getattr(capture, "key", None) == control.key else ()
+                # A single byte shares stdin with the copy acknowledgements: 1 = mic, 2 = system.
+                missing = ("mic" in unavailable) + 2 * ("system" in unavailable)
+                if missing != missing_audio:
+                    missing_audio = missing
+                    await send_status(bytes((ord("0") + missing,)))
             try:
                 line = (await asyncio.wait_for(child.stdout.readline(), timeout=0.25)).rstrip(b"\r\n")
             except TimeoutError:

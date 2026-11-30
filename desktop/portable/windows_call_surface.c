@@ -10,6 +10,7 @@
 
 enum { OFFER, OFFER_OPTIONS, RECORDING, AUTOMATIC, ENDING, SWITCHING, SAVING, SCREEN,
        ANNOTATION_SEND, ANNOTATION_UNDO, ANNOTATION_RESULT, FINISHED };
+enum { CARD_WIDTH = 328, LIVE_HEIGHT = 145, LIVE_WARNING_HEIGHT = 169, AUDIO_NOTICE = 5 };
 static int mode, seconds;
 static const wchar_t *provider;
 static const char *result;
@@ -58,6 +59,27 @@ static BOOL meeting_live(void) {
 
 static int scale(int px) {
     return MulDiv(px, dpi, 96);
+}
+
+static void round_card(HWND window, int width, int height) {
+    HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, scale(28), scale(28));
+    if (region && !SetWindowRgn(window, region, FALSE)) DeleteObject(region);
+}
+
+static void show_audio_notice(HWND window, unsigned int missing) {
+    static const wchar_t *const notices[] = {
+        L"", L"Microphone reconnecting…", L"Computer audio reconnecting…", L"Both audio inputs reconnecting…",
+    };
+    HWND label = GetDlgItem(window, AUDIO_NOTICE);
+    SetWindowTextW(label, notices[missing]);
+    BOOL show = missing != 0;
+    if (IsWindowVisible(label) != show) {
+        int width = scale(CARD_WIDTH), height = scale(show ? LIVE_WARNING_HEIGHT : LIVE_HEIGHT);
+        ShowWindow(label, show ? SW_SHOWNOACTIVATE : SW_HIDE);
+        round_card(window, width, height);
+        SetWindowPos(window, NULL, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(window, NULL, FALSE);
+    }
 }
 
 static const wchar_t *summary(void) {
@@ -144,6 +166,15 @@ static LRESULT CALLBACK panel(HWND window, UINT message, WPARAM w, LPARAM l) {
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_PAINT: panel_paint(window); return 0;
     case WM_DRAWITEM: button_paint((DRAWITEMSTRUCT *)l); return TRUE;
+    case WM_CTLCOLORSTATIC:
+        if (GetDlgCtrlID((HWND)l) == AUDIO_NOTICE) {
+            HDC dc = (HDC)w;
+            SetTextColor(dc, RGB(255, 209, 147));
+            SetBkColor(dc, RGB(32, 32, 41));
+            SetDCBrushColor(dc, RGB(32, 32, 41));
+            return (LRESULT)GetStockObject(DC_BRUSH);
+        }
+        break;
     case WM_APP + 1:
         if (mode == ANNOTATION_SEND) {
             annotation_pointer(window);
@@ -154,7 +185,9 @@ static LRESULT CALLBACK panel(HWND window, UINT message, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_APP + 2:
-        if (mode == FINISHED || meeting_live()) {
+        if (meeting_live() && w >= '0' && w <= '3') {
+            show_audio_notice(window, (unsigned int)(w - '0'));
+        } else if ((mode == FINISHED || meeting_live()) && (w == 'c' || w == 'C' || w == 'p' || w == 'P')) {
             HWND button = GetDlgItem(window, w == 'p' || w == 'P' ? 3 : 2);
             SetWindowTextW(button, w == 'c' || w == 'p' ? L"Copied" : L"Copy failed");
             EnableWindow(button, TRUE);
@@ -168,7 +201,7 @@ static LRESULT CALLBACK panel(HWND window, UINT message, WPARAM w, LPARAM l) {
             DestroyWindow(window);
             return 0;
         }
-        RECT status = {0, scale(33), scale(328), scale(54)};
+        RECT status = {0, scale(33), scale(CARD_WIDTH), scale(54)};
         InvalidateRect(window, &status, FALSE);
         return 0;
     }
@@ -334,9 +367,15 @@ int wmain(int argc, wchar_t **argv) {
     default: controls = button(window, instance, L"Stop & Save", 1, 204, 109); break;
     }
     if (!controls) return 3;
-    int width = scale(328), height = scale(mode == SAVING || mode == ANNOTATION_RESULT ? 66 : meeting_live() ? 145 : 106);
-    HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, scale(28), scale(28));
-    if (region && !SetWindowRgn(window, region, FALSE)) DeleteObject(region);
+    if (meeting_live()) {
+        HWND label = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX,
+            scale(15), scale(140), scale(CARD_WIDTH - 30), scale(22),
+            window, (HMENU)(INT_PTR)AUDIO_NOTICE, instance, NULL);
+        if (!label) return 3;
+        SendMessageW(label, WM_SETFONT, (WPARAM)body_font, FALSE);
+    }
+    int width = scale(CARD_WIDTH), height = scale(mode == SAVING || mode == ANNOTATION_RESULT ? 66 : meeting_live() ? LIVE_HEIGHT : 106);
+    round_card(window, width, height);
     started = GetTickCount64();
     annotation_changed = started;
     annotation_remaining = (mode == FINISHED ? 15 : seconds) * 1000ULL;

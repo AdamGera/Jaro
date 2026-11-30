@@ -165,17 +165,24 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(clipboard.await_count, 2)
 
     @unittest.skipIf(os.name == "nt", "Uses a POSIX fixture executable")
-    async def test_live_card_stays_active_after_open_and_stop_does_not_wait_for_copy(self):
+    async def test_live_card_updates_source_status_and_accepts_open_and_stop_during_copy(self):
         self.settings(zoom="auto")
         await self.observe({"zoom"}, 3)
         control = current_control(self.watch)
+        capture = self.state.portable_recording
+        capture.unavailable = {"mic"}
         executable = self.state.library.root / "fixture-helper"
-        started = executable.with_name("copy-started")
+        status = executable.with_name("source-status")
         opened = False
+        started = asyncio.Event()
         cancelled = asyncio.Event()
         executable.write_text("#!/bin/sh\n"
                               "printf 'open\\ncopy\\n'\n"
-                              "while test ! -f \"${0%/*}/copy-started\"; do sleep .01; done\n"
+                              "for expected in 1 3 2 0; do\n"
+                              "  value=$(dd bs=1 count=1 2>/dev/null)\n"
+                              "  test \"$value\" = \"$expected\" || exit 1\n"
+                              "  printf '%s' \"$value\" >> \"${0%/*}/source-status\"\n"
+                              "done\n"
                               "printf 'stop\\n'\n")
         executable.chmod(0o700)
 
@@ -186,13 +193,25 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
                 opened = True
                 return
             self.assertEqual((card, operation), (control, b"copy"))
-            started.touch()
+            started.set()
             try:
                 await asyncio.Future()
             finally:
                 cancelled.set()
 
-        self.assertEqual(await asyncio.wait_for(present(self.watch, executable, control, slow_copy), 2), b"stop")
+        async def change_sources():
+            await started.wait()
+            for expected, unavailable in ((b"1", {"mic", "system"}), (b"13", {"system"}), (b"132", set())):
+                while not status.exists() or status.read_bytes() != expected:
+                    await asyncio.sleep(.01)
+                capture.unavailable = unavailable
+
+        async with asyncio.timeout(4):
+            async with asyncio.TaskGroup() as tasks:
+                card = tasks.create_task(present(self.watch, executable, control, slow_copy))
+                tasks.create_task(change_sources())
+        self.assertEqual(card.result(), b"stop")
+        self.assertEqual(status.read_bytes(), b"1320")
         self.assertTrue(opened)
         self.assertTrue(cancelled.is_set())
         self.assertTrue(await act(self.watch, control, b"stop"))

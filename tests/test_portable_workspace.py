@@ -1690,6 +1690,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await capture.playback_sources(), {"headset.monitor": False})
                 sinks.return_value = [laptop]
                 self.assertEqual(await capture.playback_sources(), {})
+                self.assertIn("system", capture.unavailable)
                 config.write_text("incomplete replacement", encoding="utf-8")
                 self.assertEqual(await capture.playback_sources(), {})
                 sinks.return_value = [laptop, headset]
@@ -1781,6 +1782,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(take.pipewire_raw, ("--raw",))
                 playing.return_value = {}
                 self.assertEqual(await take.playback_sources(), {})
+                self.assertEqual(take.unavailable, {"mic"})
                 playing.side_effect = ValueError("PipeWire unavailable")
                 with self.assertRaisesRegex(ValueError, "PipeWire unavailable"):
                     await take.playback_sources()
