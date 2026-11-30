@@ -9,7 +9,7 @@ import personal_notes
 import writing_cache
 from fastapi import FastAPI
 
-from session_notes import RegenerationConflict, edit_overview, publish, selection
+from session_notes import RegenerationConflict, _chunk_passages, edit_overview, publish, selection
 from session_store import SessionStore
 from writing_api import router
 
@@ -22,6 +22,25 @@ def version(language, title):
         "markdown": "## Decisions\n- Friday",
         "topics": [{"id": 1, "start": 0, "label": "Decision", "detail": "Friday."}],
     }
+
+
+class PassageTests(unittest.TestCase):
+    def test_dotted_abbreviations_keep_their_context_and_allow_a_paused_sentence_break(self):
+        timing = [
+            ("Please", 0., .3), ("review", 1., 1.3), ("the", 2., 2.2),
+            ("U.S.", 3.1, 3.5), ("Treasury", 3.6, 4.1), ("report", 4.2, 4.6),
+            ("at", 4.7, 4.8), ("9", 5., 5.2), ("a.m.", 5.3, 5.7),
+            ("Pacific", 5.8, 6.3), ("Time.", 6.4, 6.8),
+            ("Send", 7.2, 7.4), ("it", 8., 8.2), ("in", 9., 9.2),
+            ("the", 10., 10.2), ("U.S.", 11., 11.4),
+            ("Then", 12., 12.3), ("archive", 13., 13.4), ("it.", 14., 14.2),
+        ]
+        words = [{"text": text, "start": start, "end": end, "separator": " "} for text, start, end in timing]
+        self.assertEqual(list(_chunk_passages({"words": words}, 0, 15)), [
+            (0., "Please review the U.S. Treasury report at 9 a.m. Pacific Time."),
+            (7.2, "Send it in the U.S."),
+            (12., "Then archive it."),
+        ])
 
 
 class NoteStorageTests(unittest.TestCase):

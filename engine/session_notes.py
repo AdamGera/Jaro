@@ -8,7 +8,8 @@ from pathlib import Path
 import personal_notes
 from writing_cache import memo_key
 
-SOURCE_FORMAT_REVISION = "timed-sentences-v1-weighted-language-v1"
+SOURCE_FORMAT_REVISION = "timed-sentences-v2-weighted-language-v1"
+DOTTED_ABBREVIATION = re.compile(r"(?:^|\W)(?:[^\W\d_]\.){2,}$")
 LANGUAGES = json.loads(Path(__file__).with_name("overview_languages.json").read_text())
 CODES = {name.casefold(): code for code, name in LANGUAGES.items()}
 CODES.update({code.lower(): code for code in LANGUAGES})
@@ -354,7 +355,12 @@ def _chunk_passages(chunk, begin, end):
                 if anchor is None or anchor <= start:
                     continue
                 different_speaker = current.get("speaker") != previous.get("speaker")
-                sentence = previous["text"].rstrip('”"»’').endswith(sentence_ends)
+                ending = previous["text"].rstrip('”"»’')
+                sentence = ending.endswith(sentence_ends)
+                if sentence and DOTTED_ABBREVIATION.search(ending):
+                    # A dotted abbreviation needs a pause before it can end a passage.
+                    last_end = previous.get("end")
+                    sentence = last_end is not None and anchor - last_end >= .35
                 if not (different_speaker or (sentence and anchor - start >= 3) or anchor - start >= 14):
                     continue
             text = "".join(w["text"] + w["separator"] for w in words[first:i]).strip()
