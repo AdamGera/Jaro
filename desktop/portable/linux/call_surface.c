@@ -1,4 +1,8 @@
 #include <gtk/gtk.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#include "overlay_bounds.h"
 #include <gtk4-layer-shell.h>
 #include <gdk/x11/gdkx.h>
 #include <stdio.h>
@@ -255,8 +259,37 @@ static void place_x11(GdkSurface *surface) {
         top = box.y * scale;
         break;
     }
-    XMoveWindow(display, window, right - 352 * scale, top + 48 * scale);
+    XMoveWindow(display, window, right - X11_CARD_INSET * scale, top + X11_CARD_TOP * scale);
     XFlush(display);
+}
+
+typedef struct {
+    int fd;
+    GdkSurface *surface;
+    OverlayBounds published;
+} OverlayPublisher;
+
+static gboolean publish_overlay(gpointer data) {
+    OverlayPublisher *claim = data;
+    GdkSurface *surface = claim->surface;
+    OverlayBounds bounds = {0};
+    GdkRectangle monitor;
+    if (gdk_surface_get_mapped(surface) && overlay_monitor(surface, &bounds, &monitor)) {
+        gboolean x11 = GDK_IS_X11_DISPLAY(gdk_surface_get_display(surface));
+        int width = gdk_surface_get_width(surface), height = gdk_surface_get_height(surface);
+        bounds.left = monitor.width - (x11 ? X11_CARD_INSET : CARD_RIGHT + width);
+        bounds.top = x11 ? X11_CARD_TOP : CARD_TOP;
+        bounds.right = bounds.left + width;
+        bounds.bottom = bounds.top + height;
+    }
+    if (!memcmp(&claim->published, &bounds, sizeof(bounds))) return G_SOURCE_CONTINUE;
+    if (pwrite(claim->fd, &bounds, sizeof(bounds), 0) == sizeof(bounds)) {
+        claim->published = bounds;
+    } else {
+        ftruncate(claim->fd, 0);
+        claim->published = (OverlayBounds){0};
+    }
+    return G_SOURCE_CONTINUE;
 }
 
 static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
@@ -300,8 +333,8 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
         gtk_layer_set_keyboard_mode(window, GTK_LAYER_SHELL_KEYBOARD_MODE_NONE);
         gtk_layer_set_anchor(window, GTK_LAYER_SHELL_EDGE_TOP, TRUE);
         gtk_layer_set_anchor(window, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
-        gtk_layer_set_margin(window, GTK_LAYER_SHELL_EDGE_TOP, 38);
-        gtk_layer_set_margin(window, GTK_LAYER_SHELL_EDGE_RIGHT, 24);
+        gtk_layer_set_margin(window, GTK_LAYER_SHELL_EDGE_TOP, CARD_TOP);
+        gtk_layer_set_margin(window, GTK_LAYER_SHELL_EDGE_RIGHT, CARD_RIGHT);
     }
     GtkWidget *card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
     gtk_widget_add_css_class(card, "call-card");
@@ -414,6 +447,17 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
     guint timer_id = timer ? g_timeout_add(meeting_finished() ? 100 : 250, tick, NULL) : 0;
     if (annotation_send() && !annotation_layer) gtk_window_present(window);
     else gtk_widget_set_visible(GTK_WIDGET(window), TRUE);
+    const char *folder = overlay_directory();
+    g_autofree char *path = folder && (x11 || layer_shell) ? g_build_filename(folder, OVERLAY_PREFIX "XXXXXX", NULL) : NULL;
+    OverlayPublisher claim = {
+        .fd = path ? g_mkstemp_full(path, O_RDWR | O_CLOEXEC, 0600) : -1,
+        .surface = gtk_native_get_surface(GTK_NATIVE(window)),
+    };
+    guint claim_timer = 0;
+    if (claim.fd >= 0 && !flock(claim.fd, LOCK_EX | LOCK_NB)) {
+        publish_overlay(&claim);
+        claim_timer = g_timeout_add(125, publish_overlay, &claim);
+    }
     if (annotation_send()) show_annotation_countdown();
     if (screen && gtk_widget_get_mapped(GTK_WIDGET(window))) {
         puts("ready");
@@ -421,6 +465,11 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
     }
     g_main_loop_run(loop);
     if (timer_id) g_source_remove(timer_id);
+    if (claim_timer) g_source_remove(claim_timer);
+    if (claim.fd >= 0) {
+        unlink(path);
+        close(claim.fd);
+    }
     gtk_window_destroy(window);
 }
 

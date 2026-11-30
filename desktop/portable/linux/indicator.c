@@ -2,13 +2,77 @@
 #include <gdk/x11/gdkx.h>
 #include <X11/extensions/shape.h>
 #include <gtk4-layer-shell.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "../dictation_meter.h"
+#include "overlay_bounds.h"
 
 static Meter meter;
 static gint64 started;
 static GMainLoop *loop;
+
+static gboolean clear_capture_cards(gpointer data) {
+    GtkWindow *window = data;
+    GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
+    OverlayBounds anchor = {0};
+    GdkRectangle monitor;
+    if (!overlay_monitor(surface, &anchor, &monitor)) return G_SOURCE_CONTINUE;
+    anchor.left = (monitor.width - METER_WIDTH) / 2;
+    anchor.right = anchor.left + METER_WIDTH;
+
+    g_autoptr(GDir) dir = g_dir_open(overlay_directory(), 0, NULL);
+    g_autoptr(GArray) blockers = g_array_new(FALSE, FALSE, sizeof(OverlayBounds));
+    const char *entry;
+    while (dir && (entry = g_dir_read_name(dir))) {
+        if (!g_str_has_prefix(entry, OVERLAY_PREFIX)) continue;
+        g_autofree char *path = g_build_filename(overlay_directory(), entry, NULL);
+        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) continue;
+        OverlayBounds box;
+        struct stat info;
+        // A crashed helper may leave a file, but cannot keep the exclusive lock.
+        gboolean live = !fstat(fd, &info) && S_ISREG(info.st_mode)
+            && flock(fd, LOCK_SH | LOCK_NB) < 0 && errno == EWOULDBLOCK;
+        if (live && read(fd, &box, sizeof(box)) == sizeof(box) &&
+            !strncmp(anchor.output, box.output, sizeof(box.output)) &&
+            anchor.left < box.right + OVERLAY_GAP && anchor.right + OVERLAY_GAP > box.left &&
+            box.top >= 0 && box.bottom > box.top && box.bottom <= monitor.height)
+            g_array_append_val(blockers, box);
+        close(fd);
+    }
+    int margin = METER_MARGIN, previous;
+    do {
+        previous = margin;
+        for (guint i = 0; i < blockers->len; i++) {
+            OverlayBounds box = g_array_index(blockers, OverlayBounds, i);
+            int below = box.bottom + OVERLAY_GAP;
+            if (margin < below && margin + METER_HEIGHT + OVERLAY_GAP > box.top && below + METER_HEIGHT <= monitor.height)
+                margin = below;
+        }
+    } while (margin != previous);
+
+    if (GDK_IS_X11_DISPLAY(gdk_surface_get_display(surface))) {
+        G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+        Display *display = gdk_x11_display_get_xdisplay(gdk_surface_get_display(surface));
+        Window xid = gdk_x11_surface_get_xid(surface);
+        G_GNUC_END_IGNORE_DEPRECATIONS
+        int scale = gdk_surface_get_scale_factor(surface);
+        int y = (monitor.y + margin) * scale;
+        int x = (monitor.x + anchor.left) * scale;
+        XWindowAttributes current;
+        if (XGetWindowAttributes(display, xid, &current) && current.y != y) {
+            XMoveWindow(display, xid, x, y);
+            XFlush(display);
+        }
+    } else if (gtk_layer_get_margin(window, GTK_LAYER_SHELL_EDGE_TOP) != margin) {
+        gtk_layer_set_margin(window, GTK_LAYER_SHELL_EDGE_TOP, margin);
+    }
+    return G_SOURCE_CONTINUE;
+}
 
 static void capsule(cairo_t *cr, double x, double y, double w, double h) {
     double radius = fmin(w, h) / 2;
@@ -156,7 +220,9 @@ int main(int argc, char **argv) {
     gtk_widget_add_tick_callback(area, frame, NULL, NULL);
     gtk_widget_set_visible(GTK_WIDGET(window), TRUE);
     loop = g_main_loop_new(NULL, FALSE);
+    guint dock_timer = !bottom && overlay_directory() ? g_timeout_add(125, clear_capture_cards, window) : 0;
     g_main_loop_run(loop);
+    if (dock_timer) g_source_remove(dock_timer);
     gtk_window_destroy(window);
     g_main_loop_unref(loop);
     return 0;
