@@ -52,7 +52,7 @@ def build(target, output):
     if target == "linux" and (sys.platform != "linux" or platform.machine() not in ("x86_64", "aarch64")):
         raise RuntimeError("Build on x86-64 or ARM64 Linux with GTK4 and WebKitGTK 6.0 development libraries.")
     if target == "linux" and not shutil.which("cc"):
-        raise RuntimeError("Install a system C compiler for the Linux meeting controls.")
+        raise RuntimeError("Install a system C compiler for the Linux desktop controls.")
     native = shutil.which("native")
     if not native or not subprocess.check_output([native, "--version"], text=True).startswith(f"native {SDK_VERSION} "):
         raise RuntimeError(f"Install @native-sdk/cli@{SDK_VERSION}.")
@@ -106,9 +106,9 @@ def build(target, output):
             subprocess.run([zig, "cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "linux/pen.c",
                             *flags, "-lm", "-o", output / "bin/jaro-pen"], check=True)
             x11 = subprocess.check_output(["pkg-config", "--libs", "x11", "xext"], text=True).split()
-            subprocess.run([zig, "cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "linux/indicator.c",
+            # Use the distro linker for the GTK overlay helpers' ELF layout.
+            subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "linux/indicator.c",
                             *flags, *x11, "-lm", "-o", output / "bin/jaro-indicator"], check=True)
-            # Use the distro linker for the GTK notification helper's ELF layout.
             subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "linux/call_surface.c",
                             *flags, *x11, "-o", output / "bin/jaro-call-surface"], check=True)
             subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "save_dialog.c",
