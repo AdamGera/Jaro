@@ -12,7 +12,9 @@ enum { OFFER, OFFER_OPTIONS, RECORDING, AUTOMATIC, ENDING, SWITCHING, SAVING, SC
        ANNOTATION_SEND, ANNOTATION_UNDO, ANNOTATION_RESULT, FINISHED };
 enum { CARD_WIDTH = 328, LIVE_HEIGHT = 145, LIVE_WARNING_HEIGHT = 169, AUDIO_NOTICE = 5 };
 enum { FINISHED_STAY_MS = 15000 };
+enum { LEVEL_FIRST = '!', LEVEL_LAST = '/' };
 static int mode, seconds;
+static int audio_level;
 static const wchar_t *provider;
 static const char *result;
 static ULONGLONG started;
@@ -147,14 +149,17 @@ static void panel_paint(HWND window) {
         swprintf(status, ARRAYSIZE(status), L"%ls · %d:%02d", summary(), time / 60, time % 60);
         subtitle = status;
     }
-    RECT detail = {title.left, title.bottom, area.right - scale(15), scale(54)};
+    RECT detail = {title.left, title.bottom, area.right - scale(meeting_live() ? 85 : 15), scale(54)};
     write_text(dc, detail, subtitle, body_font, mode == SCREEN ? RGB(255, 167, 171) : RGB(181, 177, 193), DT_LEFT);
-    if (mode == FINISHED) {
-        RECT track = finished_track();
+    if (meeting_live() || mode == FINISHED) {
+        RECT track = meeting_live() ? (RECT){area.right - scale(75), scale(41), area.right - scale(15), scale(45)}
+                                   : finished_track();
         HBRUSH brush = (HBRUSH)GetStockObject(DC_BRUSH);
         SetDCBrushColor(dc, RGB(73, 72, 88));
         FillRect(dc, &track, brush);
-        track.right = track.left + MulDiv(track.right - track.left, (int)panel_remaining(now), FINISHED_STAY_MS);
+        int level = meeting_live() ? audio_level : (int)panel_remaining(now);
+        int maximum = meeting_live() ? LEVEL_LAST - LEVEL_FIRST : FINISHED_STAY_MS;
+        track.right = track.left + MulDiv(track.right - track.left, level, maximum);
         SetDCBrushColor(dc, RGB(191, 179, 238));
         FillRect(dc, &track, brush);
     }
@@ -206,6 +211,10 @@ static LRESULT CALLBACK panel(HWND window, UINT message, WPARAM w, LPARAM l) {
     case WM_APP + 2:
         if (meeting_live() && w >= '0' && w <= '3') {
             show_audio_notice(window, (unsigned int)(w - '0'));
+        } else if (meeting_live() && w >= LEVEL_FIRST && w <= LEVEL_LAST) {
+            audio_level = (int)w - LEVEL_FIRST;
+            RECT change = {scale(CARD_WIDTH - 75), scale(41), scale(CARD_WIDTH - 15), scale(45)};
+            InvalidateRect(window, &change, FALSE);
         } else if ((mode == FINISHED || meeting_live()) && (w == 'c' || w == 'C' || w == 'p' || w == 'P')) {
             HWND button = GetDlgItem(window, w == 'p' || w == 'P' ? 3 : 2);
             SetWindowTextW(button, w == 'c' || w == 'p' ? L"Copied" : L"Copy failed");

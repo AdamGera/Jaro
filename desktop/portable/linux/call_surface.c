@@ -12,6 +12,7 @@ static GMainLoop *loop;
 static GtkLabel *detail, *audio_notice;
 static GtkButton *copy_transcript, *copy_prompt;
 static GtkProgressBar *finished_progress;
+static GtkLevelBar *audio_level;
 static GDBusConnection *notification_connection;
 static const char *notification_name;
 static unsigned int missing_audio;
@@ -24,6 +25,7 @@ static GtkWindow *annotation_window;
 static gboolean annotation_layer, annotation_held, annotation_shown;
 static gint64 annotation_remaining;
 static const int finished_seconds = 15;
+enum { LEVEL_FIRST = '!', LEVEL_LAST = '/' };
 
 static gboolean meeting_finished(void) {
     return !strcmp(mode, "finished");
@@ -150,6 +152,8 @@ static gboolean disconnected(GIOChannel *pipe, GIOCondition event, gpointer data
                     guint32 updated = notify_card(notification_connection, notification_name, notification);
                     if (updated) notification = updated;
                 }
+            } else if (audio_level && message >= LEVEL_FIRST && message <= LEVEL_LAST) {
+                gtk_level_bar_set_value(audio_level, (double)(message - LEVEL_FIRST) / (LEVEL_LAST - LEVEL_FIRST));
             } else if (copy_transcript && message && strchr("cCpP", message)) {
                 GtkButton *button = message == 'p' || message == 'P' ? copy_prompt : copy_transcript;
                 gtk_button_set_label(button, message == 'c' || message == 'p' ? "Copied" : "Copy failed");
@@ -282,7 +286,10 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
         ".call-card button:hover { opacity: .86; }"
         ".call-expiry trough, .call-expiry progress { min-height: 3px; min-width: 0; border: 0; border-radius: 2px; }"
         ".call-expiry trough { background: #494858; }"
-        ".call-expiry progress { background: #bfb3ee; }");
+        ".call-expiry progress { background: #bfb3ee; }"
+        ".call-audio-level trough, .call-audio-level block { min-height: 4px; min-width: 0; border: 0; border-radius: 2px; }"
+        ".call-audio-level block.empty { background: #494858; }"
+        ".call-audio-level block.filled { background: #bfb3ee; }");
     gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
                                                GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);
@@ -319,7 +326,19 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
     detail = GTK_LABEL(gtk_label_new(summary()));
     gtk_widget_add_css_class(GTK_WIDGET(detail), "call-detail");
     gtk_label_set_xalign(detail, 0);
-    gtk_box_append(GTK_BOX(card), GTK_WIDGET(detail));
+    if (meeting_live()) {
+        GtkBox *status = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10));
+        gtk_widget_set_hexpand(GTK_WIDGET(detail), TRUE);
+        gtk_box_append(status, GTK_WIDGET(detail));
+        GtkWidget *meter = gtk_level_bar_new();
+        audio_level = GTK_LEVEL_BAR(meter);
+        gtk_widget_add_css_class(meter, "call-audio-level");
+        gtk_widget_set_size_request(meter, 60, -1);
+        gtk_widget_set_valign(meter, GTK_ALIGN_CENTER);
+        gtk_accessible_update_property(GTK_ACCESSIBLE(meter), GTK_ACCESSIBLE_PROPERTY_LABEL, "Meeting audio level", -1);
+        gtk_box_append(status, meter);
+        gtk_box_append(GTK_BOX(card), GTK_WIDGET(status));
+    } else gtk_box_append(GTK_BOX(card), GTK_WIDGET(detail));
     GtkBox *buttons = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7));
     gtk_widget_set_halign(GTK_WIDGET(buttons), GTK_ALIGN_END);
     gtk_widget_set_margin_top(GTK_WIDGET(buttons), 8);

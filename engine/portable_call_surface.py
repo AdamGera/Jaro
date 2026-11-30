@@ -105,16 +105,36 @@ async def present(watcher, executable, control, meeting_action=None):
     line = b""
     copying = None
     missing_audio = 0
+    meter_level = 0
+    last_frames = 0
+    last_audio = 0
     try:
         while current_control(watcher) == control:
             if control.mode in LIVE_CARD_MODES:
                 capture = watcher.state.portable_recording
-                unavailable = getattr(capture, "unavailable", ()) if getattr(capture, "key", None) == control.key else ()
+                if getattr(capture, "key", None) != control.key:
+                    capture = None
+                unavailable = getattr(capture, "unavailable", ())
                 # A single byte shares stdin with the copy acknowledgements: 1 = mic, 2 = system.
                 missing = ("mic" in unavailable) + 2 * ("system" in unavailable)
                 if missing != missing_audio:
                     missing_audio = missing
                     await send_status(bytes((ord("0") + missing,)))
+                frames = getattr(capture, "frames", 0)
+                now = watcher.clock()
+                if frames != last_frames:
+                    last_frames = frames
+                    last_audio = now
+                level = 0
+                if frames and now - last_audio < .75:
+                    mic, system = capture.levels or (0., 0.)
+                    rms = max(0. if missing & 1 else mic, 0. if missing & 2 else system)
+                    if rms >= .005:
+                        level = round(14 * rms ** .5)
+                if level != meter_level:
+                    # '!' through '/' encode the meter without overlapping status or copy replies.
+                    meter_level = level
+                    await send_status(bytes((ord("!") + level,)))
             try:
                 line = (await asyncio.wait_for(child.stdout.readline(), timeout=0.25)).rstrip(b"\r\n")
             except TimeoutError:

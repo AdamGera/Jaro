@@ -217,6 +217,42 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await act(self.watch, control, b"stop"))
         self.finish.assert_awaited_once_with(control.key)
 
+    @unittest.skipIf(os.name == "nt", "Uses a POSIX fixture executable")
+    async def test_live_card_meter_reports_each_source_and_clears_on_stall(self):
+        self.settings(zoom="auto")
+        await self.observe({"zoom"}, 3)
+        control = current_control(self.watch)
+        capture = self.state.portable_recording
+        capture.frames, capture.levels = 1600, (.25, 0.)
+        helper = self.state.library.root / "fixture-meter"
+        messages = helper.with_name("meter-messages")
+        helper.write_text("#!/bin/sh\n"
+                          "dd bs=1 count=5 of=\"${0%/*}/meter-messages\" 2>/dev/null\n"
+                          "printf 'stop\\n'\n")
+        helper.chmod(0o700)
+
+        async def wait_for(data):
+            while not messages.exists() or messages.read_bytes() != data:
+                await asyncio.sleep(.01)
+
+        async def feed():
+            await wait_for(b"(")  # Microphone only.
+            capture.frames, capture.levels = 3200, (0., .25)
+            capture.unavailable = {"mic"}
+            await wait_for(b"(1")  # Computer audio alone keeps the same level.
+            capture.frames, capture.levels = 4800, (.81, .04)
+            await wait_for(b"(1$")  # The unavailable microphone's level is ignored.
+            self.time += 1
+            await wait_for(b"(1$!")  # No new captured frames for a second.
+            capture.frames, capture.levels = 6400, (0., .81)
+
+        async with asyncio.timeout(4):
+            async with asyncio.TaskGroup() as tasks:
+                card = tasks.create_task(present(self.watch, helper, control))
+                tasks.create_task(feed())
+        self.assertEqual(card.result(), b"stop")
+        self.assertEqual(messages.read_bytes(), b"(1$!.")
+
     @unittest.skipIf(os.name == "nt", "Uses a POSIX notification fixture")
     async def test_live_notification_keeps_stop_available_after_open_and_copy(self):
         self.settings(zoom="auto")
