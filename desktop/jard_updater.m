@@ -454,6 +454,22 @@ static dispatch_queue_t stageMaintenanceQueue(void) {
     return queue;
 }
 
+static BOOL matchesCodeRequirement(NSURL *current, NSURL *candidate) {
+    SecStaticCodeRef installed = NULL, replacement = NULL;
+    SecRequirementRef requirement = NULL;
+    OSStatus result = SecStaticCodeCreateWithPath((__bridge CFURLRef)current, kSecCSDefaultFlags, &installed);
+    if (result == errSecSuccess) result = SecCodeCopyDesignatedRequirement(installed, kSecCSDefaultFlags, &requirement);
+    if (result == errSecSuccess) result = SecStaticCodeCreateWithPath((__bridge CFURLRef)candidate, kSecCSDefaultFlags, &replacement);
+    if (result == errSecSuccess) {
+        result = SecStaticCodeCheckValidity(replacement, kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode,
+            requirement);
+    }
+    if (requirement) CFRelease(requirement);
+    if (replacement) CFRelease(replacement);
+    if (installed) CFRelease(installed);
+    return result == errSecSuccess;
+}
+
 BOOL JardVerifyUpdateBundle(NSURL *current, NSURL *candidate, NSString *version, NSString **reason) {
     if (!realDirectory(current) || !realDirectory(candidate)) {
         if (reason) *reason = @"The update must contain a real application bundle.";
@@ -468,20 +484,26 @@ BOOL JardVerifyUpdateBundle(NSURL *current, NSURL *candidate, NSString *version,
         return NO;
     }
 
-    SecStaticCodeRef installed = NULL, replacement = NULL;
-    SecRequirementRef requirement = NULL;
-    OSStatus result = SecStaticCodeCreateWithPath((__bridge CFURLRef)current, kSecCSDefaultFlags, &installed);
-    if (result == errSecSuccess) result = SecCodeCopyDesignatedRequirement(installed, kSecCSDefaultFlags, &requirement);
-    if (result == errSecSuccess) result = SecStaticCodeCreateWithPath((__bridge CFURLRef)candidate, kSecCSDefaultFlags, &replacement);
-    if (result == errSecSuccess) {
-        result = SecStaticCodeCheckValidity(replacement, kSecCSCheckAllArchitectures | kSecCSStrictValidate | kSecCSCheckNestedCode,
-            requirement);
+    if (!matchesCodeRequirement(current, candidate)) {
+        if (reason) *reason = @"The update does not match the running app’s code signing requirement.";
+        return NO;
     }
-    if (requirement) CFRelease(requirement);
-    if (replacement) CFRelease(replacement);
-    if (installed) CFRelease(installed);
-    if (result != errSecSuccess && reason) *reason = @"The update does not match the running app’s code signing requirement.";
-    return result == errSecSuccess;
+
+    // Deep validation checks the new bundle's seal. Also preserve the identity
+    // macOS already knows for the independently signed recording helper.
+    NSString *helperPath = @"Contents/Helpers/jard-capture";
+    NSURL *oldHelper = [current URLByAppendingPathComponent:helperPath];
+    struct stat oldInfo, newInfo;
+    int installedHelper = lstat(oldHelper.fileSystemRepresentation, &oldInfo);
+    if (installedHelper != 0 && errno == ENOENT) return YES;
+    NSURL *newHelper = [candidate URLByAppendingPathComponent:helperPath];
+    if (installedHelper != 0 || !S_ISREG(oldInfo.st_mode) ||
+        lstat(newHelper.fileSystemRepresentation, &newInfo) != 0 || !S_ISREG(newInfo.st_mode) ||
+        !matchesCodeRequirement(oldHelper, newHelper)) {
+        if (reason) *reason = @"The update does not match the installed recording helper’s code signing requirement.";
+        return NO;
+    }
+    return YES;
 }
 
 BOOL JardSwapUpdateBundles(NSURL *current, NSURL *candidate, NSString **reason) {
