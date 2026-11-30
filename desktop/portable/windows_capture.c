@@ -21,6 +21,7 @@ int jaro_browser_pages(int count, wchar_t **binaries);
 int jaro_foreground_page(const wchar_t *window, const wchar_t *process);
 
 enum { OUTPUT_BLOCK = CAPTURE_RATE / 50, CAPTURE_LAG = CAPTURE_RATE / 5, MIC_PACKET_TIMEOUT = 3 * CAPTURE_RATE,
+       SYSTEM_SILENCE_SECONDS = 15,
        APP_ACTIVATION_TIMEOUT = 5 * CAPTURE_RATE, MAX_APP_ACTIVATION_TIMEOUTS = 2,
        MAX_SECONDS = 3 * 3600,
        MAX_MEETING_OUTPUTS = 32 };
@@ -39,6 +40,8 @@ typedef struct {
     IAudioCaptureClient *capture;
     CaptureTimeline timeline;
     int64_t last_packet_at;
+    uint64_t silent_frames;
+    bool heard_audio;
     bool started;
     AppPCM app_pcm;
 } Input;
@@ -158,6 +161,8 @@ static void close_input(Input *input) {
     if (input->client) IAudioClient_Release(input->client);
     input->client = NULL;
     input->capture = NULL;
+    input->heard_audio = false;
+    input->silent_frames = 0;
     input->started = false;
 }
 
@@ -347,9 +352,32 @@ static void read_app_packet(Input *input, int64_t written, int64_t first_frame, 
     pcm->through += frames;
 }
 
-static HRESULT read_input(Input *input, int64_t written, int64_t first_tick, int64_t elapsed, bool watch_microphone) {
+typedef enum { WATCH_NONE, WATCH_MICROPHONE, WATCH_LOOPBACK } InputWatch;
+
+static bool loopback_stalled(Input *input, const int16_t *samples, UINT32 frames, bool discontinuity) {
+    unsigned rate = input->app_pcm.rate;
+    size_t channels = rate ? 2 : 1;
+    if (discontinuity) input->silent_frames = 0;
+    if (samples) {
+        // Check the original channels. Opposite-polarity stereo can mix to zero.
+        for (size_t index = (size_t)frames * channels; index > 0; --index) {
+            if (samples[index - 1] != 0) {
+                input->heard_audio = true;
+                input->silent_frames = frames - (index - 1) / channels - 1;
+                return false;
+            }
+        }
+    }
+    // Leading silence is normal, including after reopening a stalled source.
+    if (!input->heard_audio) return false;
+    input->silent_frames += frames;
+    return input->silent_frames >= SYSTEM_SILENCE_SECONDS * (uint64_t)(rate ? rate : CAPTURE_RATE);
+}
+
+static HRESULT read_input(Input *input, int64_t written, int64_t first_tick, int64_t elapsed, InputWatch watch) {
     if (!input->started) return S_OK;
     if (input->last_packet_at < 0) input->last_packet_at = elapsed;
+    bool stalled = false;
     for (;;) {
         UINT32 available;
         HRESULT result = IAudioCaptureClient_GetNextPacketSize(input->capture, &available);
@@ -374,6 +402,7 @@ static HRESULT read_input(Input *input, int64_t written, int64_t first_tick, int
         bool timed = tick != 0 && !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR);
         const int16_t *samples = flags & AUDCLNT_BUFFERFLAGS_SILENT ? NULL : (const int16_t *)data;
         bool discontinuity = (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0;
+        if (watch == WATCH_LOOPBACK) stalled = loopback_stalled(input, samples, frames, discontinuity);
         unsigned rate = input->app_pcm.rate;
         int64_t length = rate ? (int64_t)frames * CAPTURE_RATE / rate : frames;
         int64_t frame = timed ? capture_frame((int64_t)tick - first_tick) : elapsed - length;
@@ -382,9 +411,10 @@ static HRESULT read_input(Input *input, int64_t written, int64_t first_tick, int
         result = IAudioCaptureClient_ReleaseBuffer(input->capture, frames);
         if (FAILED(result)) return result;
     }
-    // Silence in a received microphone packet is valid audio. Loopback may also
-    // go idle between sounds, so lack of packets only indicates a lost microphone.
-    return watch_microphone && elapsed - input->last_packet_at >= MIC_PACKET_TIMEOUT
+    // Drain any packets already queued. New sound can clear the silence during this read.
+    if (stalled) return AUDCLNT_E_DEVICE_INVALIDATED;
+    // WASAPI loopback may stop delivering packets entirely between sounds.
+    return watch == WATCH_MICROPHONE && elapsed - input->last_packet_at >= MIC_PACKET_TIMEOUT
         ? AUDCLNT_E_DEVICE_INVALIDATED : S_OK;
 }
 
@@ -428,7 +458,8 @@ static void read_recording_input(IMMDeviceEnumerator *enumerator, RecordingInput
         source->first_frame = elapsed;
     }
     int64_t first = source->first_frame > written ? source->first_frame : written;
-    if (FAILED(read_input(input, first, start, elapsed, !source->loopback && !stopping))) {
+    InputWatch watch = stopping ? WATCH_NONE : (source->loopback ? WATCH_LOOPBACK : WATCH_MICROPHONE);
+    if (FAILED(read_input(input, first, start, elapsed, watch))) {
         close_input(input);
         source->check_at = elapsed + CAPTURE_RATE;
         set_input_unavailable(source, true);
@@ -1197,7 +1228,7 @@ static HRESULT capture(IMMDeviceEnumerator *enumerator, bool loopback, bool dual
                     if (out->input.started && !app_process_alive(out)) close_input(&out->input);
                 }
                 int64_t first = out->first_frame > written ? out->first_frame : written;
-                if (FAILED(read_input(&out->input, first, start, elapsed, false))) {
+                if (FAILED(read_input(&out->input, first, start, elapsed, finishing ? WATCH_NONE : WATCH_LOOPBACK))) {
                     close_input(&out->input);
                     out->app_retry_at = elapsed + CAPTURE_RATE;
                 }
@@ -1214,7 +1245,7 @@ static HRESULT capture(IMMDeviceEnumerator *enumerator, bool loopback, bool dual
                 meeting_system_available = system_available;
             }
         } else {
-            result = read_input(&mic, written, start, elapsed, false);
+            result = read_input(&mic, written, start, elapsed, WATCH_NONE);
         }
         if (FAILED(result)) break;
         // Let both devices deliver packets before filling gaps with silence.

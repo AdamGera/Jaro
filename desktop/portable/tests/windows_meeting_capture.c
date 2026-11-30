@@ -15,8 +15,9 @@ typedef struct {
 
 static HRESULT packet_status = S_OK;
 static unsigned invalidate_after;
-static UINT32 buffered_frames;
+static UINT32 buffered_frames, following_frames;
 static bool empty_delivery;
+static int16_t *packet_samples, *following_samples;
 
 static HRESULT STDMETHODCALLTYPE next_packet(IAudioCaptureClient *capture, UINT32 *frames) {
     (void)capture;
@@ -28,11 +29,16 @@ static HRESULT STDMETHODCALLTYPE next_packet(IAudioCaptureClient *capture, UINT3
 static HRESULT STDMETHODCALLTYPE get_packet(IAudioCaptureClient *capture, BYTE **data, UINT32 *frames, DWORD *flags,
                                             UINT64 *position, UINT64 *clock) {
     (void)capture;
-    *data = NULL;
+    *data = (BYTE *)packet_samples;
     *frames = empty_delivery ? 0 : buffered_frames;
-    *flags = AUDCLNT_BUFFERFLAGS_SILENT;
+    *flags = packet_samples ? 0 : AUDCLNT_BUFFERFLAGS_SILENT;
     *position = *clock = 0;
-    buffered_frames = 0;
+    buffered_frames = following_frames;
+    following_frames = 0;
+    if (following_samples) {
+        packet_samples = following_samples;
+        following_samples = NULL;
+    }
     return S_OK;
 }
 
@@ -344,6 +350,94 @@ static void test_session_audio_reconnect(IMMDeviceEnumerator *enumerator) {
     fclose(sink);
     CloseHandle(control);
     puts("Windows dual-source Sessions reconnected either input without reopening the other.");
+}
+
+static void test_silent_loopback_reopens(IMMDeviceEnumerator *enumerator) {
+    Input mic = {0}, system = {0};
+    RecordingInput source = {.input = &system, .loopback = true};
+    default_mic = &internal;
+    default_output = &playback;
+    assert(SUCCEEDED(open_input(enumerator, &mic, false, NULL, NULL)));
+    assert(SUCCEEDED(start_input(&mic)));
+    assert(SUCCEEDED(open_recording_input(enumerator, &source)));
+    unsigned mic_stops = internal.stop_count;
+    unsigned system_opens = playback.open_count;
+    const int64_t silence_limit = SYSTEM_SILENCE_SECONDS * CAPTURE_RATE;
+
+    buffered_frames = (UINT32)silence_limit;
+    read_recording_input(enumerator, &source, 0, 0, silence_limit, false);
+    assert(system.started && !system.heard_audio);
+
+    int16_t speech[OUTPUT_BLOCK] = {0};
+    speech[OUTPUT_BLOCK - 1] = 1; // Even the quietest nonzero sample counts.
+    packet_samples = speech;
+    buffered_frames = OUTPUT_BLOCK;
+    int64_t frame = silence_limit + OUTPUT_BLOCK;
+    read_recording_input(enumerator, &source, frame - OUTPUT_BLOCK, 0, frame, false);
+    assert(system.started && system.heard_audio);
+    assert(capture_take(&system.timeline, frame - 1) == 1);
+
+    packet_samples = NULL;
+    frame += silence_limit;
+    read_recording_input(enumerator, &source, frame, 0, frame, false);
+    assert(system.started && system.silent_frames == 0); // A gap isn't received silence.
+
+    buffered_frames = (UINT32)silence_limit;
+    following_frames = OUTPUT_BLOCK;
+    following_samples = speech;
+    int64_t resumed = frame + silence_limit + OUTPUT_BLOCK;
+    read_recording_input(enumerator, &source, resumed - OUTPUT_BLOCK, 0, resumed, false);
+    assert(system.started && system.silent_frames == 0);
+    assert(capture_take(&system.timeline, resumed - 1) == 1);
+    packet_samples = NULL;
+    frame = resumed;
+
+    buffered_frames = (UINT32)silence_limit - 1;
+    int64_t stalled = frame + silence_limit;
+    read_recording_input(enumerator, &source, frame, 0, stalled - 1, false);
+    assert(system.started);
+    buffered_frames = 1;
+    read_recording_input(enumerator, &source, stalled - 1, 0, stalled, true);
+    assert(system.started && buffered_frames == 0); // Stop still drains the final packet.
+    ++stalled;
+    buffered_frames = 1;
+    read_recording_input(enumerator, &source, stalled - 1, 0, stalled, false);
+    assert(!system.started && source.unavailable && playback.open_count == system_opens);
+    assert(mic.started && internal.stop_count == mic_stops);
+
+    int64_t reopened = stalled + CAPTURE_RATE;
+    read_recording_input(enumerator, &source, reopened - 1, 0, reopened, false);
+    assert(system.started && !system.heard_audio && source.first_frame == reopened);
+    assert(playback.open_count == system_opens + 1 && mic.started && internal.stop_count == mic_stops);
+
+    buffered_frames = (UINT32)silence_limit;
+    read_recording_input(enumerator, &source, reopened, 0, reopened + silence_limit, false);
+    assert(system.started && playback.open_count == system_opens + 1);
+    packet_samples = speech;
+    buffered_frames = OUTPUT_BLOCK;
+    frame = reopened + silence_limit + OUTPUT_BLOCK;
+    read_recording_input(enumerator, &source, frame - OUTPUT_BLOCK, 0, frame, false);
+    assert(capture_take(&system.timeline, frame - 1) == 1);
+    packet_samples = NULL;
+
+    close_input(&mic);
+    close_input(&system);
+    CoTaskMemFree(source.current);
+    puts("Windows loopback reopens only after actual digital silence and preserves the microphone and timeline.");
+}
+
+static void test_app_loopback_silence() {
+    Input input = {.app_pcm = {.rate = 48000}};
+    const int16_t stereo[] = {1, -1, 0, 0};
+    const UINT32 silence_limit = SYSTEM_SILENCE_SECONDS * input.app_pcm.rate;
+    assert(!loopback_stalled(&input, NULL, silence_limit, false));
+    assert(!loopback_stalled(&input, stereo, 2, false));
+    assert(input.heard_audio && input.silent_frames == 1);
+    assert(!loopback_stalled(&input, NULL, silence_limit - 2, false));
+    assert(!loopback_stalled(&input, stereo, 2, false));
+    assert(!loopback_stalled(&input, NULL, silence_limit - 2, false));
+    assert(!loopback_stalled(&input, NULL, silence_limit - 1, true));
+    assert(loopback_stalled(&input, NULL, 1, false));
 }
 
 static void test_session_starts_with_one_available_source(IMMDeviceEnumerator *enumerator) {
@@ -735,6 +829,8 @@ int main(int argc, char **argv) {
     test_screen_input_reconnect(&enumerator);
     test_stalled_microphone_reopens(&enumerator);
     test_session_audio_reconnect(&enumerator);
+    test_silent_loopback_reopens(&enumerator);
+    test_app_loopback_silence();
     test_session_starts_with_one_available_source(&enumerator);
     test_meeting_audio_status(&enumerator);
     test_recording_follows_default_devices(&enumerator);

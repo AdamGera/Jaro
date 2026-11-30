@@ -50,6 +50,8 @@ Close the workspace to keep Jaro in the notification area when the tray is avail
 
 For a Session recorded from Home, Jaro follows changes to the Windows default microphone and playback device. It starts the replacement before closing the old stream. When recording both sources, Jaro can start with either input and shows which source is unavailable or reconnecting. The working source keeps recording. The missing track stays in sync and fills with silence until its input returns. Jaro also retries a microphone that stops sending audio while Windows still lists it as connected.
 
+For Sessions, Meetings, and screen recordings, Jaro also retries a computer-audio stream that delivers 15 seconds of all-zero audio after carrying sound. A playback stream that goes idle can stay open until playback resumes.
+
 Open **Meetings → Record Meeting** to capture your microphone and computer audio across active playback devices, including a headset selected by the call app. Use **View live transcript** during capture and **Stop & Save** when finished. The final transcript uses Rumble2 Flash and Nemotron on the mix. The session keeps the microphone and computer audio tracks and offers Markdown and subtitle exports. Interrupted meetings can be recovered from Home.
 
 In **Settings → Meetings → Recording**, turn on **Choose meeting audio** and select an app or playback device. Start playback in an app to find it under **Apps playing audio**. You can switch during a recording. If the selected app quits or the selected device disconnects, the computer-audio track records silence until it returns or you select another source. The microphone continues on the same recording clock.
