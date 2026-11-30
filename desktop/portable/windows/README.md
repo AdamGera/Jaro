@@ -197,6 +197,8 @@ On builds that support startup verification, **Restart to Update** waits for the
 
 If the updater is interrupted, open Jaro again from Start. The launcher keeps a new version whose workspace confirmed startup. If Setup switched versions before that confirmation, the launcher restores the previous version. It clears the update’s installer and startup files from the current Windows temp folder after recovery.
 
+If the updater cannot start, Jaro reopens the current version. Choose **Look for new versions** to retry.
+
 If an in-app download is interrupted, choose **Look for new versions** to resume it. Jaro keeps a complete or partial download when you quit before applying the update. On the next check, it verifies the cached installer against the current release and checks the publisher again.
 
 Before closing the workspace, Jaro verifies that the staged installer still matches its published checksum. After Jaro exits, the updater checks the checksum and publisher again and keeps the installer read-only through Setup. If verification fails, Jaro reopens on the current version. Choose **Look for new versions** to retry.

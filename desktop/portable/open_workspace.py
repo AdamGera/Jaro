@@ -88,8 +88,7 @@ def run_owned_workspace(instance, host, *, installed, background):
     command = [sys.executable, "-B", "-X", "utf8", str(ROOT / "engine/server.py"), "--portable-workspace"]
     environment = dict(os.environ)
     environment.pop("JARO_PORTABLE_RELEASE", None)
-    environment.pop("JARO_UPDATE_STAGING", None)
-    staging = None
+    can_stage = False
     direct = None
     metadata = ROOT / "portable-release.json"
     if installed and metadata.is_file():
@@ -97,21 +96,18 @@ def run_owned_workspace(instance, host, *, installed, background):
         if os.name == "nt":
             from portable_login import installed_launcher
 
-            if installed_launcher(ROOT):
-                staging = Path(tempfile.mkdtemp(prefix="jaro-update-"))
+            can_stage = installed_launcher(ROOT) is not None
         elif sys.platform == "linux":
             from linux_direct import ensure_kde_shortcuts_entry, managed_root
 
             direct = managed_root(ROOT)
             if direct:
+                can_stage = True
                 if kde_desktop():
                     try:
                         ensure_kde_shortcuts_entry(direct)
                     except (OSError, ValueError) as error:
                         print(f"Could not register the KDE shortcut launcher: {error}", file=sys.stderr)
-                staging = Path(tempfile.mkdtemp(prefix="jaro-update-")).resolve()
-        if staging:
-            environment["JARO_UPDATE_STAGING"] = str(staging)
     if os.name == "nt":
         environment["JARO_WINDOWS_CAPTURE"] = str(host.with_name("jaro-capture.exe"))
         environment["JARO_WINDOWS_DICTATION"] = str(host.with_name("jaro-dictation.exe"))
@@ -129,29 +125,49 @@ def run_owned_workspace(instance, host, *, installed, background):
         environment["JARO_WAYLAND_CLIPBOARD"] = str(host.with_name("jaro-wayland-clipboard"))
         environment["JARO_DICTATION_INDICATOR"] = str(host.with_name("jaro-indicator"))
         environment["JARO_CALL_SURFACE"] = str(host.with_name("jaro-call-surface"))
-    scheduled = False
-    try:
-        result = run_workspace(instance, host, command, environment, background=background)
-        if staging and (staging / "restart.json").is_file():
-            if direct:
-                subprocess.Popen([direct / "manager.py", "apply", staging], start_new_session=True,
-                                 stdin=subprocess.DEVNULL)
-            else:
-                start_windows_update(staging)
+    while True:
+        environment.pop("JARO_UPDATE_STAGING", None)
+        staging = None
+        if can_stage:
+            try:
+                staging = Path(tempfile.mkdtemp(prefix="jaro-update-")).resolve()
+                environment["JARO_UPDATE_STAGING"] = str(staging)
+            except OSError as error:
+                print(f"Could not prepare Jaro update staging: {error}", file=sys.stderr)
+                environment["JARO_UPDATE_ERROR"] = "1"
+        scheduled = False
+        try:
+            result = run_workspace(instance, host, command, environment, background=background)
+            if not staging or not (staging / "restart.json").is_file():
+                return result
+            try:
+                if direct:
+                    subprocess.Popen([direct / "manager.py", "apply", staging], start_new_session=True,
+                                     stdin=subprocess.DEVNULL)
+                else:
+                    start_windows_update(staging)
+            except OSError as error:
+                print(f"Could not start the Jaro updater: {error}", file=sys.stderr)
+                # No worker took ownership. Keep this installation and its
+                # desktop lock, then start a fresh workspace in the foreground.
+                environment["JARO_UPDATE_ERROR"] = "1"
+                environment.pop(STARTUP_ENV, None)
+                background = False
+                continue
             scheduled = True
             return 0
-        return result
-    finally:
-        if staging and not scheduled:
-            shutil.rmtree(staging, ignore_errors=True)
+        finally:
+            if staging and not scheduled:
+                shutil.rmtree(staging, ignore_errors=True)
 
 
 def run_workspace(instance, host, command, environment, *, background):
+    update_startup = None if background else update_startup_folder(environment)
     with tempfile.TemporaryDirectory(prefix="jaro-tray-") as directory:
         tray = Path(directory)
         environment["JARO_DESKTOP_TRAY"] = str(tray)
         with owned_service(command, stderr=None, env=environment) as (record, engine):
-            return run_desktop(instance, host, record, engine, tray, background=background)
+            return run_desktop(instance, host, record, engine, tray, background=background, update_startup=update_startup)
 
 
 def take_open(instance, tray, *, window_available=False):
@@ -179,8 +195,8 @@ def take_open(instance, tray, *, window_available=False):
     return b""
 
 
-def update_startup_folder():
-    if not (value := os.environ.get(STARTUP_ENV)):
+def update_startup_folder(environment):
+    if not (value := environment.get(STARTUP_ENV)):
         return None
     folder = Path(value)
     if (not folder.is_absolute() or folder.parent.resolve() != Path(tempfile.gettempdir()).resolve()
@@ -189,7 +205,7 @@ def update_startup_folder():
     return folder
 
 
-def run_desktop(instance, host, record, engine, tray, *, background):
+def run_desktop(instance, host, record, engine, tray, *, background, update_startup=None):
     connection = HTTPConnection("127.0.0.1", record["port"], timeout=3)
     try:
         verify_service(connection, record)
@@ -200,7 +216,6 @@ def run_desktop(instance, host, record, engine, tray, *, background):
         raise RuntimeError("Jaro’s workspace did not return a valid connection key.")
     base = {**os.environ, "JARO_WORKSPACE_PORT": str(record["port"]), "JARO_WORKSPACE_KEY": key}
     base.pop(STARTUP_ENV, None)
-    update_startup = None if background else update_startup_folder()
     result = 0
     activation = None
     if background:

@@ -491,6 +491,57 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                 start(Path("jaro-update-fixture"))
                 self.assertEqual([call.kwargs["creationflags"] for call in spawn.call_args_list], [flags, plain])
 
+    def test_update_worker_launch_failure_reopens_the_owned_installation(self):
+        launcher = Path(__file__).resolve().parents[1] / "desktop/portable/open_workspace.py"
+        launch = run_path(str(launcher))["run_owned_workspace"]
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            (root / "portable-release.json").write_text('{"version":"0.0.15"}')
+            for platform in ("linux", "win32"):
+                with self.subTest(platform=platform):
+                    failed = root / f"jaro-update-{platform}-failed"
+                    fresh = root / f"jaro-update-{platform}-fresh"
+                    for staging in (failed, fresh):
+                        staging.mkdir()
+                    env = {"RUMBLE_DATA_DIR": str(root / "library"), linux_direct.STARTUP_ENV: "previous-probe"}
+                    instance, host = object(), root / "bin" / "jaro"
+                    calls = []
+
+                    def workspace(owner, executable, command, environment, *, background):
+                        self.assertIs(owner, instance)
+                        self.assertEqual(executable, host)
+                        calls.append((environment.copy(), background))
+                        if len(calls) == 1:
+                            self.assertEqual(environment["JARO_UPDATE_STAGING"], str(failed))
+                            (failed / "restart.json").touch()
+                        else:
+                            self.assertFalse(failed.exists())
+                            self.assertEqual(environment["JARO_UPDATE_STAGING"], str(fresh))
+                        return 0
+
+                    worker = Mock(side_effect=PermissionError("Could not execute update worker"))
+                    with (patch.dict(launch.__globals__, ROOT=root, run_workspace=workspace, start_windows_update=worker,
+                                     os=SimpleNamespace(name="nt" if platform == "win32" else "posix", environ=env),
+                                     sys=SimpleNamespace(platform=platform, executable=sys.executable, stderr=subprocess.DEVNULL)),
+                          patch("builtins.print"),
+                          patch("portable_login.installed_launcher", return_value=host),
+                          patch("linux_direct.managed_root", return_value=root),
+                          patch("tempfile.mkdtemp", side_effect=[str(failed), str(fresh)]),
+                          patch("subprocess.Popen", worker)):
+                        self.assertEqual(launch(instance, host, installed=True, background=True), 0)
+                    self.assertEqual(len(calls), 2)
+                    initial, initial_background = calls[0]
+                    reopened, reopened_background = calls[1]
+                    self.assertTrue(initial_background)
+                    self.assertFalse(reopened_background)
+                    self.assertEqual(initial[linux_direct.STARTUP_ENV], "previous-probe")
+                    self.assertNotIn(linux_direct.STARTUP_ENV, reopened)
+                    self.assertEqual(reopened["JARO_UPDATE_ERROR"], "1")
+                    self.assertEqual(reopened["RUMBLE_DATA_DIR"], env["RUMBLE_DATA_DIR"])
+                    self.assertEqual(reopened["JARO_PORTABLE_RELEASE"], initial["JARO_PORTABLE_RELEASE"])
+                    self.assertFalse(fresh.exists())
+                    worker.assert_called_once()
+
     def test_desktop_relaunch_queues_activation_and_unlocks_on_exit(self):
         from desktop_owner import wait_for_desktop_release
 

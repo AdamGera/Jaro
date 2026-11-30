@@ -216,6 +216,8 @@ python3.13 Jaro-linux-install.py Jaro-linux-x64.tar.gz Jaro-linux-x64.update.jso
 
 Open Jaro from the desktop menu. The stable launchers are `jaro` and `jardctl` under `${XDG_DATA_HOME:-$HOME/.local/share}/jaro-app`. Jaro verifies each release against its installed publisher key before offering **Restart to Update**. It rechecks the manifest and archive before closing the workspace. If the staged files changed, choose **Look for new versions** to prepare the update again. Finish recordings and dictations before restarting. The installer keeps the previous version for rollback and removes older app copies.
 
+If the updater cannot start, Jaro reopens the current version. Choose **Look for new versions** to retry.
+
 If an in-app download is interrupted, choose **Look for new versions** to resume it. Jaro keeps a complete or partial archive when you quit before applying the update. On the next check, it verifies the cached archive against the signed release manifest again.
 
 If an older Jaro version says the latest release has no download for this platform, quit Jaro and repeat the direct installation above with all three files from the newest release that includes the Debian per-user bundle. Your existing recordings, notes, settings, and downloaded models stay in your library. [Browse Jaro releases](https://github.com/AdamGera/Jaro/releases)
