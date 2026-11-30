@@ -1508,7 +1508,7 @@ def list_sessions(request: Request, q: str = "", meetings: bool = False):
     headers = {"Cache-Control": "no-store"}
     if state.startup_recovery and state.status != "error":
         headers["X-Jard-Meeting-Recovery"] = "pending"
-    rows = state.library.list(q.strip(), meetings_only=meetings)
+    rows = state.library.list(q.strip(), meetings_only=meetings, include_interruption=meetings)
     if meetings_managed():
         for row in rows:
             if row["meeting"]:

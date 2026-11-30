@@ -494,12 +494,14 @@ class SessionStore:
         return ("No speech was detected. The meeting moved to Trash." if row["sent"]
                 else "No speech was detected. The meeting archive is waiting to move to Trash.")
 
-    def list(self, query, *, meetings_only=False):
+    def list(self, query, *, meetings_only=False, include_interruption=False):
         if self.read_only and not self.path.is_file():
             return []
         with self.connection() as db:
             db.create_function("fold", 1, str.casefold, deterministic=True)
             pending = "EXISTS(SELECT 1 FROM meeting_finalization f WHERE f.session_id=s.id)" if self.has_finalization_table(db) else "0"
+            interruption = (f"CASE WHEN s.status='interrupted' AND NOT ({pending}) THEN s.error END AS interruption,"
+                            if include_interruption else "")
             source = meeting_retention.readable_source(db)
             retention = "coalesce((SELECT days FROM meeting_retention WHERE id=1),json_extract(s.options,'$.retentionApplies'))" if source == "readable_sessions" else "NULL"
             meeting = "coalesce(json_extract(s.options,'$.meeting'),json_extract(s.options,'$.sourceSpeakerTurns'),0)"
@@ -522,6 +524,7 @@ class SessionStore:
                 json_extract(s.options,'$.meetingStartedAt') AS meetingStartedAt,
                 json_extract(s.options,'$.meetingEndedAt') AS meetingEndedAt,
                 json_extract(s.options,'$.audioRemovedAt') AS audioRemovedAt,
+                {interruption}
                 json_type(s.options,'$.annotation')='object' AS annotation,
                 CASE WHEN {meeting} AND coalesce(json_extract(s.options,'$.retentionApplies'),1)<>0
                     THEN NULLIF({retention},0) END AS meetingRetentionDays,

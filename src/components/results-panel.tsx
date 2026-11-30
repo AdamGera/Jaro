@@ -455,6 +455,7 @@ function ManagedMeetingExport({ id, initial, title }: { id: string; initial: Mee
 export function ResultsPanel({ result, session, source, captureId, notesKey, notesLanguages, notesFlushRef, onNotesDraftSaved, tab, onTab, jump, toolbar, working, recording, followLive, emptyText, progress, copied, onCopy, dictationEnabled, onDictationBusy, onMeetingRenamed, onMeetingEdited }: Props) {
   const { t } = useInterfaceLanguage()
   const complete = session?.status === "complete"
+  const sessionStatus = session?.finalizationPending ? "processing" : session?.status
   const reviewable = complete || !!session?.annotation || isSettledMeeting(session)
   const liveNotesId = session?.id ?? captureId
   const showCaptureTabs = !reviewable && !!liveNotesId && !session?.annotation
@@ -643,8 +644,8 @@ export function ResultsPanel({ result, session, source, captureId, notesKey, not
       {complete && session.meeting ? <MeetingTitle id={session.id} title={meetingTitle} onRenamed={onMeetingRenamed} /> :
         <h1 dir="auto">{meetingTitle}</h1>}
       <div className="session-meta">
-        {session.status !== "complete" && <span className="session-status-pill" data-status={session.status}>
-          {t(session.status === "processing" ? "Processing" : "Interrupted")}
+        {sessionStatus !== "complete" && <span className="session-status-pill" data-status={sessionStatus}>
+          {t(sessionStatus === "processing" ? "Processing" : "Interrupted")}
         </span>}
         {session.meeting && <span><UsersRound aria-hidden="true" />{t(session.meetingProvider || "Meeting")}</span>}
         {complete && !!session.meetingRetentionDays && <span>Moves to Trash after {session.meetingRetentionDays === 1 ? t("24 hours") : `${session.meetingRetentionDays} days`}</span>}
@@ -656,7 +657,8 @@ export function ResultsPanel({ result, session, source, captureId, notesKey, not
           value={writing?.preference ?? "auto"} disabled={!!editing} onSelect={overview.select} />}
       </div>
       {visibleOverviewCopyError && <p className="annotation-interruption" role="alert">{visibleOverviewCopyError}</p>}
-      {session.annotation && result.interruption && <p className="annotation-interruption" role="alert">{result.interruption}</p>}
+      {!session.finalizationPending && result.interruption &&
+        <p className="annotation-interruption" role="alert" dir="auto">{t(result.interruption)}</p>}
       {session.meetingMicrophoneWarning === "digitalSilence" && <p className="annotation-interruption">
         {t("The microphone stopped sending sound during this meeting. Mac audio continued recording.")}
       </p>}

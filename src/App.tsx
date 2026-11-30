@@ -391,7 +391,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     setActiveTab(tab)
     setJump(at)
     setCopied(false)
-    setFeedback(saved.transcript.interruption ?? "")
+    setFeedback("")
     return tab
   }
 
@@ -739,7 +739,6 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
               if (saved.status !== "processing" && !saved.finalizationPending) { showFinalizedSession(saved); return }
               setCurrent({ ...saved, saved })
               setResult(previous => saved.transcript.text ? saved.transcript : previous)
-              setFeedback(saved.transcript.interruption ?? "")
               processed = found.processed
               lastState = found.status
             }
@@ -1271,7 +1270,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
           }}
           emptyText={emptyText} progress={processingIndicator} copied={copied} onCopy={() => void copyTranscript()} />
 
-        {viewingSession && feedback && !(current?.saved?.annotation && feedback === result.interruption) &&
+        {viewingSession && feedback && feedback !== result.interruption &&
           <p className="session-feedback feedback" role="alert">{feedback}</p>}
         {!viewingSession && <><div className="controls">
           <div className="control-dock" role="group" aria-label="Audio controls">

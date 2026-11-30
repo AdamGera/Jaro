@@ -186,7 +186,9 @@ async function run() {
       }
       if (pathname === "/api/sessions" && showSaved) {
         const { id, name, status, processed, created, meeting, meetingStartedAt, meetingProvider, meetingRetentionDays, audioRemovedAt, finalizationPending } = saved
-        const row = { id, name: meetingTitle ?? meetingBrief?.title ?? name, status, processed, created, meeting, meetingStartedAt, meetingProvider, meetingRetentionDays, audioRemovedAt, finalizationPending }
+        const interruption = searchParams.has("meetings") && status === "interrupted" && !finalizationPending
+          ? saved.transcript.interruption : null
+        const row = { id, name: meetingTitle ?? meetingBrief?.title ?? name, status, processed, created, meeting, meetingStartedAt, meetingProvider, meetingRetentionDays, audioRemovedAt, finalizationPending, interruption }
         const rows = meetingTrashed || meetingAutoArchived ? [] : [row]
         if (!searchParams.has("meetings")) rows.push({ ...row, id: "ordinary", name: "Ordinary recording", meeting: false })
         if (showAnnotation && !searchParams.has("meetings")) rows.unshift({ id: annotationId, name: annotated.name,
@@ -3701,7 +3703,10 @@ async function run() {
     saved.finalizationPending = true
     saved.audioUrl = `/api/sessions/${meetingId}/audio`
     delete saved.audioRemovedAt
+    const pendingInterruption = "Processing stopped when Jaro closed."
+    const settledInterruption = "Processing could not resume after two attempts."
     saved.transcript = { ...saved.transcript, text: "Recovered meeting transcript", transcriptSource: "draft",
+      interruption: pendingInterruption,
       segments: [{ speaker: 2, start: 0, end: 2, text: "Recovered meeting transcript" }] }
     await button("Meetings").click()
     await meetingWorkspace.getByText(/Processing/).waitFor()
@@ -3709,11 +3714,21 @@ async function run() {
     const recoveredTrash = meetingWorkspace.getByRole("button", { name: "Move meeting to Trash" })
     assert.equal(await recoveredCopy.isEnabled(), false)
     assert.equal(await recoveredTrash.isEnabled(), false)
+    assert.equal(await meetingWorkspace.getByText(pendingInterruption, { exact: true }).count(), 0)
+    await meetingWorkspace.locator(".meeting-workspace-open").click()
+    await page.locator(".session-heading [data-status='processing']").waitFor()
+    assert.equal(await page.getByText(pendingInterruption, { exact: true }).count(), 0)
+    await button("Meetings").click()
+    await recoveredCopy.waitFor()
+    saved.transcript.interruption = settledInterruption
     saved.finalizationPending = false
     await meetingWorkspace.getByText(/Interrupted/).waitFor()
+    await meetingWorkspace.getByText(settledInterruption, { exact: true }).waitFor()
     await recoveredCopy.click()
     await meetingWorkspace.getByRole("button", { name: "Copied" }).waitFor()
     await meetingWorkspace.locator(".meeting-workspace-open").click()
+    await page.locator(".session-heading").getByRole("alert").filter({ hasText: settledInterruption }).waitFor()
+    assert.equal(await page.getByText(settledInterruption, { exact: true }).count(), 1)
     await page.getByRole("tabpanel", { name: "Transcript" }).getByText("Recovered meeting transcript", { exact: true }).waitFor()
     await page.getByRole("tab", { name: "My Notes", exact: true }).click()
     assert.equal(await liveEditor.textContent(), "Keep this note across Stop")

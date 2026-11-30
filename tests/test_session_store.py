@@ -1003,6 +1003,7 @@ class SessionStoreTests(unittest.TestCase):
             db.execute("UPDATE meeting_finalization SET next_frame=? WHERE session_id=?", (10 * RATE, key))
         self.store.finish(key, SHUTDOWN_INTERRUPTION, closing=True)
         self.assertTrue(self.store.get(key)["finalizationPending"])
+        self.assertIsNone(self.store.list("", meetings_only=True, include_interruption=True)[0]["interruption"])
 
         first = SessionStore(self.store.root)
         resume = first.claim_recording_finalization()
@@ -1021,6 +1022,9 @@ class SessionStoreTests(unittest.TestCase):
         self.assertFalse(saved["finalizationPending"])
         self.assertEqual(saved["status"], "interrupted")
         self.assertIn("two attempts", saved["transcript"]["interruption"])
+        rows = last.list("", meetings_only=True, include_interruption=True)
+        self.assertEqual(rows[0]["interruption"], saved["transcript"]["interruption"])
+        self.assertNotIn("interruption", last.list("", meetings_only=True)[0])
         self.assertIn("Send the agenda.", saved["transcript"]["text"])
         self.assertTrue(audio.is_file())
 

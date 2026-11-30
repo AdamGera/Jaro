@@ -175,6 +175,7 @@ html[data-native-window] .workspace-actions { height: var(--window-header-height
 .meeting-workspace-open { min-width: 0; padding: .56rem .7rem; text-align: start; }
 .meeting-workspace-open strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .87rem; font-weight: 600; }
 .meeting-workspace-open small { display: flex; align-items: center; flex-wrap: wrap; gap: .35rem; color: var(--quiet); font-size: .75rem; }
+.meeting-workspace-interruption { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--quiet); font-size: .75rem; }
 .meeting-workspace-open:enabled:hover strong { text-decoration: underline; }
 .meeting-workspace-open:disabled { opacity: .65; }
 .meeting-workspace-error { color: var(--destructive); font-size: .83rem; }

@@ -176,6 +176,8 @@ export function MeetingsWorkspace({ native, options, portable, calls, busy, curr
                 </span>}
                 {[row.meetingProvider && t(row.meetingProvider), row.duration == null ? "" : clock(row.duration)].filter(Boolean).join(" · ")}
               </small>
+              {status === "interrupted" && row.interruption &&
+                <span className="meeting-workspace-interruption" dir="auto">{t(row.interruption)}</span>}
             </button>
             <time dateTime={meetingStart(row)}>{timeFormat.format(new Date(meetingStart(row)))}</time>
             <Button size="icon-sm" variant="ghost" disabled={!settled || busy || !!copying} onClick={() => void copyTranscript(row)}

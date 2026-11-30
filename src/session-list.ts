@@ -5,6 +5,7 @@ export type SessionSummary = Pick<SavedSession, "id" | "name" | "created" | "sta
   "audioRemovedAt" | "finalizationPending" | "meetingRetentionDays" | "meetingsManaged"> & {
   duration: number | null
   annotation?: boolean
+  interruption?: string | null
   meetingStartedAt?: string | null
   pendingOverview?: number
 }
