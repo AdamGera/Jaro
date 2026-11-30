@@ -265,9 +265,18 @@ static void place_x11(GdkSurface *surface) {
 
 typedef struct {
     int fd;
+    const char *path;
+    guint timer;
     GdkSurface *surface;
     OverlayBounds published;
 } OverlayPublisher;
+
+static void close_overlay(OverlayPublisher *claim) {
+    if (claim->fd < 0) return;
+    unlink(claim->path);
+    close(claim->fd);
+    claim->fd = -1;
+}
 
 static gboolean publish_overlay(gpointer data) {
     OverlayPublisher *claim = data;
@@ -285,9 +294,13 @@ static gboolean publish_overlay(gpointer data) {
     if (!memcmp(&claim->published, &bounds, sizeof(bounds))) return G_SOURCE_CONTINUE;
     if (pwrite(claim->fd, &bounds, sizeof(bounds), 0) == sizeof(bounds)) {
         claim->published = bounds;
-    } else {
-        ftruncate(claim->fd, 0);
+    } else if (ftruncate(claim->fd, 0) == 0) {
         claim->published = (OverlayBounds){0};
+    } else {
+        // An unreadable claim must not continue to reserve screen space.
+        close_overlay(claim);
+        claim->timer = 0;
+        return G_SOURCE_REMOVE;
     }
     return G_SOURCE_CONTINUE;
 }
@@ -451,13 +464,11 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
     g_autofree char *path = folder && (x11 || layer_shell) ? g_build_filename(folder, OVERLAY_PREFIX "XXXXXX", NULL) : NULL;
     OverlayPublisher claim = {
         .fd = path ? g_mkstemp_full(path, O_RDWR | O_CLOEXEC, 0600) : -1,
+        .path = path,
         .surface = gtk_native_get_surface(GTK_NATIVE(window)),
     };
-    guint claim_timer = 0;
-    if (claim.fd >= 0 && !flock(claim.fd, LOCK_EX | LOCK_NB)) {
-        publish_overlay(&claim);
-        claim_timer = g_timeout_add(125, publish_overlay, &claim);
-    }
+    if (claim.fd >= 0 && !flock(claim.fd, LOCK_EX | LOCK_NB) && publish_overlay(&claim))
+        claim.timer = g_timeout_add(125, publish_overlay, &claim);
     if (annotation_send()) show_annotation_countdown();
     if (screen && gtk_widget_get_mapped(GTK_WIDGET(window))) {
         puts("ready");
@@ -465,11 +476,8 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
     }
     g_main_loop_run(loop);
     if (timer_id) g_source_remove(timer_id);
-    if (claim_timer) g_source_remove(claim_timer);
-    if (claim.fd >= 0) {
-        unlink(path);
-        close(claim.fd);
-    }
+    if (claim.timer) g_source_remove(claim.timer);
+    close_overlay(&claim);
     gtk_window_destroy(window);
 }
 
