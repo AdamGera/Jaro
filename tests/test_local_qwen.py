@@ -117,7 +117,66 @@ class StructuredProgressTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(snapshots[-1], {})
             save.assert_not_called()
 
+    async def test_worker_disconnect_during_stream_clears_draft_and_restarts_once(self):
+        for recover in (True, False):
+            with self.subTest(recover=recover):
+                model = object.__new__(LocalQwen)
+                model.context_size = BASE_CONTEXT
+                model.stop_process = AsyncMock()
+                model.ready = AsyncMock()
+                snapshots, attempts = [], []
+
+                async def generate(messages, **kwargs):
+                    attempts.append(messages[-1]["content"])
+                    if len(attempts) == 1 or not recover:
+                        yield '{"title":"unfinished'
+                        raise httpx.RemoteProtocolError("Worker exited")
+                    yield '{"title":"Complete result"}'
+
+                model.generate = generate
+                with patch("writing_cache.recall", return_value=None), patch("writing_cache.remember") as save:
+                    if recover:
+                        result = await model.structured("Title", {}, TITLE, on_partial=snapshots.append)
+                        self.assertEqual(result, {"title": "Complete result"})
+                        save.assert_called_once()
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            await model.structured("Title", {}, TITLE, on_partial=snapshots.append)
+                        self.assertEqual(snapshots[-1], {})
+                        save.assert_not_called()
+                self.assertEqual(snapshots[:2], [{"title": "unfinished"}, {}])
+                self.assertEqual(attempts, ["Title Return the requested JSON."] * 2)
+                model.ready.assert_awaited_once()
+                self.assertEqual(model.stop_process.await_count, 1 if recover else 2)
+
+
 class FullContextTests(unittest.IsolatedAsyncioTestCase):
+    async def test_worker_disconnect_during_prompt_sizing_restarts_at_the_current_context(self):
+        model = object.__new__(LocalQwen)
+        model.context_size = BASE_CONTEXT * 2
+        model.fit_prompt = AsyncMock(side_effect=[httpx.ConnectError("Worker exited"), None])
+
+        async def stop():
+            model.context_size = BASE_CONTEXT
+
+        async def ready():
+            self.assertEqual(model.context_size, BASE_CONTEXT * 2)
+
+        async def generate(messages, **kwargs):
+            self.assertEqual(messages[-1]["content"], "Summarize the transcript.")
+            yield '{"title":"Complete result"}'
+
+        model.stop_process = AsyncMock(side_effect=stop)
+        model.ready = AsyncMock(side_effect=ready)
+        model.generate = generate
+        with patch("writing_cache.recall", return_value=None), patch("writing_cache.remember") as save:
+            result = await model.structured("Summarize the transcript.", "Speech", TITLE, full_context=True)
+            self.assertEqual(result, {"title": "Complete result"})
+            save.assert_called_once()
+        self.assertEqual(model.fit_prompt.await_count, 2)
+        model.stop_process.assert_awaited_once()
+        model.ready.assert_awaited_once()
+
     async def test_generated_editorial_prompt_is_the_actual_user_message(self):
         model = object.__new__(LocalQwen)
         model.fit_prompt = AsyncMock()

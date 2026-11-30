@@ -11,7 +11,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from collections import Counter, OrderedDict
 from pathlib import Path
 
@@ -312,12 +312,12 @@ class LocalQwen:
                     on_partial(saved)
                 return saved
         for attempt, budget in enumerate(budgets):
-            if full_context:
-                await self.fit_prompt(messages, budget)
             output = ""
             next_preview = 0.0
             previous = None
             try:
+                if full_context:
+                    await self.fit_prompt(messages, budget)
                 async for piece in self.generate(messages, schema=schema, limit=budget, **({"sampling": sampling} if sampling else {})):
                     output += piece
                     if on_partial is None or time.monotonic() < next_preview:
@@ -332,12 +332,22 @@ class LocalQwen:
                         next_preview = time.monotonic() + 0.06
                 value = json.loads(output)
                 check(value)
-            except (ValueError, httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError) as error:
+            except httpx.TransportError as error:
+                if on_partial is not None:
+                    on_partial({})
+                context_size = self.context_size
+                await self.stop_process()
+                if attempt:
+                    raise RuntimeError("The local writing worker disconnected. Try again.") from error
+                self.context_size = context_size
+                await self.ready()
+                continue
+            except ValueError as error:
                 if on_partial is not None:
                     on_partial({})
                 if attempt:
                     raise ValueError("The local model returned an incomplete or invalid result.") from error
-                correction = (str(error) if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError)
+                correction = (str(error) if not isinstance(error, json.JSONDecodeError)
                               else "Return the complete JSON object.")
                 messages[-1] = {"role": "user", "content": task + "\nCorrection for this attempt: " + correction}
                 continue
@@ -366,13 +376,15 @@ class LocalQwen:
         proc, self.process = self.process, None
         self.healthy = False
         if proc and proc.returncode is None:
-            if not WINDOWS:
-                proc.send_signal(signal.SIGCONT)
-            proc.terminate()
+            with suppress(ProcessLookupError):
+                if not WINDOWS:
+                    proc.send_signal(signal.SIGCONT)
+                proc.terminate()
             try:
                 await asyncio.wait_for(proc.wait(), 4)
             except TimeoutError:
-                proc.kill()
+                with suppress(ProcessLookupError):
+                    proc.kill()
                 await proc.wait()
         if WINDOWS:
             await self.close_worker_connection()
