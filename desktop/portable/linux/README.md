@@ -63,7 +63,7 @@ Choose **Microphone + computer audio** for an ordinary Session that includes the
 
 Open **Meetings → Record Meeting** to capture your microphone and computer audio across connected hardware outputs, including a headset selected by the call app. On systems with virtual outputs only, the recorder captures the default output. Use **View live transcript** during capture and **Stop & Save** when finished. The final transcript uses Rumble2 Flash and Nemotron on the mix. The session keeps the microphone and computer audio tracks and offers Markdown and subtitle exports. Interrupted meetings can be recovered from Home.
 
-In **Settings → Meetings → Recording**, turn on **Choose meeting audio** to select an available playback device. You can switch during a recording. If the selected device disconnects, the computer-audio track records silence until it comes back or you select another source. The microphone continues on the same recording clock.
+In **Settings → Meetings → Recording**, turn on **Choose meeting audio** to select an available playback device. You can switch during a recording. If the selected device disconnects, the computer-audio track records silence until it comes back or you select another source. Jaro also reconnects a playback stream that stops delivering audio while the source is active. The microphone and any other available streams continue on the same recording clock.
 
 Use **New session** for a regular recording. Sessions and Meetings share the same workspace, and saved recordings resume transcription after a restart from their last committed checkpoint. See the [shared recording workflow](../../../docs/recording-workspace.md).
 

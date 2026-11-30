@@ -70,15 +70,18 @@ async def microphone_inputs():
              "default": source["name"] == default} for source in sources]
 
 
+async def uncorked_audio_streams(kind):
+    streams = json.loads(await pulse_info("--format=json", "list", kind))
+    if not isinstance(streams, list):
+        raise ValueError("Expected a list of audio streams.")
+    return [stream for stream in streams if isinstance(stream, dict)
+            and stream.get("corked") in (False, "false", "no")]
+
+
 async def audio_stream_processes(kind, sources=None):
     try:
-        streams = json.loads(await pulse_info("--format=json", "list", kind))
-        if not isinstance(streams, list):
-            raise ValueError("Expected a list of audio streams.")
         binaries = {}
-        for stream in streams:
-            if stream.get("corked") not in (False, "false", "no"):
-                continue
+        for stream in await uncorked_audio_streams(kind):
             if sources is not None and str(stream.get("source")) not in sources:
                 continue
             properties = stream.get("properties") or {}
@@ -126,12 +129,32 @@ async def resolve_microphone(selected):
     return selected
 
 
-async def default_computer_audio():
-    sink = await default_device("sink")
+async def active_playback_sinks():
+    try:
+        return {str(stream["sink"]) for stream in await uncorked_audio_streams("sink-inputs") if "sink" in stream}
+    except (CaptureError, ValueError):
+        return set()
+
+
+def monitor_receives_playback(sink, active_sinks):
+    # A monitor can keep the sink RUNNING by itself on PipeWire.
+    return sink.get("state") == "RUNNING" and str(sink.get("index")) in active_sinks
+
+
+def computer_audio_monitor(sink):
     monitor = sink.get("monitor_source") if sink else None
     if not isinstance(monitor, str) or monitor in ("", "n/a"):
         raise CaptureError("Select an audio output in your system sound settings, then try again.")
     return monitor
+
+
+async def default_computer_audio():
+    return computer_audio_monitor(await default_device("sink"))
+
+
+async def default_output_monitor():
+    sink, active = await asyncio.gather(default_device("sink"), active_playback_sinks())
+    return computer_audio_monitor(sink), monitor_receives_playback(sink, active)
 
 
 async def capture_args(mode, microphone="", *, dictation=False):

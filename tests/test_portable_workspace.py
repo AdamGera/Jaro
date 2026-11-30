@@ -1651,12 +1651,25 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         from linux_meeting_audio import meeting_monitors
 
         virtual = {"name": "effects", "monitor_source": "effects.monitor", "properties": {}}
-        headset = {"name": "headset", "monitor_source": "headset.monitor", "properties": {"device.api": "bluez5"}}
-        laptop = {"name": "laptop", "monitor_source": "laptop.monitor", "properties": {"device.api": "alsa"}}
-        self.assertEqual(meeting_monitors([virtual, headset, laptop, headset], "effects"),
-                         ("headset.monitor", "laptop.monitor"))
-        self.assertEqual(meeting_monitors([virtual], "effects"), ("effects.monitor",))
-        self.assertEqual(meeting_monitors([virtual], "missing"), ())
+        headset = {"name": "headset", "monitor_source": "headset.monitor", "state": "RUNNING", "index": 8,
+                   "properties": {"device.api": "bluez5"}}
+        laptop = {"name": "laptop", "monitor_source": "laptop.monitor", "state": "RUNNING", "index": 9,
+                  "properties": {"device.api": "alsa"}}
+        self.assertEqual(meeting_monitors([virtual, headset, laptop, headset], "effects", {"8"}),
+                         {"headset.monitor": True, "laptop.monitor": False})
+        self.assertEqual(meeting_monitors([virtual], "effects", set()), {"effects.monitor": False})
+        self.assertEqual(meeting_monitors([virtual], "missing", set()), {})
+
+    async def test_linux_playback_activity_uses_uncorked_sink_inputs(self):
+        from linux_capture import active_playback_sinks
+
+        inputs = [{"sink": 7, "corked": False}, {"sink": 9, "corked": True}, {"sink": "8", "corked": "no"},
+                  {"sink": 10}, None, {"corked": False}]
+        with patch("linux_capture.pulse_info", AsyncMock(return_value=json.dumps(inputs))) as read:
+            self.assertEqual(await active_playback_sinks(), {"7", "8"})
+            read.assert_awaited_once_with("--format=json", "list", "sink-inputs")
+            read.side_effect = CaptureError("Unavailable")
+            self.assertEqual(await active_playback_sinks(), set())
 
     async def test_linux_meeting_output_reads_live_selection_and_waits_for_the_same_device(self):
         import meeting_output
@@ -1669,19 +1682,20 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             capture = LinuxMeetingRecording(uuid4(), root / "meeting.wav", "both")
             capture.meeting_output_settings = config = meeting_output.settings_path(root)
             with (patch("linux_meeting_audio.list_sinks", new_callable=AsyncMock) as sinks,
+                  patch("linux_meeting_audio.active_playback_sinks", AsyncMock(return_value=set())),
                   patch("linux_meeting_audio.pulse_info", new_callable=AsyncMock, return_value="speakers\n")):
                 sinks.return_value = [laptop, headset]
-                self.assertEqual(await capture.playback_sources(), ("speakers.monitor", "headset.monitor"))
+                self.assertEqual(await capture.playback_sources(), {"speakers.monitor": False, "headset.monitor": False})
                 meeting_output.save(config, True, "headset", "Headset")
-                self.assertEqual(await capture.playback_sources(), ("headset.monitor",))
+                self.assertEqual(await capture.playback_sources(), {"headset.monitor": False})
                 sinks.return_value = [laptop]
-                self.assertEqual(await capture.playback_sources(), ())
+                self.assertEqual(await capture.playback_sources(), {})
                 config.write_text("incomplete replacement", encoding="utf-8")
-                self.assertEqual(await capture.playback_sources(), ())
+                self.assertEqual(await capture.playback_sources(), {})
                 sinks.return_value = [laptop, headset]
-                self.assertEqual(await capture.playback_sources(), ("headset.monitor",))
+                self.assertEqual(await capture.playback_sources(), {"headset.monitor": False})
                 meeting_output.save(config, False, "headset", "Headset")
-                self.assertEqual(await capture.playback_sources(), ("speakers.monitor", "headset.monitor"))
+                self.assertEqual(await capture.playback_sources(), {"speakers.monitor": False, "headset.monitor": False})
 
     async def test_portable_meeting_output_preferences_validate_and_retain_an_unplugged_device(self):
         import meeting_output
@@ -1762,22 +1776,22 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             meeting_output.save(config, True, "app:browser", "Browser")
             with (patch("linux_meeting_audio.playing_apps", AsyncMock(return_value=apps)) as playing,
                   patch("linux_meeting_audio.audio_tool_output", AsyncMock(return_value="--raw")) as help_text,
-                  patch("linux_meeting_audio.read_monitors", AsyncMock(return_value=("speaker.monitor",))) as monitors):
-                self.assertEqual(await take.playback_sources(), streams)
+                  patch("linux_meeting_audio.read_monitors", AsyncMock(return_value={"speaker.monitor": False})) as monitors):
+                self.assertEqual(await take.playback_sources(), dict.fromkeys(streams, True))
                 self.assertEqual(take.pipewire_raw, ("--raw",))
                 playing.return_value = {}
-                self.assertEqual(await take.playback_sources(), ())
+                self.assertEqual(await take.playback_sources(), {})
                 playing.side_effect = ValueError("PipeWire unavailable")
                 with self.assertRaisesRegex(ValueError, "PipeWire unavailable"):
                     await take.playback_sources()
                 monitors.assert_not_awaited()
                 playing.side_effect = None
                 playing.return_value = {"app:browser": ("Browser", (AppStream(299),))}
-                self.assertEqual(await take.playback_sources(), (AppStream(299),))
+                self.assertEqual(await take.playback_sources(), {AppStream(299): True})
                 help_text.assert_awaited_once_with("pw-record", "--help", include_stderr=True,
                                                     env={**os.environ, "LC_ALL": "C"})
                 meeting_output.save(config, False, "app:browser", "Browser")
-                self.assertEqual(await take.playback_sources(), ("speaker.monitor",))
+                self.assertEqual(await take.playback_sources(), {"speaker.monitor": False})
 
         # Capture targets the serial rather than the reusable PipeWire global ID.
         with patch.object(Source, "read", AsyncMock()):
@@ -1814,8 +1828,9 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
 
                 with (patch.object(Source, "read", idle_source),
                       patch(f"linux_meeting_audio.{inventory}", side_effect=failed_lookup),
+                      patch("linux_meeting_audio.active_playback_sinks", AsyncMock(return_value=set())),
                       patch("linux_meeting_audio.ROUTE_INTERVAL", .01)):
-                    await take.select_playback((target,))
+                    await take.select_playback({target: True})
                     original = take.outputs[target]
                     watch = asyncio.create_task(take.watch_route(take.playback_sources, take.select_playback))
                     try:
@@ -4821,7 +4836,7 @@ sys.stdout.buffer.write(frame * 31)
 
             async def watch_routes():
                 await capture.select_microphone("silent")
-                await capture.select_playback(("silent-monitor",))
+                await capture.select_playback({"silent-monitor": False})
                 await asyncio.sleep(.1)
                 await capture.select_microphone("working")
                 await asyncio.sleep(10)
@@ -4859,7 +4874,7 @@ sys.stdout.buffer.write(frame * 31)
 
             with (patch.object(Source, "read", read),
                   patch("linux_meeting_audio.default_microphone", AsyncMock(return_value="microphone")),
-                  patch("linux_meeting_audio.default_computer_audio", AsyncMock(return_value="default-monitor")),
+                  patch("linux_meeting_audio.default_output_monitor", AsyncMock(return_value=("default-monitor", False))),
                   patch("linux_meeting_audio.read_monitors", AsyncMock()) as enumerate_monitors):
                 try:
                     await asyncio.wait_for(capture.start(), 2)
@@ -4904,10 +4919,10 @@ sys.stdout.buffer.write(frame * 31)
                     async def find_playback():
                         if missing == "system":
                             await connected.wait()
-                        return "playback"
+                        return "playback", True
 
                     async def read_monitors():
-                        return (await find_playback(),)
+                        return dict((await find_playback(),))
 
                     async def read(source):
                         value = 6000 if source.name == "microphone" else 12000
@@ -4918,7 +4933,7 @@ sys.stdout.buffer.write(frame * 31)
 
                     with (patch.object(Source, "read", read),
                           patch("linux_meeting_audio.default_microphone", side_effect=find_microphone),
-                          patch("linux_meeting_audio.default_computer_audio", side_effect=find_playback),
+                          patch("linux_meeting_audio.default_output_monitor", side_effect=find_playback),
                           patch("linux_meeting_audio.read_monitors", side_effect=read_monitors)):
                         try:
                             await asyncio.wait_for(capture.start(), 2)
@@ -4933,6 +4948,45 @@ sys.stdout.buffer.write(frame * 31)
                         finally:
                             await capture.stop()
                     self.assertEqual(set(draft_tracks(path, capture.frames)), {"mic", "system"})
+
+    async def test_linux_playback_recovers_only_the_stalled_active_stream(self):
+        from linux_meeting_audio import AppStream, LinuxDualRecording, PACKET_FRAMES, PLAYBACK_STALL, Source
+
+        async def idle_source(_):
+            await asyncio.sleep(20)
+
+        for stalled in ("stalled.monitor", AppStream(201)):
+            with self.subTest(target=stalled), TemporaryDirectory() as folder:
+                take = LinuxDualRecording(uuid4(), Path(folder) / "take.wav", "both")
+                now = 0
+                take.clock = lambda: now
+                routes = {"quiet.monitor": False, "working.monitor": True, stalled: True}
+                with patch.object(Source, "read", idle_source):
+                    try:
+                        await take.select_playback(routes)
+                        original = dict(take.outputs)
+                        await take.select_playback(routes)
+                        now = PLAYBACK_STALL - 1
+                        # A real zero-valued packet is still a healthy stream.
+                        original["working.monitor"].push(bytes(PACKET_FRAMES * 2))
+                        await take.select_playback(routes)
+                        self.assertEqual(take.outputs, original)
+                        now += 1
+                        await take.select_playback(routes)
+                        self.assertIsNot(take.outputs[stalled], original[stalled])
+                        self.assertTrue(original[stalled].task.cancelled())
+                        self.assertIs(take.outputs["working.monitor"], original["working.monitor"])
+                        self.assertIs(take.outputs["quiet.monitor"], original["quiet.monitor"])
+
+                        # Playback can begin after minutes of an idle output.
+                        now += 10 * PLAYBACK_STALL
+                        routes = {"quiet.monitor": True}
+                        await take.select_playback(routes)
+                        now += PLAYBACK_STALL - 1
+                        await take.select_playback(routes)
+                        self.assertIs(take.outputs["quiet.monitor"], original["quiet.monitor"])
+                    finally:
+                        await take.close_sources(take.outputs.values())
 
     async def test_linux_meeting_keeps_working_microphone_until_replacement_has_audio(self):
         from linux_meeting_audio import LinuxMeetingRecording, Source
@@ -4967,7 +5021,7 @@ sys.stdout.buffer.write(frame * 31)
 
             with (patch.object(Source, "read", read), patch("linux_meeting_audio.ROUTE_INTERVAL", .03),
                   patch("linux_meeting_audio.default_microphone", side_effect=default_microphone),
-                  patch("linux_meeting_audio.read_monitors", AsyncMock(return_value=("playback",)))):
+                  patch("linux_meeting_audio.read_monitors", AsyncMock(return_value={"playback": False}))):
                 try:
                     await asyncio.wait_for(capture.start(), 2)
                     original, output = capture.mic, capture.outputs["playback"]
@@ -5023,7 +5077,7 @@ sys.stdout.buffer.write(frame * 31)
             with patch.object(Source, "read", read):
                 take.mic = Source("mic", take.clock)
                 try:
-                    await take.select_playback(("old", "stable"))
+                    await take.select_playback({"old": True, "stable": True})
                     old = take.outputs["old"]
                     stable = take.outputs["stable"]
                     frame = 320
@@ -5033,7 +5087,7 @@ sys.stdout.buffer.write(frame * 31)
                     frame = 480
                     for source, value in ((old, 1000), (stable, 2000)):
                         source.push(struct.pack("<h", value) * 320)
-                    await take.select_playback(("replacement", "stable"))
+                    await take.select_playback({"replacement": True, "stable": True})
                     replacement = take.outputs["replacement"]
                     self.assertTrue(old.task.done())
                     self.assertIs(take.outputs["stable"], stable)
@@ -5056,7 +5110,7 @@ sys.stdout.buffer.write(frame * 31)
                     self.assertEqual(take.unavailable, {"system"})
                     replacement.push(struct.pack("<h", 4000) * 320)
                     self.assertFalse(take.unavailable)
-                    await take.select_playback(())
+                    await take.select_playback({})
                     self.assertEqual(take.unavailable, {"system"})
                 finally:
                     await take.close_sources((take.mic, *take.outputs.values()))

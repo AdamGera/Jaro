@@ -12,7 +12,8 @@ from shutil import which
 import numpy as np
 
 import meeting_output
-from linux_capture import LinuxRecording, audio_tool_output, default_computer_audio, default_microphone, pulse_info
+from linux_capture import (LinuxRecording, active_playback_sinks, audio_tool_output, default_microphone,
+                           default_output_monitor, monitor_receives_playback, pulse_info)
 from portable_capture import CaptureError, PortableRecording, SAMPLE_RATE
 
 
@@ -20,10 +21,11 @@ PACKET_FRAMES = SAMPLE_RATE // 50
 CAPTURE_LAG = SAMPLE_RATE // 4
 JITTER = SAMPLE_RATE // 8
 ROUTE_INTERVAL = 1
+PLAYBACK_STALL = 3 * SAMPLE_RATE
 PIPEWIRE_STREAM_END = re.compile(rb"(?:stream node [0-9]+ (?:error: [^\n]*|unconnected)\n)+$")
 
 
-def meeting_monitors(sinks, default):
+def meeting_monitors(sinks, default, active):
     monitors = {}
     for sink in sinks:
         if not isinstance(sink, dict):
@@ -32,10 +34,14 @@ def meeting_monitors(sinks, default):
         if not isinstance(name, str) or not isinstance(source, str) or source in ("", "n/a", "default"):
             continue
         properties = sink.get("properties")
-        monitors[name] = (source, isinstance(properties, dict) and bool(properties.get("device.api")))
+        monitors[name] = (source, isinstance(properties, dict) and bool(properties.get("device.api")),
+                          monitor_receives_playback(sink, active))
     # A virtual effect or combined sink can forward the same signal to hardware.
-    hardware = [source for source, device_backed in monitors.values() if device_backed]
-    return tuple(dict.fromkeys(hardware or ([monitors[default][0]] if default in monitors else [])))
+    hardware = {source: active for source, device_backed, active in monitors.values() if device_backed}
+    if hardware or default not in monitors:
+        return hardware
+    source, _, active = monitors[default]
+    return {source: active}
 
 
 async def list_sinks():
@@ -59,9 +65,8 @@ async def playback_outputs():
 
 
 async def read_monitors():
-    data = await list_sinks()
-    default = (await pulse_info("get-default-sink")).strip()
-    return meeting_monitors(data, default)
+    data, default, active = await asyncio.gather(list_sinks(), pulse_info("get-default-sink"), active_playback_sinks())
+    return meeting_monitors(data, default.strip(), active)
 
 
 @dataclass(frozen=True)
@@ -142,6 +147,8 @@ class Source:
         self.raw_args = raw_args
         self.packets = deque(maxlen=200)
         self.through = None
+        self.last_packet = start_frame
+        self.active_since = None
         self.received = False
         self.available = False
         self.failed = isinstance(name, AppStream)
@@ -149,7 +156,8 @@ class Source:
 
     def push(self, data, *, end_frame=None):
         samples = np.frombuffer(data, dtype="<i2")
-        arrived = (self.clock() if end_frame is None else end_frame) - len(samples)
+        self.last_packet = self.clock()
+        arrived = (self.last_packet if end_frame is None else end_frame) - len(samples)
         # Small dispatch jitter should not insert gaps into adjacent packets.
         # A delayed or restarted stream is placed back on the meeting clock.
         if self.through is not None and abs(arrived - self.through) <= JITTER:
@@ -161,6 +169,14 @@ class Source:
         self.received = True
         self.available = True
         self.failed = False
+
+    def stalled(self, now, active):
+        if not active:
+            self.active_since = None
+            return False
+        if self.active_since is None:
+            self.active_since = now
+        return now - max(self.active_since, self.last_packet) >= PLAYBACK_STALL
 
     def command(self, environment):
         if isinstance(self.name, AppStream):
@@ -286,7 +302,8 @@ class LinuxDualRecording(PortableRecording):
         self.epoch = asyncio.get_running_loop().time()
 
     async def playback_sources(self):
-        return (await default_computer_audio(),)
+        monitor, active = await default_output_monitor()
+        return {monitor: active}
 
     async def select_microphone(self, name):
         if self.next_mic and self.next_mic.name != name:
@@ -305,7 +322,8 @@ class LinuxDualRecording(PortableRecording):
     async def select_playback(self, monitors):
         cutover = self.clock()
         outgoing = [self.outputs.pop(name) for name, source in tuple(self.outputs.items())
-                    if name not in monitors or (isinstance(name, AppStream) and source.task.done())]
+                    if name not in monitors or (isinstance(name, AppStream) and source.task.done())
+                    or source.stalled(cutover, monitors[name])]
         # Drain audio from the previous route up to the same frame where additions can start.
         self.retired_outputs.extend((source, cutover) for source in outgoing if source.packets)
         for name in monitors:
@@ -413,22 +431,23 @@ class LinuxMeetingRecording(LinuxDualRecording):
         scope = device if enabled else ""
         # Retire the old route even if the new scope's inventory is unreadable.
         if self.outputs and scope != (previous if was_scoped else ""):
-            await self.select_playback(())
+            await self.select_playback({})
         # A failed lookup leaves running routes alone. A successful empty
         # lookup confirms absence and lets the writer use silence.
         if scope.startswith("app:"):
             selected = (await playing_apps()).get(scope)
             if not selected:
-                return ()
+                return {}
             if self.pipewire_raw is None:
                 help_text = await audio_tool_output("pw-record", "--help", include_stderr=True,
                                                     env={**os.environ, "LC_ALL": "C"})
                 self.pipewire_raw = ("--raw",) if "--raw" in help_text else ()
-            return selected[1]
+            return dict.fromkeys(selected[1], True)
         if scope:
-            return tuple(sink["monitor_source"] for sink in await list_sinks()
-                         if sink.get("name") == scope and isinstance(sink.get("monitor_source"), str)
-                         and sink["monitor_source"] not in ("", "n/a", "default"))
+            sinks, active = await asyncio.gather(list_sinks(), active_playback_sinks())
+            return {sink["monitor_source"]: monitor_receives_playback(sink, active) for sink in sinks
+                    if sink.get("name") == scope and isinstance(sink.get("monitor_source"), str)
+                    and sink["monitor_source"] not in ("", "n/a", "default")}
         try:
             return await read_monitors()
         except (CaptureError, ValueError):
