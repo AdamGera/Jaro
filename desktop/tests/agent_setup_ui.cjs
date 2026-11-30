@@ -7,6 +7,15 @@ const { webkit } = require("playwright-core")
 const dist = path.resolve(__dirname, "../../dist")
 const cli = "/Applications/Owner's Jaro.app/Contents/Helpers/jardctl"
 const quoted = "'/Applications/Owner'\\''s Jaro.app/Contents/Helpers/jardctl'"
+const recording = "d26a87cb-39ad-4d96-930a-8abdb988ed6a"
+const liveID = "0c93c56f-64d0-473b-83a0-ca028748a1c1"
+const localTranscript = "This transcript must stay out of the prompt."
+const saved = {
+  id: recording, name: "Prompt fixture", status: "complete", recording: true, meeting: true,
+  created: "2026-11-28T12:00:00Z", languageHints: [], transcript: {
+    text: localTranscript, segments: [], words: [], detectedLanguages: [], speakerActivity: null, durationSeconds: 61,
+  },
+}
 
 async function run() {
   const browser = await webkit.launch()
@@ -17,6 +26,7 @@ async function run() {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith("/stream")) return route.fulfill({status: 204})
       if (url.pathname.startsWith("/api/")) {
+        if (url.pathname === `/api/sessions/${recording}`) return route.fulfill({json: saved})
         return route.fulfill({json: url.pathname === "/api/status" ? {status: "ready", languages: [], diarization: true} : []})
       }
       return route.fulfill({path: path.join(dist, url.pathname === "/" ? "index.html" : url.pathname)})
@@ -25,7 +35,10 @@ async function run() {
       window.copied = []
       window.guideActions = []
       window.ruleActions = []
-      Object.defineProperty(navigator, "clipboard", {value: {writeText: async text => window.copied.push(text)}})
+      Object.defineProperty(navigator, "clipboard", {value: {writeText: async text => {
+        if (window.denyClipboard) throw new Error("Blocked in fixture")
+        window.copied.push(text)
+      }}})
       const rules = Array.from({length: 20}, (_, i) => ({
         id: String(i), kind: "site", source: `project-${i}.example.test`, target: "old-chat", title: "Old chat", automatic: false,
       }))
@@ -159,6 +172,7 @@ async function run() {
           const {pathname} = new URL(route.request().url())
           if (pathname === "/") return route.fulfill({contentType: "text/html", body: html})
           if (pathname === "/api/portable/agent-setup") return route.fulfill({json: {cli: portableCLI}})
+          if (pathname === `/api/sessions/${recording}`) return route.fulfill({json: {...saved, meeting: false}})
           if (pathname === "/api/status") return route.fulfill({json: {status: "ready", languages: [], diarization: true}})
           if (pathname.endsWith("/stream")) return route.fulfill({status: 204})
           if (pathname.startsWith("/api/")) return route.fulfill({status: 404, json: {detail: "Unavailable in fixture"}})
@@ -174,9 +188,37 @@ async function run() {
         await group.getByRole("button", {name: "Copy MCP setup"}).click()
         await group.getByRole("status").getByText("MCP setup copied.", {exact: true}).waitFor()
         assert.equal(await portable.evaluate(() => window.copied.at(-1)), `codex mcp add jaro -- ${quotedCLI} mcp`)
+        await portable.goto(`http://127.0.0.1:18997/?session=${recording}`)
+        await portable.getByRole("navigation", {name: "Session actions"}).getByRole("button", {name: "Copy agent prompt"}).click()
+        const recordingPrompt = await portable.evaluate(() => window.copied.at(-1))
+        assert(recordingPrompt.includes(`${command} sessions show ${recording} --md`), recordingPrompt)
+        assert(recordingPrompt.includes(`sessions search --session ${recording}`), recordingPrompt)
+        assert(!recordingPrompt.includes(localTranscript), recordingPrompt)
       } finally { await portable.close() }
     }
-    console.log("WebKit verified CLI and MCP setup, annotation guide management, and editing auto-send rules in a short window.")
+    await page.goto(`http://127.0.0.1:18997/?session=${recording}`)
+    const toolbar = page.getByRole("navigation", {name: "Session actions"})
+    const copyRecording = toolbar.getByRole("button", {name: "Copy agent prompt"})
+    await page.evaluate(() => { window.denyClipboard = true })
+    await copyRecording.click()
+    await toolbar.getByRole("alert").getByText("Could not copy the agent prompt.", {exact: true}).waitFor()
+    await page.evaluate(() => { window.denyClipboard = false })
+    await copyRecording.click()
+    const savedPrompt = await latest()
+    assert(savedPrompt.includes(`${quoted} meetings show ${recording} --md`), savedPrompt)
+    assert(savedPrompt.includes(`meetings show ${recording} --chapter 1`), savedPrompt)
+    assert(savedPrompt.includes("get_chapters") && !savedPrompt.includes(localTranscript), savedPrompt)
+
+    await page.evaluate(id => {
+      const send = detail => window.dispatchEvent(new CustomEvent("native-sdk:jard-capture", {detail}))
+      send({event:"started", mode:"both", microphone:"Fixture", session:id, meeting:"request"})
+      send({event:"preview", text:"Fixture live speech", segments:[{speaker:1, text:"Fixture live speech", start:31, end:39.4}]})
+    }, liveID)
+    await copyRecording.click()
+    const activePrompt = await latest()
+    assert(activePrompt.includes(`meetings show ${liveID} --from 0:39 --md`), activePrompt)
+    assert(!activePrompt.includes(recording) && !activePrompt.includes("Fixture live speech"), activePrompt)
+    console.log("Verified CLI and MCP setup, saved and live recording prompts, annotation guide management, and auto-send rules.")
   } finally { await browser.close() }
 }
 

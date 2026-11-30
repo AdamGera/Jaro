@@ -10,7 +10,9 @@ import type { PortableMeetingControls } from "@/components/meetings-workspace"
 import { DesktopUpdateControl, DesktopUpdateFeedback, DesktopUpdateSettings } from "@/components/desktop-update"
 import { DesktopApplicationSettings } from "@/components/desktop-application-settings"
 import { portableLogin, PortableApplicationSettings } from "@/components/launch-at-login"
-import { AgentSetupSettings, portableAgentSetup } from "@/components/agent-setup-settings"
+import { portableAgentSetup, type RecordingPromptTarget } from "@/agent-cli"
+import { AgentSetupSettings } from "@/components/agent-setup-settings"
+import { RecordingAgentPrompt } from "@/components/recording-agent-prompt"
 import { hasPortableDictation, PortableDictationSettings, PortableDictationWorkspace } from "@/components/portable-dictation-workspace"
 import { PortableModelSetup, type ModelSetup } from "@/components/portable-model-setup"
 import { PortableOnboardingTour } from "@/components/portable-onboarding-tour"
@@ -174,7 +176,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
   const nativeCapture = useRef(false)
   const nativeStopping = useRef(false)
   const nativeMeeting = useRef(false)
-  const [liveMeeting, setLiveMeeting] = useState<{ shared: boolean } | null>(null)
+  const [liveMeeting, setLiveMeeting] = useState<{ shared: boolean; id?: string } | null>(null)
   const [meetingStopPending, setMeetingStopPending] = useState(false)
   const nativeSession = useRef<AbortController | null>(null)
   const deviceRevision = useRef(0)
@@ -461,7 +463,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         nativeCapture.current = true
         nativeStopping.current = false
         nativeMeeting.current = !!event.meeting
-        setLiveMeeting(event.meeting ? { shared: !!event.warm } : null)
+        setLiveMeeting(event.meeting ? { shared: !!event.warm, id: event.session } : null)
         if (!event.meeting) setMeetingStopPending(false)
         setMode(event.mode)
         if (event.live !== undefined) setLive(event.live)
@@ -555,7 +557,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         if (devices.capture && !devices.capture.dictation && !nativeStopping.current) {
           nativeCapture.current = true
           nativeMeeting.current = !!devices.capture.meeting
-          setLiveMeeting(devices.capture.meeting ? { shared: !!devices.capture.warm } : null)
+          setLiveMeeting(devices.capture.meeting ? { shared: !!devices.capture.warm, id: devices.capture.session } : null)
           if (!nativeMeeting.current) setMeetingStopPending(false)
           if (devices.capture.session && !captureIdRef.current) setActiveCapture(devices.capture.session)
           setMode(devices.capture.mode)
@@ -1106,6 +1108,16 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
   )
 
   const viewingSession = phase === "idle" && !!current?.saved
+  let promptTarget: RecordingPromptTarget | undefined
+  if (native || portableAgentSetup) {
+    const saved = viewingSession ? current?.saved : undefined
+    if (saved && !saved.annotation && saved.status !== "processing" && !saved.finalizationPending &&
+        saved.transcript.text.trim()) {
+      promptTarget = { id: saved.id, meeting: !!saved.meeting }
+    } else if (recording && captureId && (liveMeeting?.id === captureId || (hasPortableAudio && meetingTake))) {
+      promptTarget = { id: captureId, meeting: true, live: true, through: result.segments.at(-1)?.end }
+    }
+  }
   const canDownload = viewingSession && (current?.saved?.status === "complete" || !!current?.saved?.annotation ||
     isSettledMeeting(current?.saved))
   function newSession() {
@@ -1218,6 +1230,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         </div>
         <nav ref={workspaceActions} className="workspace-actions" aria-label="Session actions">
           <div ref={setSessionToolbar} className="session-toolbar-slot" />
+          {promptTarget && <RecordingAgentPrompt key={`agent-prompt-${promptTarget.id}`} native={native} target={promptTarget} />}
           {canDownload && <Downloads key={current?.id} item={current} compact onAudioRemoved={sessionMediaRemoved} />}
           {hasPortableScreenRecording && <PortableScreenRecording disabled={!canRecord} hiddenWhenIdle={viewingSession} onBusy={setScreenBusy}
             languageCodes={selectedLanguages.map(language => language.code)} onSave={openAcceptedSession} />}

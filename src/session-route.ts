@@ -4,6 +4,10 @@ import type { SavedSession } from "./audio"
 const sessionId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const tabs = new Set(["overview", "timeline", "transcript", "notes", "analytics", "annotation"])
 
+export function isSessionIdentifier(value: string) {
+  return sessionId.test(value)
+}
+
 export function sessionTab(session: SavedSession, wanted: string) {
   if (session.status !== "complete") {
     if (session.annotation) return wanted === "transcript" ? "transcript" : "overview"
@@ -23,7 +27,7 @@ if (isDesktopWorkspace()) {
   try {
     if (!url.searchParams.has("session")) {
       const saved = readWorkspaceDraft(desktopLocation) as { id: string; tab: string } | null
-      if (saved && sessionId.test(saved.id) && tabs.has(saved.tab)) {
+      if (saved && isSessionIdentifier(saved.id) && tabs.has(saved.tab)) {
         url.searchParams.set("session", saved.id)
         url.searchParams.set("tab", saved.tab)
       }
@@ -39,7 +43,7 @@ export function readSessionRoute() {
   const raw = params.get("at")?.trim()
   const offset = raw ? Number(raw) : NaN
   const at = tab === "transcript" && Number.isFinite(offset) && offset >= 0 && offset <= 10801 ? offset : undefined
-  return { id: id?.toLowerCase(), invalid: id !== null && !sessionId.test(id), tab: tabs.has(tab) ? tab : "overview", at }
+  return { id: id?.toLowerCase(), invalid: id !== null && !isSessionIdentifier(id), tab: tabs.has(tab) ? tab : "overview", at }
 }
 
 export function writeSessionRoute(id: string | null, tab = "overview", replace = false, at?: number) {

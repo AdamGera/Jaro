@@ -33,6 +33,8 @@ In a saved Session or Meeting, open **Timeline** and choose **Copy section** nex
 
 Run `jardctl meetings chapters latest` to list saved chapters, then `jardctl meetings show latest --chapter 2` to print one as Markdown. Use `sessions` in place of `meetings` to include other recordings. Both commands accept `--json` and work with Jaro closed. MCP clients can call `get_chapters` and pass a returned chapter number to `get_transcript`. Chapter offsets are in seconds. A chapter with a null end continues to the end of the transcript.
 
+Choose **Copy agent prompt** in the workspace toolbar for a saved Session or Meeting, or while viewing an active Meeting. Paste it into your agent chat to give it local CLI and MCP instructions for that recording. The clipboard contains the recording ID and commands. The agent reads the transcript through Jaro when you ask.
+
 Jaro preserves external edits to managed Markdown. If an editor saves while a descriptive filename is changing, both filenames may remain so the edited copy stays available.
 
 Automatic meeting expiry moves the library recording to Trash and keeps exported transcripts and notes in their folders. Choosing **Move to Trash** on a finished meeting also moves its unchanged automatic exports.

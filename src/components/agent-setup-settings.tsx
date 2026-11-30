@@ -1,33 +1,17 @@
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import { Cable, Copy, Sparkles, Terminal } from "lucide-react"
 import type { DesktopBridge } from "@/desktop"
+import { cliCommand, isWindowsPath, quoteCLI, useAgentCLI } from "@/agent-cli"
 import { useInterfaceLanguage } from "@/interface-language"
 import { SettingDisclosure, SettingGroup, SettingRow } from "./settings-rows"
 import { Button } from "./ui/button"
 import "./agent-setup-settings.css"
 
-const defaultCLI = "/Applications/Jaro.app/Contents/Helpers/jardctl"
-export const portableAgentSetup = document.documentElement.hasAttribute("data-jaro-portable-workspace")
 const clients = { codex: "Codex", claude: "Claude Code", opencode: "OpenCode v1", opencode2: "OpenCode v2", other: "Other MCP client" } as const
 type Client = keyof typeof clients
 
-function isWindowsPath(argument: string) {
-  return argument.includes("\\") || argument.toLowerCase().endsWith(".exe")
-}
-
-function quote(argument: string) {
-  if (isWindowsPath(argument)) {
-    return "'" + argument.replaceAll("'", "''") + "'"
-  }
-  return "'" + argument.replaceAll("'", "'\\''") + "'"
-}
-
-function cliCommand(cli: string) {
-  return (isWindowsPath(cli) ? "& " : "") + quote(cli)
-}
-
 function connection(client: Client, cli: string) {
-  const launch = quote(cli) + " mcp"
+  const launch = quoteCLI(cli) + " mcp"
   const terminal = isWindowsPath(cli) ? "PowerShell" : "Terminal"
   switch (client) {
     case "codex":
@@ -57,24 +41,9 @@ function prompt(cli: string) {
 
 export function AgentSetupSettings({ native }: { native?: DesktopBridge }) {
   const { t } = useInterfaceLanguage()
-  const [cli, setCLI] = useState<string>()
+  const cli = useAgentCLI(native)
   const [client, setClient] = useState<Client>("codex")
   const [feedback, setFeedback] = useState("")
-
-  useEffect(() => {
-    let active = true
-    const fallback = native ? defaultCLI : "jardctl"
-    const load = native
-      ? native.request("agentSetup")
-      : fetch("/api/portable/agent-setup", { cache: "no-store" }).then(response => {
-        if (!response.ok) throw new Error()
-        return response.json() as Promise<{ cli?: string }>
-      })
-    void load.then(value => {
-      if (active) setCLI(value.cli || fallback)
-    }).catch(() => { if (active) setCLI(fallback) })
-    return () => { active = false }
-  }, [native])
 
   const command = cli ? cliCommand(cli) : ""
   const statusCommand = command + " --json status"
