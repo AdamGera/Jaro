@@ -20,7 +20,7 @@ static HWND status_window;
 // The one provider lives for the lifetime of this helper process.
 static LONG status_references = 1;
 #define METER_FRAME (WM_APP + 1)
-enum { DRAW_TIMER = 1, DOCK_TIMER = 2 };
+enum { DRAW_TIMER = 1, DOCK_TIMER = 2, NOTICE_TIMER = 3 };
 enum { LIVE_REGION_START_DELAY_MS = 100 };
 
 static ULONG STDMETHODCALLTYPE status_add_ref(IRawElementProviderSimple *self) {
@@ -214,10 +214,15 @@ static LRESULT CALLBACK indicator(HWND window, UINT message, WPARAM w, LPARAM l)
             if (GetWindowRect(window, &current) && current.top != y) {
                 SetWindowPos(window, NULL, anchor.left, y, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
             }
-        } else if (paste_copied) DestroyWindow(window);
-        else {
+        } else if (w == NOTICE_TIMER) {
+            DestroyWindow(window);
+        } else if (w == DRAW_TIMER) {
             announce_status();
-            InvalidateRect(window, NULL, FALSE);
+            if (paste_copied) {
+                if (announced_status) KillTimer(window, DRAW_TIMER);
+            } else {
+                InvalidateRect(window, NULL, FALSE);
+            }
         }
         return 0;
     case WM_DESTROY:
@@ -265,15 +270,18 @@ int wmain(int argc, wchar_t **argv) {
     if (outline && !SetWindowRgn(window, outline, FALSE)) DeleteObject(outline);
     if (!SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA)) return 3;
     HANDLE control = paste_copied ? NULL : CreateThread(NULL, 0, receive, window, 0, NULL);
-    if ((!paste_copied && !control) || !SetTimer(window, DRAW_TIMER, paste_copied ? 3500 : 17, NULL)) return 3;
-    BOOL automation = !paste_copied && SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED));
+    if ((!paste_copied && (!control || !SetTimer(window, DRAW_TIMER, 17, NULL))) ||
+        (paste_copied && !SetTimer(window, NOTICE_TIMER, 3500, NULL))) return 3;
+    BOOL automation = SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED));
     if (automation) status_window = window;
+    if (paste_copied) status_name = paste_message;
     if (!SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
         DestroyWindow(window);
         if (automation) CoUninitialize();
         return 3;
     }
     started = GetTickCount64();
+    if (paste_copied && automation) SetTimer(window, DRAW_TIMER, LIVE_REGION_START_DELAY_MS, NULL);
     if (top) SetTimer(window, DOCK_TIMER, 125, NULL);
     MSG message;
     while (GetMessageW(&message, NULL, 0, 0) > 0) DispatchMessageW(&message);

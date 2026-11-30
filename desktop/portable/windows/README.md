@@ -135,7 +135,7 @@ Back-to-back dictations in the same field join with a space and sentence-aware c
 
 Tap **Ctrl+Left Alt+V** to paste the last dictation. Hold the shortcut for about 200 ms to preview recent dictations. Use the arrow keys or click a row to read the full text. Choose **Paste** or press **Enter** to insert the previewed text into the original field, or choose **Copy** to put it on the clipboard. **Esc**, a click outside the picker, or a change in focus dismisses it. With History off, the picker can show the last dictation from the current run.
 
-Windows can block automatic paste into an app running as administrator. When the clipboard is available, Jaro keeps the dictation there and shows a notice so you can paste manually. If the clipboard is unavailable, use **Copy last** in Dictation to recover the text, even with History off. [Windows input security](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)
+Windows can block automatic paste into an app running as administrator. When the clipboard is available, Jaro keeps the dictation there and shows and announces a notice so you can paste manually. If the clipboard is unavailable, use **Copy last** in Dictation to recover the text, even with History off. [Windows input security](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput)
 
 In the same section, choose **Language** to give Rumble2 Flash a spoken-language hint for system-wide dictation. **Detect automatically** is the default.
 
