@@ -16,6 +16,7 @@
 @property(nonatomic, readonly) NSStatusItem *meetingStatusItem;
 @property(nonatomic, readonly) NSDictionary<NSString *, NSMenuItem *> *meetingMenuItems;
 @property(nonatomic, readonly) NSMenuItem *updateMenu;
+@property(nonatomic, readonly) NSMenuItem *reloadWorkspaceMenu;
 @property(nonatomic, readonly) JardUpdater *updater;
 @property(nonatomic, readonly) JardSystemDictation *systemDictation;
 @property(nonatomic, readonly) BOOL annotationManaged;
@@ -40,6 +41,7 @@
 - (void)updateChanged:(NSDictionary *)status;
 - (void)updateMeetingMenu:(NSDictionary *)status;
 - (void)menuNeedsUpdate:(NSMenu *)menu;
+- (BOOL)validateMenuItem:(NSMenuItem *)item;
 - (BOOL)canStartAnnotation;
 - (void)controlAnnotation:(NSString *)action parameters:(NSDictionary *)parameters reply:(JardDictationReply)reply;
 - (void)controlAnnotationAccess:(NSString *)action reply:(JardDictationReply)reply;
@@ -47,6 +49,18 @@
 
 @interface JardMeetings (WindowFixture)
 - (void)copyLatestTranscriptTo:(NSPasteboard *)board reply:(JardDictationReply)reply;
+@end
+
+@interface FixtureScreenStream : NSObject
+@property(nonatomic) NSUInteger stopRequests;
+- (void)stopCaptureWithCompletionHandler:(void (^)(NSError *))completion;
+@end
+
+@implementation FixtureScreenStream
+- (void)stopCaptureWithCompletionHandler:(void (^)(NSError *))completion {
+    self.stopRequests++;
+    // Completion is asynchronous. Keep this fixture in the saving state.
+}
 @end
 
 static NSString *scenario;
@@ -399,10 +413,14 @@ static void fixtureCopyLatestTranscript(JardMeetings *meeting, SEL selector, Jar
                     observed[@"togglePicker"] = error ?: @((BOOL)([state[@"phase"] isEqual:@"picking"] && ![state[@"changed"] boolValue]));
                 }];
                 [annotation setValue:@"recording" forKey:@"phase"];
+                FixtureScreenStream *stream = FixtureScreenStream.new;
+                [annotation setValue:stream forKey:@"stream"];
                 [annotation setValue:@YES forKey:@"narrationFinished"];
                 [host controlAnnotation:@"toggle" parameters:@{} reply:^(id state, NSString *error) {
                     observed[@"toggleRecording"] = error ?: @((BOOL)([state[@"phase"] isEqual:@"saving"] && [state[@"changed"] boolValue]));
                 }];
+                observed[@"stopRequests"] = @(stream.stopRequests);
+                [annotation setValue:nil forKey:@"stream"];
                 [annotation setValue:@NO forKey:@"narrationFinished"];
                 [annotation setValue:nil forKey:@"identifier"];
                 [annotation setValue:@"idle" forKey:@"phase"];
@@ -706,10 +724,12 @@ static void fixtureCopyLatestTranscript(JardMeetings *meeting, SEL selector, Jar
                     [web evaluateJavaScript:@"localStorage.setItem('fixture-last-session', '#fixture-notes'); history.replaceState(null, '', '#fixture-notes')"
                         completionHandler:^(id result, NSError *error) { report(@"reply.json", @{@"ok": @(!error)}); }];
                 } else if ([command isEqual:@"web-recovery-state"]) {
+                    NSMenuItem *reload = host.reloadWorkspaceMenu;
                     NSMutableDictionary *state = [@{@"sheet": @(window.attachedSheet != nil),
                         @"recording": @([[host valueForKey:@"sdkCaptureID"] isEqual:@"fixture-capture"]),
                         @"helperRunning": @([[host valueForKey:@"bridge"] isRunning]), @"visible": @(window.visible),
                         @"key": @(window.isKeyWindow), @"active": @(NSApp.active),
+                        @"reloadAvailable": @(reload && !reload.hidden && [host validateMenuItem:reload]),
                         @"failed": @([host valueForKey:@"failedWorkspace"] != nil)} mutableCopy];
                     if ([state[@"failed"] boolValue] || window.attachedSheet) {
                         report(@"reply.json", state);
@@ -726,10 +746,15 @@ static void fixtureCopyLatestTranscript(JardMeetings *meeting, SEL selector, Jar
                         ((pid_t (*)(id, SEL))[web methodForSelector:processIdentifier])(web, processIdentifier) : 0;
                     // Terminate only the renderer explicitly owned by this disposable fixture.
                     report(@"reply.json", @{@"ok": @(pid > 1 && pid != getpid() && kill(pid, SIGKILL) == 0)});
+                } else if ([command isEqual:@"web-recovery-hide"]) {
+                    [window orderOut:nil];
+                    report(@"reply.json", @{@"visible": @(window.visible)});
                 } else if ([command isEqual:@"web-recovery-retry"]) {
-                    NSWindow *sheet = window.attachedSheet;
-                    if (sheet) [window endSheet:sheet returnCode:NSAlertFirstButtonReturn];
-                    report(@"reply.json", @{@"ok": @(sheet != nil)});
+                    NSMenuItem *reload = host.reloadWorkspaceMenu;
+                    NSInteger index = reload ? [reload.menu indexOfItem:reload] : -1;
+                    BOOL available = index >= 0 && !reload.hidden && [host validateMenuItem:reload];
+                    if (available) [reload.menu performActionForItemAtIndex:index];
+                    report(@"reply.json", @{@"ok": @(available)});
                 } else {
                     [host setValue:nil forKey:@"sdkCaptureID"];
                     report(@"reply.json", @{@"ok": @YES});

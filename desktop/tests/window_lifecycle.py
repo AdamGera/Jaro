@@ -237,15 +237,18 @@ def run_case(executable, scenario, prepare):
                         recovered = wait_for(lambda: (state if (state := invoke("web-recovery-state")).get("loads") == 2 else None),
                                              "The workspace did not reload after WebKit exited.")
                         assert recovered["route"] == "#fixture-notes" and recovered["recording"], recovered
-                        assert recovered["helperRunning"] and not recovered["sheet"], recovered
+                        assert recovered["helperRunning"] and not recovered["sheet"] and not recovered["reloadAvailable"], recovered
+                        assert invoke("web-recovery-hide") == {"visible": False}
                         assert invoke("web-recovery-kill")["ok"]
-                        second = wait_for(lambda: (state if (state := invoke("web-recovery-state"))["sheet"] else None),
-                                          "The second WebKit exit did not offer recovery.")
-                        assert second["recording"] and second["helperRunning"] and second.get("loads", 0) == 0, second
+                        second = wait_for(lambda: (state if (state := invoke("web-recovery-state"))["failed"] else None),
+                                          "The second WebKit exit did not settle.")
+                        assert second["reloadAvailable"] and not second["sheet"] and not second["visible"], second
+                        assert second["recording"] and second["helperRunning"] and server.workspace_loads == 2, second
                         assert invoke("web-recovery-retry")["ok"]
                         retried = wait_for(lambda: (state if (state := invoke("web-recovery-state")).get("loads") == 3 else None),
                                            "Manual retry did not reload the workspace.")
                         assert retried["route"] == "#fixture-notes" and retried["recording"] and retried["helperRunning"], retried
+                        assert not retried["visible"] and not retried["reloadAvailable"], retried
                         invoke("web-recovery-finish")
                     elif scenario == "normal":
                         assert invoke("input-device-events") == {"events": 1, "registered": True}
@@ -266,6 +269,7 @@ def run_case(executable, scenario, prepare):
                         assert toggle["start"] == "Annotate is turned off in Settings.", toggle
                         assert toggle["toggleDisabled"] == toggle["start"], toggle
                         assert toggle["togglePicker"] is True and toggle["toggleRecording"] is True, toggle
+                        assert toggle["stopRequests"] == 1, toggle
                         shared = invoke("annotation-shared-meeting")
                         assert shared == {"pickerBlocked": True, "sharedReady": True}, shared
                         concurrent = invoke("annotation-start-over-shared-microphone")

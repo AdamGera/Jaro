@@ -112,6 +112,7 @@ static BOOL JardForcedBoolean(CFStringRef key) {
 @property(nonatomic, copy) NSString *workspaceLaunchURL;
 @property(nonatomic) NSTimeInterval lastWorkspaceReload;
 @property(nonatomic, weak) WKWebView *failedWorkspace;
+@property(nonatomic, weak) NSMenuItem *reloadWorkspaceMenu;
 @property(nonatomic) BOOL workspaceRecoveryShowing;
 @property(nonatomic, strong) id dragMonitor;
 @property(nonatomic) CGFloat workspaceToolbarInset;
@@ -615,6 +616,7 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
 - (void)reloadWorkspace:(WKWebView *)web {
     if (!web || web.window != self.window || self.closing || self.updating || self.menuQuitPending) return;
     self.failedWorkspace = nil;
+    self.reloadWorkspaceMenu.hidden = YES;
     self.lastWorkspaceReload = NSProcessInfo.processInfo.systemUptime;
     [self.pending removeAllObjects];
     NSURL *origin = [NSURL URLWithString:self.origin];
@@ -624,6 +626,10 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     if ([page.scheme isEqual:origin.scheme] && [page.host isEqual:origin.host] &&
         [page.port isEqual:origin.port] && ![page.path isEqual:@"/_desktop/connect"] && [web reloadFromOrigin]) return;
     native_sdk_appkit_load_webview(self.host, SDK_BYTES(self.workspaceLaunchURL), 1, NULL, 0, NULL, 0, NULL, 0, 0);
+}
+
+- (void)reloadFailedWorkspace:(id)sender {
+    if (!self.window.attachedSheet) [self reloadWorkspace:self.failedWorkspace];
 }
 
 - (void)offerWorkspaceRecovery {
@@ -649,6 +655,7 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     if (![web isKindOfClass:WKWebView.class] || web.window != self.window ||
         !self.workspaceLaunchURL || self.closing || self.terminationApproved) return;
     self.failedWorkspace = web;
+    self.reloadWorkspaceMenu.hidden = NO;
     if (self.updating || self.menuQuitPending) return;
     [self.systemDictation stopSoundPreview];
     NSLog(@"Jaro's WebKit content process terminated.");
@@ -2248,6 +2255,8 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     if (item.action == @selector(toggleAutomaticUpdates:)) return ![self updatesManaged];
     if (item.action == @selector(quitApp:)) return YES;
     if (item.action == @selector(updateFromMenu:)) return [self canChooseUpdate:self.updater.status];
+    if (item == self.reloadWorkspaceMenu) return self.failedWorkspace && !self.window.attachedSheet &&
+        !self.closing && !self.updating && !self.menuQuitPending;
     return self.showingApp && !self.closing;
 }
 
@@ -2511,6 +2520,11 @@ int main(int argc, const char *argv[]) {
         NSMenuItem *open = [file insertItemWithTitle:@"Open in Browser" action:@selector(openBrowser:) keyEquivalent:@"b" atIndex:0];
         open.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
         open.target = app;
+        NSMenuItem *reload = [file insertItemWithTitle:@"Reload Workspace"
+            action:@selector(reloadFailedWorkspace:) keyEquivalent:@"" atIndex:1];
+        reload.target = app;
+        reload.hidden = YES;
+        app.reloadWorkspaceMenu = reload;
         [app rememberMenuLabels:NSApp.mainMenu];
         [app refreshInterfaceLanguage];
         native_sdk_appkit_set_window_content_min_size(app.host, 1, 740, 500);
