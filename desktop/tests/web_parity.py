@@ -70,12 +70,13 @@ def seed(root, playback=False):
 
     def complete():
         store.finish(key)
+        friday = 76 + 20 / len(lines[-1][3].split()) if playback else 76
         version = dict(title="Listening Test Review",language="en",
                        summary="The team reviewed headphone recording and agreed on a small change to make microphone and Mac audio levels easier to check.",
                        markdown="## Recording controls\n\nBoth voices were audible through headphones. The team wants to keep **both input meters** visible before recording.\n\n## Next steps\n\n- Keep the source selector beside Record.\n- Check timestamps on a longer call.\n- Review the result together on Friday.",
                        topics=[dict(id=1,start=0,label="Listening test",detail="The team confirmed that both voices were clear through headphones."),
                                dict(id=2,start=35,label="Recording controls",detail="Keep the source selector and both level meters close to Record."),
-                               dict(id=3,start=76,label="Friday review",detail="Compare the results of the longer call together.")])
+                               dict(id=3,start=friday,label="Friday review",detail="Compare the results of the longer call together.")])
         with store.connection() as db:
             publish(db,key,"en",version)
             db.execute("UPDATE sessions SET created=? WHERE id=?", ("2026-11-19T07:00:00+00:00",key))

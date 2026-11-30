@@ -100,6 +100,28 @@
     await click('[role="tab"][id$="-trigger-timeline"]')
     await until(() => one(toolbar + ' button[aria-label="Regenerate timeline"]'), "Timeline tool in the top toolbar")
     results.timelineToolbar = true
+    let section = ""
+    let refuseCopy = true
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard")
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+      async writeText(text) { if (refuseCopy) throw Error("Fixture denied clipboard access"); section = text }
+    } })
+    const copyControls = '.topic-list li:nth-child(2) .topic-copy'
+    await click(copyControls)
+    await until(() => one(".topic-copy-error")?.textContent === "Could not copy the section.", "Copy reports denial")
+    refuseCopy = false
+    await click(copyControls)
+    await until(() => one(".topic-list li:nth-child(2) [role=status]")?.textContent === "Copied", "Copy settles")
+    if (!section.startsWith("## Recording controls\n\nKeep the source selector") ||
+        !section.includes("**0:35 Speaker A**  For the next build") || !section.endsWith("Good.") ||
+        section.includes("We will review")) throw Error("Unexpected second chapter: " + section)
+    await click('.topic-list li:nth-child(3) .topic-copy')
+    if (!section.startsWith("## Friday review") || !section.includes("**1:17 Speaker A**  We will review") ||
+        section.includes("Good.")) throw Error("Unexpected third chapter: " + section)
+    if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard)
+    else Reflect.deleteProperty(navigator, "clipboard")
+    if (viewer()) throw Error("Copy started playback")
+    results.chapterCopy = true
     await seekAndShow('.topic-list button',0,"chapter")
     const painted=()=>[...document.querySelectorAll(".playback-wave i")].map(el=>el.getBoundingClientRect().height)
     const loud=await until(()=>{

@@ -1,4 +1,6 @@
 import type { SpeakerSegment, Transcript, WordTiming } from "@/audio"
+import { clock, speakerLabel } from "@/speaker-activity"
+import type { Topic } from "@/overview"
 
 export const PAUSE_DIVIDER_SECONDS = 30
 const SENTENCE_END = /[.?!…؟。！？]["'’”»)]*$/
@@ -129,4 +131,24 @@ export function transcriptTurns({ segments, words, text }: Transcript) {
     if (from < turn.text.length) pushUntimedBubbles(turn.text, from, bubbles)
     return { ...turn, bubbles }
   })
+}
+
+export function chapterForClipboard(transcript: Transcript, topic: Topic, nextStart: number) {
+  const lines = transcriptTurns(transcript).flatMap(turn => {
+    // Preserve the original segment text and use exact word anchors for
+    // boundaries within a turn. Older segments without timings stay whole.
+    const anchors = turn.bubbles.flatMap(bubble => bubble.spans).flatMap(span => {
+      const start = span.index === undefined ? null : transcript.words[span.index].start
+      return start == null ? [] : [{ start, from: span.from }]
+    })
+    if (turn.start >= nextStart) return []
+    const first = turn.start < topic.start ? anchors.find(anchor => anchor.start >= topic.start) : null
+    if (first === undefined) return []
+    const end = anchors.find(anchor => anchor.start >= nextStart)?.from
+    const text = turn.text.slice(first?.from ?? 0, end).trim()
+    if (!text) return []
+    const speaker = turn.speaker ? ` ${speakerLabel(turn.speaker, transcript.speakerNames)}` : ""
+    return [`**${clock(first?.start ?? turn.start)}${speaker}**  ${text}`]
+  })
+  return [`## ${topic.label.trim()}`, topic.detail?.trim(), ...lines].filter(Boolean).join("\n\n")
 }

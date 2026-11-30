@@ -29,6 +29,8 @@ A new meeting that finishes with no detected speech moves to Trash with its audi
 
 When Nemotron assigns a mixed meeting a single speaker, Jaro can use the original tracks to identify clearly separate stretches of speech. The fallback requires aligned words and independent activity from both tracks. It labels those turns **Microphone** and **Computer audio** in the transcript and speaker analytics.
 
+In a saved Session or Meeting, open **Timeline** and choose **Copy section** next to a chapter. The clipboard contains the chapter heading, its description, and the matching transcript with timestamps and speaker labels.
+
 Jaro preserves external edits to managed Markdown. If an editor saves while a descriptive filename is changing, both filenames may remain so the edited copy stays available.
 
 Automatic meeting expiry moves the library recording to Trash and keeps exported transcripts and notes in their folders. Choosing **Move to Trash** on a finished meeting also moves its unchanged automatic exports.

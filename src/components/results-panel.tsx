@@ -6,13 +6,13 @@ import { AudioLines, CalendarDays, ChartNoAxesColumnIncreasing, Check, ChevronUp
 import { isSettledMeeting, type MeetingBrief, type MeetingExport, type SavedSession, type Transcript } from "@/audio"
 import { clock } from "@/speaker-activity"
 import { overviewDraftKey, readOverviewDraft } from "@/overview-draft"
-import { useOverview, type EditableOverview } from "@/overview"
+import { useOverview, type EditableOverview, type Topic } from "@/overview"
 import { AudioPlayer, usePlayback } from "./audio-player"
 import { OverviewLanguage, languageName } from "./overview-language"
 import { transcriptMatches } from "@/transcript-search"
 import { TranscriptFind } from "./transcript-find"
 import { LiveTranscriptScroll } from "./live-transcript-scroll"
-import { normalizeTranscriptSegments } from "./transcript-turns"
+import { chapterForClipboard, normalizeTranscriptSegments } from "./transcript-turns"
 import { desktopBridge } from "@/desktop"
 import { copySavedAnnotation } from "@/desktop-annotation"
 import { SessionImages } from "./session-images"
@@ -320,6 +320,29 @@ function CopyMeetingText({ text, kind, iconOnly = false, onError }: {
       <span aria-live="polite">{label}</span>
     </Button>
     {outcome === "error" && <span role="alert">{errorMessage}</span>}
+  </>
+}
+
+function CopyChapter({ transcript, topic, nextStart }: { transcript: Transcript; topic: Topic; nextStart: number }) {
+  const { t } = useInterfaceLanguage()
+  const [outcome, setOutcome] = useState<"copied" | "error">()
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(chapterForClipboard(transcript, topic, nextStart))
+      setOutcome("copied")
+    } catch {
+      setOutcome("error")
+    }
+  }
+  return <>
+    <ActionTooltip label={t(outcome === "copied" ? "Copied" : "Copy section")}>
+      <Button className="topic-copy" type="button" size="icon-sm" variant="ghost"
+        aria-label={`${t("Copy section")} — ${topic.label}`} onClick={() => void copy()}>
+        {outcome === "copied" ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+      </Button>
+    </ActionTooltip>
+    {outcome === "copied" && <span className="sr-only" role="status">{t("Copied")}</span>}
+    {outcome === "error" && <span className="topic-copy-error" role="alert">{t("Could not copy the section.")}</span>}
   </>
 }
 
@@ -697,12 +720,15 @@ export function ResultsPanel({ result, session, source, captureId, notesKey, not
         {noteStatus}
         {timeline && <ol className="topic-list" aria-label="Topic timeline" lang={timeline.language}>
           {timeline.topics.map((topic,i) => <li key={i}>
-            <button disabled={!ready || topic.start == null} aria-current={i === chapter ? "time" : undefined}
+            <button className="topic-seek" disabled={!ready || topic.start == null} aria-current={i === chapter ? "time" : undefined}
               aria-label={topic.start == null ? topic.label : `Play ${topic.label} at ${clock(topic.start)}`}
               onClick={() => { if (topic.start != null) player.seek(topic.start, true) }}>
               <time dir="ltr">{topic.start != null ? clock(topic.start) : "…"}</time><span dir="auto"><strong>{topic.label}</strong>
                 {topic.detail && <span>{topic.detail}</span>}</span>
             </button>
+            {timeline === version && version.topics[i] && Number.isFinite(version.topics[i].start) &&
+              <CopyChapter key={`${session.id}-${version.language}-${topic.start}-${topic.label}`} transcript={result}
+                topic={version.topics[i]} nextStart={version.topics[i + 1]?.start ?? Infinity} />}
           </li>)}
         </ol>}
       </TabsContent> : null}
