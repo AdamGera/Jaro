@@ -621,7 +621,6 @@ final class FullKeyboardEngine {
     func touchMoved(id: Int, to point: CGPoint, time: TimeInterval? = nil) {
         if moveTwoThumbSelection(id: id, to: point, time: time) { return }
         guard var touch = touches[id] else { return }
-        let previousPoint = touch.point
         touch.point = point
 
         // 1. Active long-press accent picker: horizontal drag selects the alternate character.
@@ -661,10 +660,8 @@ final class FullKeyboardEngine {
         }
 
         if touch.isFlick || startsFlick(touch, toward: point) {
-            let wasShowingAlternate = touch.isFlick && reachesFlickAlternate(touch, at: previousPoint)
             touch.isFlick = true
             touches[id] = touch
-            if wasShowingAlternate != reachesFlickAlternate(touch, at: point) { onChange?() }
             return
         }
 
@@ -946,10 +943,21 @@ final class FullKeyboardEngine {
         return touch.isFlick || startsFlick(touch, toward: point)
     }
 
-    func showsFlickAlternate(for key: KeyboardKey) -> Bool {
-        touches.values.contains { touch in
-            !touch.committed && touch.key.kind == key.kind && touch.isFlick && reachesFlickAlternate(touch, at: touch.point)
+    private static let flickCommitDistance: CGFloat = 18
+
+    func flickProgress(for key: KeyboardKey, reduceMotion: Bool) -> CGFloat {
+        guard keyFlicksEnabled else { return 0 }
+        let pull = touches.values.lazy.filter { touch in
+            !touch.committed && touch.key.kind == key.kind && touch.isFlick
+        }.map { touch in
+            touch.point.y - touch.startPoint.y
+        }.max() ?? 0
+        if reduceMotion {
+            return pull >= Self.flickCommitDistance ? 1 : 0
         }
+        let previewStart: CGFloat = 8
+        let travel = 2 * (Self.flickCommitDistance - previewStart)
+        return min(1, max(0, (pull - previewStart) / travel))
     }
 
     private func startsFlick(_ touch: ActiveTouch, toward point: CGPoint) -> Bool {
@@ -959,11 +967,15 @@ final class FullKeyboardEngine {
     }
 
     private func reachesFlickAlternate(_ touch: ActiveTouch, at point: CGPoint) -> Bool {
-        point.y - touch.startPoint.y >= 18
+        point.y - touch.startPoint.y >= Self.flickCommitDistance
     }
 
     private func commitHeldCharacter(_ touch: ActiveTouch) {
         if touch.isFlick, reachesFlickAlternate(touch, at: touch.point), let flick = touch.key.flick {
+            typingLog?.ui("flick", [
+                TypingLogField("key", .string(touch.key.label)),
+                TypingLogField("chosen", .string(flick)),
+            ])
             commitCharacter(touch.key, at: touch.startPoint, flick: flick)
         } else {
             commitCharacter(touch.key, at: touch.startPoint, down: touch.downPoint)

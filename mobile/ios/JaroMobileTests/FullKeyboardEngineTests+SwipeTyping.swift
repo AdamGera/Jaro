@@ -86,15 +86,60 @@ extension FullKeyboardEngineTests {
         XCTAssertFalse(plane.engine.claimsFlick(id: 1, toward: drift))
         plane.moved(id: 1, sample: sample(pulled))
         XCTAssertFalse(plane.swipe?.owns(1) ?? true)
-        XCTAssertTrue(plane.engine.showsFlickAlternate(for: key))
+        XCTAssertEqual(plane.engine.flickProgress(for: key, reduceMotion: true), 1)
         // Once a downward flick owns the touch, drifting sideways keeps its alternate.
         plane.moved(id: 1, sample: sample(drift))
-        XCTAssertTrue(plane.engine.showsFlickAlternate(for: key))
+        XCTAssertEqual(plane.engine.flickProgress(for: key, reduceMotion: true), 1)
         plane.ended(id: 1, sample: sample(drift))
         XCTAssertEqual(field.text, "1")
 
         swipe("type", on: plane)
         XCTAssertEqual(field.text, "1 type")
+    }
+
+    func testIPadFlickFeedbackTracksPullAndHonorsReduceMotion() throws {
+        engine.width = 744
+        engine.pad = .docked(.mini)
+        let key = try XCTUnwrap(engine.layout.key(.character("q")))
+        let other = try XCTUnwrap(engine.layout.key(.character("w")))
+        let start = point(.character("q"))
+        let plane = KeyboardKeyPlaneView(engine: engine)
+        let renderer = UIGraphicsImageRenderer(bounds: key.frame)
+        func image() throws -> Data {
+            try XCTUnwrap(renderer.image { _ in plane.draw(key.frame) }.pngData())
+        }
+        func pull(_ distance: CGFloat) {
+            plane.moved(id: 1, sample: sample(CGPoint(x: start.x, y: start.y + distance)))
+        }
+
+        plane.began(id: 1, sample: sample(start))
+        let held = try image()
+        pull(13)
+        let short = try image()
+        XCTAssertEqual(engine.flickProgress(for: key, reduceMotion: false), 0.25)
+        XCTAssertEqual(engine.flickProgress(for: key, reduceMotion: true), 0)
+        XCTAssertEqual(engine.flickProgress(for: other, reduceMotion: false), 0)
+        pull(18)
+        let atCommit = try image()
+        XCTAssertEqual(engine.flickProgress(for: key, reduceMotion: false), 0.5)
+        XCTAssertEqual(engine.flickProgress(for: key, reduceMotion: true), 1)
+        pull(28)
+        let fullyPulled = try image()
+        XCTAssertEqual(engine.flickProgress(for: key, reduceMotion: false), 1)
+        if UIAccessibility.isReduceMotionEnabled || MotionDebug.reduceMotion {
+            XCTAssertEqual(held, short)
+            XCTAssertEqual(atCommit, fullyPulled)
+        } else {
+            XCTAssertNotEqual(held, short)
+            XCTAssertNotEqual(short, atCommit)
+            XCTAssertNotEqual(atCommit, fullyPulled)
+        }
+
+        pull(0)
+        XCTAssertEqual(try image(), held)
+        plane.ended(id: 1, sample: sample(start))
+        XCTAssertEqual(target.text, "q")
+        XCTAssertEqual(engine.flickProgress(for: key, reduceMotion: false), 0)
     }
 
     func testIPadFlickShortReverseCancelAndDisable() throws {

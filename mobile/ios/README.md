@@ -6,7 +6,7 @@ Speech uses Apple's on-device recognizer or the downloadable FluidAudio Parakeet
 
 Under **Settings → Keyboard → Languages**, choose Nederlands, Svenska, or Slovenčina for local layouts and accent menus. Autocorrect and suggestions use the system dictionary when available.
 
-On a docked iPad, flick down on a key to enter the small number or symbol shown on it. Key flicks are on by default and can be turned off in **Settings → Keyboard**.
+On a docked iPad, flick down on a key to enter the small number or symbol above its label. The symbol follows your finger as you pull. With Reduce Motion enabled, it appears in the center at the selection threshold. Key flicks are on by default and can be turned off in **Settings → Keyboard**.
 
 The bundled English typing model recognizes more names, places, and newer terms in swipe typing and autocorrect. It includes spellings such as **iPhone** and **ChatGPT**. Your own saved spellings take precedence.
 

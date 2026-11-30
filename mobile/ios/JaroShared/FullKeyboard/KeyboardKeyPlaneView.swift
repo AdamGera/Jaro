@@ -96,6 +96,7 @@ final class KeyboardKeyPlaneView: UIView {
         let isLandscape = layout.orientation == .landscape && layout.metrics.pad == nil
         let labelScale = layout.keyLabelScale
         let radius = layout.metrics.cornerRadius
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled || MotionDebug.reduceMotion
         var pressed = engine.pressedKinds
         if let lingeringKind { pressed.insert(lingeringKind) }
         pressed.formUnion(lingeringFunctionKinds)
@@ -138,16 +139,6 @@ final class KeyboardKeyPlaneView: UIView {
                     drawText(lower, in: CGRect(x: labelFrame.minX, y: labelFrame.midY - 0.2 * half, width: labelFrame.width, height: half), font: font, color: palette.textBase)
                     continue
                 }
-                let alternate = engine.keyFlicksEnabled ? key.flick : nil
-                if let alternate, engine.showsFlickAlternate(for: key) {
-                    drawText(alternate, in: labelFrame, font: LabelStyle.symbol.scaled(by: labelScale).font, color: palette.textBase)
-                    continue
-                }
-                if let alternate {
-                    let hintFrame = labelFrame.insetBy(dx: 4, dy: 2)
-                    let corner = CGRect(x: hintFrame.maxX - 16, y: hintFrame.minY, width: 16, height: 14)
-                    drawText(alternate, in: corner, font: .systemFont(ofSize: 11), color: palette.textMuted)
-                }
                 var label = Self.keycapLabel(engine.keycapLabel(for: key))
                 let isUpperLetter = layout.layer == .letters && engine.keycapsUppercase && label.first?.isUppercase == true
                 var style = isLandscape
@@ -159,7 +150,10 @@ final class KeyboardKeyPlaneView: UIView {
                     : LabelStyle.symbolOverrides[label] ?? LabelStyle.symbol
                 style = style.scaled(by: labelScale)
                 if let shown = style.shows { label = shown }
-                if !isLandscape, layout.layer == .letters, label.first?.isLetter == true {
+                if engine.keyFlicksEnabled, let alternate = key.flick {
+                    drawFlickKey(label, alternate: alternate, in: labelFrame, style: style,
+                                 progress: engine.flickProgress(for: key, reduceMotion: reduceMotion))
+                } else if !isLandscape, layout.layer == .letters, label.first?.isLetter == true {
                     drawLetter(label, in: labelFrame, style: style, capital: isUpperLetter)
                 } else {
                     drawText(label, in: labelFrame, font: style.font, color: palette.textBase, yOffset: style.yOffset)
@@ -277,6 +271,20 @@ final class KeyboardKeyPlaneView: UIView {
             y: frame.midY - size.height / 2 + yOffset
         )
         (text as NSString).draw(at: origin, withAttributes: attributes)
+    }
+
+    private func drawFlickKey(_ label: String, alternate: String, in frame: CGRect, style: LabelStyle, progress: CGFloat) {
+        let hintOffset = -frame.height * 0.23
+        let hintSize = frame.height * 0.23
+        let labelOpacity = 1 - min(1, 2 * progress)
+        if labelOpacity > 0 {
+            drawText(label, in: frame, font: style.font, color: palette.textBase.withAlphaComponent(labelOpacity),
+                     yOffset: frame.height * 0.17 + style.yOffset)
+        }
+        let alternateSize = hintSize + (style.size - hintSize) * progress
+        drawText(alternate, in: frame, font: .systemFont(ofSize: alternateSize),
+                 color: palette.textBase.withAlphaComponent(0.5 + 0.5 * min(1, 2 * progress)),
+                 yOffset: hintOffset * (1 - progress))
     }
 
     /// Apple's portrait letters sit a little right of where centring by advance puts them, by
@@ -599,7 +607,8 @@ final class KeyboardKeyPlaneView: UIView {
 
     func moved(id: Int, sample: TypingLogTouchSample) {
         // A downward flick stays on its first key. Other long strokes can start swipe typing.
-        if engine.claimsFlick(id: id, toward: sample.point) {
+        let flicking = engine.claimsFlick(id: id, toward: sample.point)
+        if flicking {
             cancelAccentTimer(for: id)
             swipe?.forget(id)
         } else if let swipe, swipe.moved(id: id, to: sample.point, time: sample.timestamp) {
@@ -610,6 +619,9 @@ final class KeyboardKeyPlaneView: UIView {
         let previousKey = engine.touches[id]?.key.kind
         engine.touchMoved(id: id, to: sample.point, time: sample.timestamp)
         let current = engine.touches[id]?.key
+        if flicking, let current {
+            setNeedsDisplay(current.frame.insetBy(dx: -2, dy: -2))
+        }
         typingLog?.touch(.moved, id: id, sample: sample, key: current, under: engine.layout.hitTest(sample.point))
         if current?.kind != previousKey {
             cancelAccentTimer(for: id)
