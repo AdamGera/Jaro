@@ -228,6 +228,35 @@ static BOOL installed_runtime(const wchar_t *root, const wchar_t *version)
     return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+static void sync_installed_version(const wchar_t *root, const wchar_t *version)
+{
+    // Inno Setup writes Installed Apps metadata before the workspace has
+    // confirmed startup. On the next normal launch the active payload wins.
+    const wchar_t key[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{630E71AE-1043-4DEE-B63A-3F337F1DBA4D}_is1";
+    HKEY entry;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &entry) != ERROR_SUCCESS)
+        return;
+    wchar_t displayed[48];
+    DWORD bytes = sizeof(displayed);
+    if (RegGetValueW(entry, NULL, L"DisplayVersion", RRF_RT_REG_SZ, NULL, displayed, &bytes) != ERROR_SUCCESS ||
+        wcscmp(displayed, version)) {
+        static wchar_t location[PATH_CAPACITY], installed[PATH_CAPACITY];
+        bytes = sizeof(location);
+        if (RegGetValueW(entry, NULL, L"InstallLocation", RRF_RT_REG_SZ, NULL, location, &bytes) == ERROR_SUCCESS) {
+            size_t end = wcslen(location);
+            if (end && location[end - 1] == L'\\')
+                location[end - 1] = L'\0';
+            DWORD registered = GetLongPathNameW(location, location, PATH_CAPACITY);
+            DWORD running = GetLongPathNameW(root, installed, PATH_CAPACITY);
+            if (registered && registered < PATH_CAPACITY && running && running < PATH_CAPACITY &&
+                CompareStringOrdinal(location, -1, installed, -1, TRUE) == CSTR_EQUAL && installed_runtime(root, version))
+                RegSetValueExW(entry, L"DisplayVersion", 0, REG_SZ, (const BYTE *)version,
+                               (DWORD)((wcslen(version) + 1) * sizeof(wchar_t)));
+        }
+    }
+    RegCloseKey(entry);
+}
+
 static BOOL recover_startup(const wchar_t *root, HANDLE *lock)
 {
     static wchar_t path[PATH_CAPACITY];
@@ -475,6 +504,8 @@ static int launch(void)
     static wchar_t payload[PATH_CAPACITY];
     size = ready && active_version(root, version) ?
         swprintf(payload, PATH_CAPACITY, L"%ls\\versions\\%ls", root, version) : -1;
+    if (!probing && size >= 0 && size < PATH_CAPACITY)
+        sync_installed_version(root, version);
     if (gate)
         CloseHandle(gate);
     int result = !ready ? fail(L"Jaro could not finish update recovery. If Setup or Jaro is open, close it and try again.") :

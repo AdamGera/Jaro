@@ -67,9 +67,9 @@ def stage_launchers(target, zig):
         raise ValueError("Build the Windows launchers with Zig 0.16.0.")
     target.mkdir()
     args = [zig, "cc", "-target", "x86_64-windows-gnu", "-O2", "-Wall", "-Wextra",
-            "-Werror", "-municode", HERE / "launch.c", "-lshell32"]
+            "-Werror", "-municode", HERE / "launch.c", "-lshell32", "-ladvapi32"]
     subprocess.run([*args, HERE / "shortcut_repair.c", HERE / "cli_path.c", "-Wl,--subsystem,windows",
-                    "-lole32", "-luuid", "-luser32", "-ladvapi32",
+                    "-lole32", "-luuid", "-luser32",
                     "-o", target / "Jaro.exe"], check=True)
     subprocess.run([*args, "-DJARO_CONSOLE", "-o", target / "jardctl.exe"], check=True)
     for debug in target.glob("*.pdb"):

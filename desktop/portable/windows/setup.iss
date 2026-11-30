@@ -17,6 +17,7 @@ DefaultDirName={localappdata}\Programs\Jaro
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 UninstallFilesDir={app}\uninstall
+UninstallDisplayName=Jaro
 UninstallDisplayIcon={app}\Jaro.ico
 CloseApplications=no
 RestartApplications=no

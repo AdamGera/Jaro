@@ -56,6 +56,7 @@ $app = Join-Path $env:LOCALAPPDATA 'Programs\Jaro'
 $library = Join-Path $env:LOCALAPPDATA 'Jaro'
 $launcher = Join-Path $app 'bin\Jaro.exe'
 $pointer = Join-Path $app 'current-version'
+$installedAppsEntry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{630E71AE-1043-4DEE-B63A-3F337F1DBA4D}_is1'
 $updateLock = Join-Path $app '.update-lock'
 $installLock = Join-Path $library '.installer-lock'
 $trial = Join-Path $app 'windows-startup-trial'
@@ -120,6 +121,8 @@ function Assert-Installed([string]$ExpectedVersion) {
         (Get-Content -LiteralPath $pointer -Raw).Trim() -eq $ExpectedVersion) "Expected Jaro $ExpectedVersion to be installed"
     $manifest = Get-Content -LiteralPath (Join-Path $app "versions\$ExpectedVersion\portable-release.json") -Raw | ConvertFrom-Json
     Assert-Check ($manifest.kind -eq 'windows' -and $manifest.version -eq $ExpectedVersion) 'Installed payload metadata differs from the active version'
+    $listed = Get-ItemProperty -LiteralPath $installedAppsEntry -Name DisplayVersion
+    Assert-Check ($listed.DisplayVersion -ceq $ExpectedVersion) 'Installed Apps shows a different Jaro version'
 }
 
 function Install-TestModel {
@@ -428,15 +431,16 @@ if ($IntermediateInstaller) {
     Invoke-SignedUpgrade $previousVersion $upgradePath $upgradeVersion
 }
 $uninstaller = Assert-SignedInstallation $Version
+$listedName = Get-ItemPropertyValue -LiteralPath $installedAppsEntry -Name DisplayName
+Assert-Check ($listedName -ceq 'Jaro') 'Expected Jaro in Installed Apps'
 Assert-TestLibrary $recording $audioHash $modelHash
 Assert-Check (((Read-UserPath) -split ';') -contains $bin) 'Setup did not add Jaro to the user PATH'
 
 $stage = New-UpdateStage
-$candidate = if ($Version -eq '0.0.0') { '0.0.1' } else { '0.0.0' }
 $digest = 'a' * 64
 [IO.File]::WriteAllText((Join-Path $stage 'installer.exe'), 'Discard this test payload')
 [IO.File]::WriteAllText((Join-Path $stage 'restart.json'), '{"test":true}')
-$record = @($Version, $candidate, $digest, $stage, '') -join [char]10
+$record = @($rollbackVersion, $Version, $digest, $stage, '') -join [char]10
 [IO.File]::WriteAllText($trial, $record, [Text.UTF8Encoding]::new($false))
 $previousLibrary = $env:RUMBLE_DATA_DIR
 try {
@@ -448,6 +452,7 @@ try {
     } finally { $held.Dispose() }
     $null = & $cli sessions list --json
     Assert-Check ($LASTEXITCODE -eq 0) 'The installed CLI could not recover an interrupted update'
+    Assert-Installed $rollbackVersion
 
     $null = New-Item -ItemType Directory -Path $stage
     [IO.File]::WriteAllText((Join-Path $stage 'startup.ready'), "ready`n", [Text.Encoding]::ASCII)
@@ -474,6 +479,7 @@ Assert-Check (-not (Test-Path -LiteralPath $updateLock)) 'A refused uninstall le
 
 Assert-Check ((Invoke-Setup $uninstaller 'uninstall') -eq 0) 'Uninstall failed'
 Assert-Check (-not (Test-Path -LiteralPath $app)) 'Uninstall left the application directory behind'
+Assert-Check (-not (Test-Path -LiteralPath $installedAppsEntry)) 'Uninstall left the Installed Apps entry behind'
 Assert-Check ([string](Read-UserPath) -ceq $originalPath) 'Uninstall did not restore the original user PATH'
 Assert-Check ((Invoke-Setup $installerPath 'reinstall') -eq 0) 'Reinstall failed'
 Assert-Installed $Version
