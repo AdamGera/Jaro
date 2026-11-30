@@ -913,7 +913,7 @@ async def lifespan(app: FastAPI):
                                                     onboarding=lambda: run_linux_onboarding_command(state),
                                                     update_check=lambda: run_linux_update_check(state),
                                                     login=lambda enabled: run_linux_login_command(state, enabled),
-                                                    quit_workspace=lambda: run_linux_quit_command(state),
+                                                    quit_workspace=lambda force: run_linux_quit_command(state, force=force),
                                                     window_command=lambda payload: run_linux_window_command(state, payload),
                                                     settings_command=lambda payload: run_linux_settings_command(state, payload))
                     if dictation and dictation.platform == "wayland":
@@ -1275,7 +1275,7 @@ async def connect_browser(key: UUID, request: Request):
                 onboarding_changed = onboarding.changed if onboarding else None
                 window_changed = getattr(state, "portable_window_changed", None) if desktop else None
                 if desktop and (pending := state.leases.quit_request):
-                    token, owner, _ = pending
+                    token, owner, _, _ = pending
                     if owner == connection and token != sent_quit:
                         sent_quit = token
                         yield f"event: quit\ndata: {json.dumps({'token': token})}\n\n"
@@ -1363,12 +1363,18 @@ async def quit_app(request: Request):
     return Response(status_code=202, background=BackgroundTask(shutdown))
 
 
-def check_portable_quit(state, client=None):
+def check_portable_quit(state, client=None, *, force=False):
     updater = getattr(state, "portable_updater", None)
     if updater and updater.status().get("restartInProgress"):
         raise HTTPException(409, "Jaro is already preparing to restart.")
-    require_update_idle(state, client, allow_browser=True, desktop=True, action="quitting")
-    if portable_work_in_progress(state):
+    allowed_jobs = set()
+    if force:
+        allowed_jobs.update(getattr(state, "recording_finalizations", ()))
+        capture = state.portable_recording
+        if getattr(capture, "recording_claim", None) and (preview := getattr(capture, "preview_task", None)):
+            allowed_jobs.add(preview)
+    require_update_idle(state, client, allow_browser=True, desktop=True, action="quitting", allowed_jobs=allowed_jobs)
+    if portable_work_in_progress(state, allow_staged_captures=force):
         raise HTTPException(409, "Finish the current recording or local work before quitting Jaro.")
     shutdown = getattr(state, "request_shutdown", None)
     if shutdown is None:
@@ -1376,13 +1382,13 @@ def check_portable_quit(state, client=None):
     return shutdown
 
 
-async def request_portable_quit(state):
+async def request_portable_quit(state, *, force=False):
     if not getattr(state, "portable_workspace", False):
         raise HTTPException(404, "Open Jaro’s desktop app to use this command.")
     leases = state.leases
     if leases.quit_request:
         raise HTTPException(409, "Jaro is already preparing to quit.")
-    shutdown = check_portable_quit(state)
+    shutdown = check_portable_quit(state, force=force)
     if not leases.desktop_streams:
         if (directory := os.environ.get("JARO_DESKTOP_TRAY")) and (Path(directory) / "window-pid").is_file():
             raise HTTPException(409, "Wait for Jaro’s desktop workspace to finish opening before quitting.")
@@ -1390,7 +1396,7 @@ async def request_portable_quit(state):
         shutdown()
     else:
         reply = asyncio.get_running_loop().create_future()
-        leases.request_quit((token_hex(12), next(iter(leases.desktop_streams)), reply))
+        leases.request_quit((token_hex(12), next(iter(leases.desktop_streams)), reply, force))
         try:
             failure = await asyncio.wait_for(reply, 8)
             if failure:
@@ -1418,7 +1424,7 @@ async def portable_quit_response(request: Request, result: PortableQuitReply):
     pending = state.leases.quit_request
     if pending is None:
         raise HTTPException(409, "This quit request is no longer active.")
-    token, owner, reply = pending
+    token, owner, reply, force = pending
     if (result.token != token or str(result.client) != owner[0]
             or reply.done() or owner not in state.leases.desktop_streams):
         raise HTTPException(409, "This quit request is no longer active.")
@@ -1426,7 +1432,7 @@ async def portable_quit_response(request: Request, result: PortableQuitReply):
         reply.set_result("Jaro could not save the workspace drafts. Try again.")
         return Response(status_code=204)
     try:
-        shutdown = check_portable_quit(state, str(result.client))
+        shutdown = check_portable_quit(state, str(result.client), force=force)
     except HTTPException as error:
         reply.set_result(str(error.detail))
         raise
@@ -1436,15 +1442,15 @@ async def portable_quit_response(request: Request, result: PortableQuitReply):
 
 
 @app.post(windows_dictation_commands.QUIT_COMMAND_ROUTE)
-async def windows_quit_command(request: Request):
-    return await request_portable_quit(windows_desktop_command_state(request))
+async def windows_quit_command(request: Request, force: Annotated[StrictBool, Body(embed=True)] = False):
+    return await request_portable_quit(windows_desktop_command_state(request), force=force)
 
 
-async def run_linux_quit_command(state):
+async def run_linux_quit_command(state, *, force=False):
     from portable_capture import CaptureError
 
     try:
-        return await request_portable_quit(state)
+        return await request_portable_quit(state, force=force)
     except HTTPException as error:
         raise CaptureError(error.detail) from error
 
@@ -3754,6 +3760,12 @@ async def accept_audio(state, source, name, mime, languages, recording, diarizat
         state, key, source, options, duration,
         progress_only=progress_only, emit=emit,
     ))
+    if recording and stage_id is not None:
+        # The session and its pending finalization are already committed in SQLite.
+        if not hasattr(state, "recording_finalizations"):
+            state.recording_finalizations = set()
+        state.recording_finalizations.add(job)
+        job.add_done_callback(state.recording_finalizations.discard)
     job.add_done_callback(lambda _: queue.put_nowait(None))
 
     if stage_id is not None or imported_meeting:
@@ -5767,7 +5779,7 @@ async def quiesce_update(request: Request, client: UUID):
     return Response(status_code=202, background=BackgroundTask(shutdown))
 
 
-def require_update_idle(state, client, *, allow_browser=False, desktop=False, action="restarting"):
+def require_update_idle(state, client, *, allow_browser=False, desktop=False, action="restarting", allowed_jobs=()):
     now = time.monotonic()
     streams = state.leases.streams
     owned = set()
@@ -5779,14 +5791,19 @@ def require_update_idle(state, client, *, allow_browser=False, desktop=False, ac
     other_stream = len(owned) > 1 or bool(streams - owned)
     if other_stream or any(key != client and expiry > now for key, expiry in state.leases.deadlines.items()):
         raise HTTPException(409, f"Close other Jaro windows or browser tabs before {action}.")
-    if engine_work_in_progress(state):
+    if engine_work_in_progress(state, allowed_jobs=allowed_jobs):
         raise HTTPException(409, "Wait for the local engine to finish its current work.")
 
 
-def engine_work_in_progress(state):
-    return bool(state.draining or state.jobs or state.submitting or getattr(state, "screenshot_pending", False)
-                or state.insights.active_job or state.insights.chat_count
-                or state.insights.model.audio_users or state.status == "loading" or getattr(state, "sdk_pending", 0))
+def engine_work_in_progress(state, *, allowed_jobs=()):
+    if (state.draining or any(job not in allowed_jobs for job in (state.jobs or ()))
+            or state.submitting or getattr(state, "screenshot_pending", False)
+            or state.insights.active_job or state.insights.chat_count
+            or state.status == "loading" or getattr(state, "sdk_pending", 0)):
+        return True
+    model = state.insights.model
+    audio_jobs = getattr(model, "audio_jobs", {})
+    return model.audio_users > sum(audio_jobs.get(job, 0) for job in allowed_jobs)
 
 
 def workspace_updater(state):
@@ -5884,19 +5901,34 @@ def require_portable_update_idle(state, client, *, desktop=False):
         raise HTTPException(409, "Finish the current recording, dictation, or model setup before restarting.")
 
 
-def portable_work_in_progress(state):
+def portable_work_in_progress(state, *, allow_staged_captures=False):
     recording_lock = getattr(state, "portable_recording_lock", None)
     dictation = getattr(state, "portable_dictation", None)
     cleanup = getattr(state, "stupase_cleanup", None)
+    recording = state.portable_recording
     screencast = state.portable_screencast
+    sdk = getattr(state, "portable_sdk_capture", None)
+    dictating = getattr(dictation, "busy", False)
+    sdk_busy = getattr(sdk, "busy", False)
     if getattr(screencast, "phase", None) == "cancelled" and not screencast.saving:
         # A dismissed portal can leave a status for the CLI after all capture work ends.
         if screencast.task is None or screencast.task.done():
             screencast = None
-    return bool(state.portable_recording or screencast
+    if allow_staged_captures:
+        # The shutdown handlers close these recorders. Saved audio and its
+        # draft metadata remain available after the process exits.
+        if getattr(recording, "recording_claim", None):
+            recording = None
+        if screencast and not screencast.saving:
+            screencast = None
+        # Keep already accepted dictation output and SDK finalization guarded.
+        if dictating and dictation.phase == "recording" and not dictation.jobs and not dictation.canceling:
+            dictating = False
+        if sdk_busy and sdk.active is not None and not sdk.ending:
+            sdk_busy = False
+    return bool(recording or screencast
                 or getattr(state, "portable_meeting_starting", None) or getattr(state, "portable_meeting_stopping", None)
-                or getattr(dictation, "busy", False)
-                or getattr(getattr(state, "portable_sdk_capture", None), "busy", False)
+                or dictating or sdk_busy
                 or getattr(dictation, "authorizing", False)
                 or getattr(dictation, "paste_authorizing", False)
                 or getattr(cleanup, "downloading", None)

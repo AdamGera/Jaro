@@ -332,6 +332,8 @@ With Jaro running, use `jardctl history clear --yes` to delete every retained di
 
 On macOS, Windows, and Linux, use `jardctl window show [pane]` to open the workspace for a running Jaro instance. The default pane is General Settings. You can also choose `home`, `dictation`, `history`, `output`, `meetings`, `meeting-library`, or `annotate`. While the active session is busy, Jaro opens the requested pane when it can navigate. `jardctl window hide` hides the workspace and keeps the app and any active capture running.
 
+On Windows and Linux, `jardctl quit --force` and `jardctl restart --force` save workspace drafts and stop active captures. Jaro recovers Session and Meeting audio and resumes pending recording transcripts after launch. Captured screen video remains available through **Recover** on Home. An unfinished dictation is discarded. Close other Jaro windows and wait for any dictation already being delivered or other pending work before using these commands. **Restart to Update** still waits for active recordings and background work to finish.
+
 ## Change Windows and Linux dictation settings with jardctl
 
 Use `jardctl settings list` to see which settings and values your running desktop supports. `settings get dictation.` reads all listed values, and `settings set dictation.sound off` changes one. Use `settings apply FILE` or `settings apply -` to apply a JSON object as one batch. With Jaro closed, `settings apply` saves the settings for the next launch.

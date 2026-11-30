@@ -400,14 +400,12 @@ def start_portable_desktop(root, *, hidden=False, launcher=None):
 
 
 def quit_portable_desktop(root, *, force=False):
-    if force:
-        raise RuntimeError("Finish and save active recordings in Jaro before quitting on Windows or Linux.")
     health = portable_engine_health(root, require_desktop=True)
     if not health:
         return {"status": "stopped", "changed": False}
     if health["status"] == "stopping":
         return {"status": "quitting", "changed": False}
-    return {**_portable_commands().dispatch_quit(root), "changed": True}
+    return {**_portable_commands().dispatch_quit(root, force=force), "changed": True}
 
 
 def restart_portable_desktop(root, *, force=False):
@@ -729,7 +727,7 @@ def build_parser():
     quit_app = actions.add_parser("quit", parents=[json_parent], help="Close the running desktop app.")
     restart = actions.add_parser("restart", parents=[json_parent], help="Restart Jaro, or open it if it is closed.")
     for command in (quit_app, restart):
-        command.add_argument("--force", action="store_true", help="Stop active captures and finish saving before closing (macOS).")
+        command.add_argument("--force", action="store_true", help="Stop active captures and preserve recoverable work before closing.")
 
     window = actions.add_parser("window", help="Show or hide the running app's workspace.")
     window_actions = window.add_subparsers(dest="action", required=True)

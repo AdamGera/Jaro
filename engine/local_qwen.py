@@ -12,7 +12,7 @@ import tarfile
 import tempfile
 import time
 from contextlib import asynccontextmanager
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from pathlib import Path
 
 import httpx
@@ -154,12 +154,15 @@ class LocalQwen:
         self.last_timings = {}
         self.token_counts = OrderedDict()
         self.audio_users = 0
+        self.audio_jobs = Counter()
         self.available = asyncio.Event()
         self.available.set()
 
     @asynccontextmanager
     async def audio_priority(self, *, release_idle=False):
+        job = asyncio.current_task()
         self.audio_users += 1
+        self.audio_jobs[job] += 1
         self.available.clear()
         try:
             if release_idle and self.process and not self.lock.locked():
@@ -170,6 +173,9 @@ class LocalQwen:
             yield
         finally:
             self.audio_users -= 1
+            self.audio_jobs[job] -= 1
+            if not self.audio_jobs[job]:
+                del self.audio_jobs[job]
             if not self.audio_users:
                 if not WINDOWS and self.process and self.process.returncode is None:
                     self.process.send_signal(signal.SIGCONT)

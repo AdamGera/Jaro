@@ -105,8 +105,8 @@ def dispatch_login(root, enabled=None):
     return request_command(root, LOGIN_COMMAND_ROUTE, {"enabled": enabled}, timeout=5)
 
 
-def dispatch_quit(root):
-    return request_command(root, QUIT_COMMAND_ROUTE, {}, timeout=12)
+def dispatch_quit(root, *, force=False):
+    return request_command(root, QUIT_COMMAND_ROUTE, {"force": True} if force else {}, timeout=12)
 
 
 def dispatch_window(root, action, pane=None):

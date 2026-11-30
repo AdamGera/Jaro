@@ -82,8 +82,8 @@ async def listen(root, perform, *, trash_meeting=None, meeting_command=None, ann
                     result = await update_check()
                 elif action in LOGIN_ACTIONS and login is not None:
                     result = await login(LOGIN_ACTIONS[action])
-                elif action == "quit" and quit_workspace is not None:
-                    result = await quit_workspace()
+                elif action in ("quit", "quit-force") and quit_workspace is not None:
+                    result = await quit_workspace(action == "quit-force")
                 elif action.startswith(WINDOW_COMMAND) and window_command is not None:
                     result = await window_command(json.loads(action.removeprefix(WINDOW_COMMAND)))
                 elif action.startswith(SETTINGS_COMMAND) and settings_command is not None:
@@ -162,8 +162,9 @@ def dispatch_login(root, enabled=None):
     return request_command(root, action, timeout=5, limit=2048, purpose="access Launch at Login")
 
 
-def dispatch_quit(root):
-    return request_command(root, "quit", timeout=12, limit=2048, purpose="quit")
+def dispatch_quit(root, *, force=False):
+    action = "quit-force" if force else "quit"
+    return request_command(root, action, timeout=12, limit=2048, purpose="quit")
 
 
 def dispatch_window(root, action, pane=None):

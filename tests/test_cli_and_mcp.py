@@ -470,6 +470,14 @@ class CliAndMcpTests(unittest.TestCase):
                 jardctl.main()
             self.assertEqual(json.loads(output.getvalue()), {"status": "running", "changed": True})
 
+    def test_portable_force_quit_uses_the_owned_desktop_command(self):
+        with (patch.object(jardctl, "portable_engine_health", return_value={"status": "ready"}),
+              patch.object(jardctl, "_portable_commands") as transport):
+            transport.return_value.dispatch_quit.return_value = {"status": "quitting"}
+            result = jardctl.quit_portable_desktop(self.library_root, force=True)
+            transport.return_value.dispatch_quit.assert_called_once_with(self.library_root, force=True)
+            self.assertEqual(result, {"status": "quitting", "changed": True})
+
     def test_portable_agent_setup_endpoint(self):
         from types import SimpleNamespace
         from fastapi import HTTPException

@@ -111,6 +111,73 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                     await stream.aclose()
                 state.request_shutdown.assert_called_once_with()
 
+    async def test_forced_portable_quit_accepts_recoverable_captures_after_owner_flush(self):
+        origin = "http://127.0.0.1:43721"
+        app = FastAPI()
+        record = {"port": 43721, "token": "a" * 64}
+        configure_workspace(app, record, origin)
+        response_route = "/api/portable/workspace/quit-response"
+        app.post(QUIT_COMMAND_ROUTE)(windows_quit_command)
+        app.post(response_route)(portable_quit_response)
+        state = app.state
+        state.windows_dictation_control = {"token": "b" * 64}
+        preview, finalization, other_work = object(), object(), object()
+        state.portable_recording = SimpleNamespace(recording_claim=object(), preview_task=preview)
+        state.portable_screencast = state.portable_dictation = None
+        state.jobs = {preview, finalization}
+        state.recording_finalizations = {finalization}
+        state.model_setup = state.submitting = None
+        state.draining = False
+        state.status = "ready"
+        model = SimpleNamespace(audio_users=2, audio_jobs={preview: 1, finalization: 1})
+        state.insights = SimpleNamespace(active_job=False, chat_count=0, model=model)
+        state.leases = ClientLeases()
+        state.request_shutdown = Mock()
+        owner = uuid4()
+        headers = {"Origin": origin}
+        authorized = {**headers, "Authorization": "Bearer " + "b" * 64}
+        request = SimpleNamespace(app=app, state=SimpleNamespace(portable_desktop=True), headers=headers)
+        transport = httpx.ASGITransport(app=app)
+
+        with patch("server.URL", origin):
+            async with (httpx.AsyncClient(transport=transport, base_url=origin) as cli,
+                        httpx.AsyncClient(transport=transport, base_url=origin) as window):
+                async def quit_app(force):
+                    return await cli.post(QUIT_COMMAND_ROUTE, headers=authorized, json={"force": force})
+
+                self.assertEqual((await quit_app(False)).status_code, 409)
+                self.assertEqual((await quit_app(1)).status_code, 422)
+                state.jobs.add(other_work)
+                self.assertEqual((await quit_app(True)).status_code, 409)
+                state.jobs.remove(other_work)
+                model.audio_users += 1
+                self.assertEqual((await quit_app(True)).status_code, 409)
+                model.audio_users -= 1
+                with state.leases.browser_connection(str(uuid4())):
+                    self.assertEqual((await quit_app(True)).status_code, 409)
+                state.portable_dictation = SimpleNamespace(busy=True, phase="recording", jobs=[object()], canceling=False)
+                self.assertEqual((await quit_app(True)).status_code, 409)
+                state.portable_dictation.jobs.clear()
+                await window.post(BOOTSTRAP, headers={**headers, "X-Jaro-Workspace-Key": record["workspaceDesktopKey"]})
+                stream = (await connect_browser(owner, request)).body_iterator
+                self.assertIn("Jaro connected", await anext(stream))
+                try:
+                    for saved in (False, True):
+                        command = asyncio.create_task(quit_app(True))
+                        event = await asyncio.wait_for(anext(stream), 2)
+                        self.assertTrue(event.startswith("event: quit\n"))
+                        token = json.loads(event.splitlines()[1].removeprefix("data: "))["token"]
+                        state.request_shutdown.assert_not_called()
+                        result = await window.post(response_route, headers=headers,
+                                                   json={"token": token, "client": str(owner), "saved": saved})
+                        self.assertEqual(result.status_code, 204)
+                        finished = await asyncio.wait_for(command, 2)
+                        self.assertEqual(finished.status_code, 200 if saved else 409)
+                        self.assertIs(state.draining, saved)
+                finally:
+                    await stream.aclose()
+                state.request_shutdown.assert_called_once_with()
+
     async def test_windows_cli_wakes_the_update_watcher_without_queueing_a_second_check(self):
         origin = "http://127.0.0.1:43721"
         app = FastAPI()
