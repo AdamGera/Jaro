@@ -21,7 +21,7 @@ python3 desktop/portable/linux/package.py \
 
 Install the package with `sudo apt install ./package.deb`. Pick the file ending in `_amd64.deb` or `_arm64.deb` to match `dpkg --print-architecture`. Ubuntu packages also include `_ubuntu24.04` in the filename. Launch Jaro from the desktop menu or run `jaro` to open guided setup. It prepares local models, helps enable the shortcut and Wayland paste access, and lets you try dictation. If you already have the pinned assets in a local cache, use `jardctl model install --all --from /path/to/model-cache` to verify and copy them offline.
 
-Choose **Pause download** in setup to stop the transfer and keep the files already downloaded. **Resume download** continues from those files and verifies the complete model set before activating it.
+Choose **Pause download** in setup to stop the transfer and keep the files already downloaded. **Resume download** remains available when you reopen Jaro. If the server cannot resume one file, Jaro downloads that file again and verifies the complete model set before activating it.
 
 ### Fedora RPM builds
 

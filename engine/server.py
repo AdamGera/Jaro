@@ -508,6 +508,9 @@ async def start_workspace_speech(app):
         state.model_setup = {"phase": "unavailable"}
     else:
         state.model_setup = {"phase": "load-error" if installed["ready"] else "needed", "total": installed["bytes"]}
+        completed = installed.get("completed")
+        if not installed["ready"] and type(completed) is int and 0 < completed <= installed["bytes"]:
+            state.model_setup.update(phase="paused", completed=completed)
     if speech_ready:
         state.model_setup["additional"] = True
 

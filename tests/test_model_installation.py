@@ -1,5 +1,6 @@
 from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 from io import BytesIO, StringIO
 import json
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from threading import Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -74,6 +76,78 @@ class ModelInstallationTests(unittest.TestCase):
         inode = (self.install_dir / "ctc/weights.partial").stat().st_ino
         self.assertTrue(model_installation.install_model()["ready"])
         self.assertEqual((self.install_dir / "ctc/weights").stat().st_ino, inode)
+
+    def test_resume_restarts_a_file_when_the_server_does_not_accept_its_range(self):
+        command = "curl" if sys.platform != "darwin" else "/usr/bin/curl"
+        if shutil.which(command) is None:
+            self.skipTest("requires curl")
+        spec = importlib.util.spec_from_file_location("model_setup_fixture", self.installer)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        data = b"verified model bytes"
+        requests = []
+        refusal = 200
+
+        class Download(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requested = self.headers.get("Range")
+                requests.append(requested)
+                status = refusal if requested else 200
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data) if status == 200 else 0))
+                self.end_headers()
+                if status == 200:
+                    self.wfile.write(data)
+
+            def log_message(self, *_):
+                pass
+
+        with (patch.dict(os.environ, {"NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}),
+              ThreadingHTTPServer(("127.0.0.1", 0), Download) as server):
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                item = {"file": "weights", "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                        "url": f"http://127.0.0.1:{server.server_port}/weights"}
+                partial = self.work / "weights.partial"
+                for refusal in (200, 416):
+                    with self.subTest(refusal=refusal):
+                        partial.write_bytes(data[:5])
+                        requests.clear()
+                        installer.fetch(item, partial, lambda _: None)
+                        self.assertTrue(installer.valid(partial, item))
+                        self.assertIsNone(requests[-1])
+                        self.assertTrue(all(value == "bytes=5-" for value in requests[:-1]))
+                        self.assertGreaterEqual(len(requests), 2)
+                refusal = 404
+                partial.write_bytes(data[:5])
+                requests.clear()
+                with self.assertRaisesRegex(RuntimeError, "Download failed"):
+                    installer.fetch(item, partial, lambda _: None)
+                self.assertEqual(partial.read_bytes(), data[:5])
+                self.assertTrue(all(value == "bytes=5-" for value in requests))
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_portable_status_reports_only_partials_for_current_model_files(self):
+        spec = importlib.util.spec_from_file_location("model_setup_fixture", self.installer)
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        root = self.install_dir
+        (root / "ctc").mkdir(parents=True)
+        shutil.copyfile(self.source / "LICENSE", root / "LICENSE")
+        (root / "unused.partial").write_bytes(b"old model")
+        partial = root / "ctc/weights.partial"
+        with patch.dict(os.environ, {"JARD_MODEL_DIR": str(root)}):
+            partial.write_bytes(b"too large" * 100)
+            self.assertNotIn("completed", installer.status(portable=True))
+            partial.write_bytes(b"prefix")
+            self.assertEqual(installer.status(portable=True)["completed"], len(b"fixture licenseprefix"))
+            # Repair keeps the old destination in place until a replacement verifies.
+            (root / "ctc/weights").write_bytes(b"x" * len(b"fixture alignment"))
+            self.assertEqual(installer.status(portable=True)["completed"], len(b"fixture licenseprefix"))
+            self.assertNotIn("completed", installer.status(speech_only=True))
 
     def test_wrong_hash_does_not_publish_ready(self):
         (self.source / "ctc/weights").write_bytes(b"x" * len(b"fixture alignment"))

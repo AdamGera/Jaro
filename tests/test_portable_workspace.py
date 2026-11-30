@@ -3435,10 +3435,19 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             await start_workspace_speech(app)
             self.assertEqual(app.state.model_setup, {"phase": "needed", "total": 4100, "additional": True})
 
+            installed.return_value = {"ready": False, "bytes": 4100, "completed": 1000}
+            await start_workspace_speech(app)
+            self.assertEqual(app.state.model_setup,
+                             {"phase": "paused", "total": 4100, "completed": 1000, "additional": True})
+
             status = "error"
             installed.return_value = {"ready": False, "bytes": 4100}
             await start_workspace_speech(app)
             self.assertEqual(app.state.model_setup, {"phase": "needed", "total": 4100})
+
+            installed.return_value["completed"] = 1300
+            await start_workspace_speech(app)
+            self.assertEqual(app.state.model_setup, {"phase": "paused", "total": 4100, "completed": 1300})
 
             installed.return_value = {"ready": True, "bytes": 4100}
             await start_workspace_speech(app)

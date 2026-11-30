@@ -49,7 +49,7 @@ export function PortableModelSetup({ setup, onStarted, inTour = false }: { setup
       <p role="status">{pausing ? t("Pausing model download…") : t(progressLabel, { percent: String(percent) })}</p>
       <Progress value={percent} aria-label={t(repair ? "Model repair" : "Model download")} />
     </div>}
-    {phase === "paused" && <p role="status">{t("Model download paused. You can resume from where it stopped.")}</p>}
+    {phase === "paused" && <p role="status">{t("Download progress saved. Resume when you’re ready.")}</p>}
     {phase === "starting" && <p role="status">{t("Starting local models…")}</p>}
     {phase === "download-error" && <p role="alert">{t(repair ? "Repair stopped. Check your connection and available disk space, then resume."
       : "The download stopped. Check your connection and available disk space, then resume.")}</p>}

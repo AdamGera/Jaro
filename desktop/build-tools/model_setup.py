@@ -1,7 +1,7 @@
 """Install one verified offline model set and report machine-readable progress to the app."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import errno
 from filecmp import cmp
 import hashlib
@@ -158,6 +158,10 @@ def installed_size_matches(root, item):
         return False
 
 
+def partial_path(destination):
+    return destination.with_suffix(destination.suffix + ".partial")
+
+
 def status(speech_only=False, portable=False):
     root = model_directory(speech_only, portable)
     files = SPEECH_FILES if speech_only else FILES
@@ -174,7 +178,22 @@ def status(speech_only=False, portable=False):
     if portable:
         ready = ready and runtime_ready(runtime_directory(root))
     total = SPEECH_TOTAL if speech_only else TOTAL + (runtime_archive()["size"] if portable else 0)
-    return {"ready": ready, "bytes": total, "directory": str(root)}
+    result = {"ready": ready, "bytes": total, "directory": str(root)}
+    if portable and not ready:
+        completed = 0
+        resumable = False
+        for item in (*files, runtime_archive()):
+            partial = partial_path(root / item["file"])
+            with suppress(OSError):
+                if partial.is_file() and 0 < (size := partial.stat().st_size) <= item["size"]:
+                    completed += size
+                    resumable = True
+                    continue
+            if installed_size_matches(root, item):
+                completed += item["size"]
+        if resumable:
+            result["completed"] = completed
+    return result
 
 
 def emit(**data):
@@ -199,12 +218,30 @@ def check_pause(pause):
 
 def fetch(item, partial, report, *, pause=None):
     # curl uses macOS trust settings and can resume multi-gigabyte model assets.
-    if partial.exists() and partial.stat().st_size >= item["size"]:
+    check_pause(pause)
+    offset = 0
+    with suppress(FileNotFoundError):
+        offset = partial.stat().st_size
+    if offset >= item["size"]:
         partial.unlink()
+        offset = 0
+    code, http_status = transfer(item, partial, report, pause)
+    if offset and http_status in (b"200", b"416"):
+        # A server that ignores or refuses the range needs a fresh transfer.
+        check_pause(pause)
+        partial.unlink(missing_ok=True)
+        report(0)
+        code, _ = transfer(item, partial, report, pause)
+    if code:
+        raise RuntimeError(f"Download failed for {item['file']}. Retry to resume.")
+
+
+def transfer(item, partial, report, pause):
     curl = "/usr/bin/curl" if sys.platform == "darwin" else "curl"
     with subprocess.Popen([curl, "--fail", "--location", "--silent", "--show-error",
                            "--retry", "3", "--retry-all-errors", "--continue-at", "-", "--output",
-                           str(partial), item["url"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           str(partial), "--write-out", "%{http_code}", item["url"]],
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0) as child:
         try:
             while child.poll() is None:
@@ -216,8 +253,7 @@ def fetch(item, partial, report, *, pause=None):
                 else:
                     pause.wait(0.25)
             check_pause(pause)
-            if child.returncode:
-                raise RuntimeError(f"Download failed for {item['file']}. Retry to resume.")
+            return child.returncode, child.stdout.read()
         finally:
             if child.poll() is None:
                 child.terminate()
@@ -275,7 +311,7 @@ def install(source, speech_only=False, portable=False, *, repair=False, pause=No
             name = item["file"]
             destination = root / name
             destination.parent.mkdir(exist_ok=True, parents=True)
-            partial = destination.with_suffix(destination.suffix + ".partial")
+            partial = partial_path(destination)
 
             def progress(size):
                 emit(event="progress", file=name, completed=completed + size, total=total)
