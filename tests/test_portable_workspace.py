@@ -22,7 +22,7 @@ from fastapi import FastAPI, HTTPException
 
 from portable_workspace import BOOTSTRAP, configure_workspace
 from server import begin_screencast, discard_screencast, portable_screenshot, screencast_microphones, screencast_status, screenshot_targets
-from server import append_screencast_ink, screencast_pen, screencast_preview, screencast_targets, set_screencast_region, start_model_setup, start_workspace_speech
+from server import append_screencast_ink, pause_model_setup, screencast_pen, screencast_preview, screencast_targets, set_screencast_region, start_model_setup, start_workspace_speech
 from linux_capture import LinuxRecording, capture_args, default_computer_audio, default_microphone, microphone_inputs
 from portable_dictation import OutputContext
 from portable_capture import CaptureError, PortableRecording, SAMPLE_RATE, draft_frames, draft_tracks, private_wav, release_cutoff, split_audio
@@ -3316,6 +3316,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         origin = "http://127.0.0.1:43721"
         app = FastAPI()
         app.add_api_route("/api/portable/models", start_model_setup, methods=["POST"], status_code=202)
+        app.add_api_route("/api/portable/models", pause_model_setup, methods=["DELETE"], status_code=202)
         app.state.jobs = set()
         app.state.draining = False
         app.state.model_setup = {"phase": "needed", "total": 100}
@@ -3324,14 +3325,14 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         installing = asyncio.Event()
         finish = asyncio.Event()
 
-        async def install(report, *, repair):
+        async def install(report, *, repair, pause):
             self.assertFalse(repair)
             report(25, 100)
             installing.set()
             await finish.wait()
             raise RuntimeError("Interrupted download.")
 
-        async def resume(report, *, repair):
+        async def resume(report, *, repair, pause):
             report(100, 100)
 
         async def load(owner):
@@ -3347,6 +3348,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await webview.post(endpoint, headers=headers)).status_code, 403)
                 await webview.post(BOOTSTRAP, headers={**headers, "X-Jaro-Workspace-Key": record["workspaceKey"]})
                 self.assertEqual((await webview.post(endpoint, headers=headers)).status_code, 403)
+                self.assertEqual((await webview.delete(endpoint, headers=headers)).status_code, 403)
                 download.assert_not_awaited()
                 await webview.post(BOOTSTRAP, headers={**headers, "X-Jaro-Workspace-Key": record["workspaceDesktopKey"]})
                 self.assertEqual((await webview.post(endpoint)).status_code, 403)
@@ -3382,6 +3384,37 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(download.await_args.kwargs["repair"])
                 self.assertIsNone(app.state.model_setup)
                 self.assertEqual(download.await_count, 4)
+
+                installing.clear()
+                finish.clear()
+
+                async def pause_repair(report, *, repair, pause):
+                    self.assertTrue(repair)
+                    report(40, 100)
+                    installing.set()
+                    await pause.wait()
+                    await finish.wait()
+
+                download.side_effect = pause_repair
+                app.state.model_setup = {"phase": "load-error", "total": 100}
+                await webview.post(endpoint, headers=headers)
+                await asyncio.wait_for(installing.wait(), 1)
+                self.assertEqual((await webview.delete(endpoint)).status_code, 403)
+                stopping = (await webview.delete(endpoint, headers=headers)).raise_for_status().json()["modelSetup"]
+                self.assertEqual(stopping["phase"], "downloading")
+                self.assertTrue(stopping["pausing"])
+                await webview.post(endpoint, headers=headers)
+                self.assertEqual(download.await_count, 5)
+                self.assertEqual(len(app.state.jobs), 1)
+                finish.set()
+                await asyncio.gather(*app.state.jobs)
+                self.assertEqual(app.state.model_setup, {"phase": "paused", "completed": 40, "total": 100, "repair": True})
+                download.side_effect = resume
+                await webview.post(endpoint, headers=headers)
+                await asyncio.gather(*app.state.jobs)
+                self.assertTrue(download.await_args.kwargs["repair"])
+                self.assertEqual(download.await_count, 6)
+                self.assertIsNone(app.state.model_setup)
 
     async def test_model_setup_distinguishes_missing_models_from_failed_startup(self):
         app = FastAPI()

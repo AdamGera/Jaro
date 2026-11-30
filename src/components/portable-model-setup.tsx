@@ -6,37 +6,39 @@ import { Button } from "./ui/button"
 import { Progress } from "./ui/progress"
 
 export type ModelSetup = {
-  phase: "checking" | "needed" | "downloading" | "download-error" | "starting" | "load-error" | "unavailable"
+  phase: "checking" | "needed" | "downloading" | "paused" | "download-error" | "starting" | "load-error" | "unavailable"
   total?: number
   completed?: number
   additional?: boolean
   repair?: boolean
+  pausing?: boolean
 }
 
 export function PortableModelSetup({ setup, onStarted, inTour = false }: { setup: ModelSetup; onStarted: () => void; inTour?: boolean }) {
   const { t, locale } = useInterfaceLanguage()
   const heading = useId()
   const [requestPending, setRequestPending] = useState(false)
-  const [requestFailed, setRequestFailed] = useState(false)
-  const { phase, total, completed = 0, additional, repair } = setup
+  const [requestFailed, setRequestFailed] = useState<"POST" | "DELETE">()
+  const { phase, total, completed = 0, additional, repair, pausing } = setup
   const desktop = document.documentElement.hasAttribute("data-jaro-desktop-client")
   const percent = total ? Math.floor(completed / total * 100) : 0
   const size = total ? new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(total / 1_000_000_000) : ""
-  const action = phase === "needed" ? "Download models"
-    : phase === "download-error" ? (repair ? "Resume repair" : "Resume download")
+  const action = phase === "downloading" && !pausing ? "Pause download"
+    : phase === "needed" ? "Download models"
+    : phase === "download-error" || phase === "paused" ? (repair ? "Resume repair" : "Resume download")
     : phase === "load-error" ? "Repair models" : null
   const progressLabel = repair ? "Checking and repairing local models… {percent}%"
     : percent === 100 ? "Verifying the downloaded models…" : "Downloading local models… {percent}%"
 
-  async function start() {
+  async function changeSetup(method: "POST" | "DELETE") {
     setRequestPending(true)
-    setRequestFailed(false)
+    setRequestFailed(undefined)
     try {
-      const response = await fetch("/api/portable/models", { method: "POST" })
+      const response = await fetch("/api/portable/models", { method })
       if (!response.ok) throw new Error()
       onStarted()
     } catch {
-      setRequestFailed(true)
+      setRequestFailed(method)
     } finally {
       setRequestPending(false)
     }
@@ -44,19 +46,21 @@ export function PortableModelSetup({ setup, onStarted, inTour = false }: { setup
 
   const feedback = <>
     {phase === "downloading" && <div className="portable-model-progress">
-      <p role="status">{t(progressLabel, { percent: String(percent) })}</p>
+      <p role="status">{pausing ? t("Pausing model download…") : t(progressLabel, { percent: String(percent) })}</p>
       <Progress value={percent} aria-label={t(repair ? "Model repair" : "Model download")} />
     </div>}
+    {phase === "paused" && <p role="status">{t("Model download paused. You can resume from where it stopped.")}</p>}
     {phase === "starting" && <p role="status">{t("Starting local models…")}</p>}
     {phase === "download-error" && <p role="alert">{t(repair ? "Repair stopped. Check your connection and available disk space, then resume."
       : "The download stopped. Check your connection and available disk space, then resume.")}</p>}
     {phase === "load-error" && <p role="alert">{t("Jaro couldn’t start the installed models. Repair checks the files and replaces damaged copies.")}</p>}
     {phase === "unavailable" && <p role="alert">{t("The model installer is unavailable. Quit Jaro and reopen it to try again.")}</p>}
-    {action && !desktop && <p>{t("Open Jaro to set up local models.")}</p>}
-    {requestFailed && <p role="alert">{t("Couldn’t start setup. Try again.")}</p>}
+    {action && !desktop && phase !== "downloading" && <p>{t("Open Jaro to set up local models.")}</p>}
+    {requestFailed && <p role="alert">{t(requestFailed === "DELETE" ? "Couldn’t pause the download. Try again." : "Couldn’t start setup. Try again.")}</p>}
   </>
   const button = action && desktop && <Button size={additional ? "sm" : "default"}
-    disabled={requestPending} onClick={() => void start()}>{t(action)}</Button>
+    variant={phase === "downloading" ? "outline" : "default"}
+    disabled={requestPending} onClick={() => void changeSetup(phase === "downloading" ? "DELETE" : "POST")}>{t(action)}</Button>
 
   if (additional) return <SettingGroup id="additional-local-models" title={t("Local models")}>
     <SettingRow icon={Download} title={t("Speaker labels, word timing, and writing")} label={false}>

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 import time
 import zipfile
 
@@ -187,20 +188,34 @@ def valid(path, item):
         return hashlib.file_digest(file, "sha256").hexdigest() == item["sha256"]
 
 
-def fetch(item, partial, report):
+class InstallationPaused(Exception):
+    pass
+
+
+def check_pause(pause):
+    if pause is not None and pause.is_set():
+        raise InstallationPaused
+
+
+def fetch(item, partial, report, *, pause=None):
     # curl uses macOS trust settings and can resume multi-gigabyte model assets.
     if partial.exists() and partial.stat().st_size >= item["size"]:
         partial.unlink()
     curl = "/usr/bin/curl" if sys.platform == "darwin" else "curl"
     with subprocess.Popen([curl, "--fail", "--location", "--silent", "--show-error",
                            "--retry", "3", "--retry-all-errors", "--continue-at", "-", "--output",
-                           str(partial), item["url"]], stdout=subprocess.DEVNULL,
+                           str(partial), item["url"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0) as child:
         try:
             while child.poll() is None:
+                check_pause(pause)
                 if partial.exists():
                     report(partial.stat().st_size)
-                time.sleep(0.25)
+                if pause is None:
+                    time.sleep(0.25)
+                else:
+                    pause.wait(0.25)
+            check_pause(pause)
             if child.returncode:
                 raise RuntimeError(f"Download failed for {item['file']}. Retry to resume.")
         finally:
@@ -209,13 +224,14 @@ def fetch(item, partial, report):
 
 
 @contextmanager
-def install_lock(path):
+def install_lock(path, *, pause=None):
     with path.open("a+b") as lock:
         if os.name == "nt":
             import msvcrt
 
             lock.seek(0)
             while True:
+                check_pause(pause)
                 try:
                     msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
                     break
@@ -226,11 +242,20 @@ def install_lock(path):
         else:
             import fcntl
 
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            if pause is None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            else:
+                while True:
+                    check_pause(pause)
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        pause.wait(0.1)
         yield
 
 
-def install(source, speech_only=False, portable=False, *, repair=False):
+def install(source, speech_only=False, portable=False, *, repair=False, pause=None):
     root = model_directory(speech_only, portable)
     files = SPEECH_FILES if speech_only else FILES
     if portable:
@@ -238,13 +263,15 @@ def install(source, speech_only=False, portable=False, *, repair=False):
     total = sum(item["size"] for item in files)
     marker_name = ".speech-complete" if speech_only else ".complete"
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with install_lock(root / ".lock"):
+    with install_lock(root / ".lock", pause=pause):
+        check_pause(pause)
         if not repair and (speech_only or portable) and source is None and (ready := status(speech_only, portable))["ready"]:
             emit(event="ready", **ready)
             return
         (root / marker_name).unlink(missing_ok=True)
         completed = 0
         for item in files:
+            check_pause(pause)
             name = item["file"]
             destination = root / name
             destination.parent.mkdir(exist_ok=True, parents=True)
@@ -259,16 +286,18 @@ def install(source, speech_only=False, portable=False, *, repair=False):
                     if source:
                         with (source / name).open("rb") as original, partial.open("wb") as copy:
                             while chunk := original.read(8 * 1024 * 1024):
+                                check_pause(pause)
                                 copy.write(chunk)
                                 progress(copy.tell())
                     else:
-                        fetch(item, partial, progress)
+                        fetch(item, partial, progress, pause=pause)
                     if not valid(partial, item):
                         partial.unlink(missing_ok=True)
                         raise ValueError(f"File verification failed for {name}. Select the pinned model set or download it.")
                 partial.replace(destination)
             completed += item["size"]
             emit(event="progress", file=name, completed=completed, total=total)
+        check_pause(pause)
         if portable:
             install_runtime(root)
         revision = root / "revision.tmp"
@@ -285,6 +314,12 @@ def stop_installation(_signum, _frame):
     raise SystemExit(1)
 
 
+def pause_on_parent_close(pause):
+    # Read the pipe without holding Python's buffered stdin lock at exit.
+    os.read(sys.stdin.fileno(), 1)
+    pause.set()
+
+
 if __name__ == "__main__":
     if os.name != "nt":
         signal.signal(signal.SIGTERM, stop_installation)
@@ -292,6 +327,7 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=["model-status", "models", "model-path"])
     parser.add_argument("--from", dest="source", type=Path)
     parser.add_argument("--repair", action="store_true", help="Verify and repair files even if setup reports ready.")
+    parser.add_argument("--pause-on-parent-close", action="store_true", help=argparse.SUPPRESS)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--speech-only", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--portable", action="store_true", help=argparse.SUPPRESS)
@@ -305,7 +341,12 @@ if __name__ == "__main__":
         elif args.action == "model-path":
             print(directory())
         else:
-            install(args.source, args.speech_only, args.portable, repair=args.repair)
+            pause = Event() if args.pause_on_parent_close else None
+            if pause is not None:
+                Thread(target=pause_on_parent_close, args=(pause,), daemon=True).start()
+            install(args.source, args.speech_only, args.portable, repair=args.repair, pause=pause)
+    except InstallationPaused:
+        emit(event="paused")
     except (OSError, ValueError, RuntimeError, tarfile.TarError, zipfile.BadZipFile) as error:
         emit(event="error", message=str(error))
         sys.exit(1)

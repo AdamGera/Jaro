@@ -24,6 +24,8 @@ Run Inno Setup 7.1.1's `ISCC.exe` with the staged `setup.iss` path to produce th
 
 Keep **Open Jaro** selected when finishing Setup, or open Jaro from Start to begin guided setup. It prepares the local models, points you to **Privacy & security → Microphone** if desktop microphone access is off, and lets you practice with your dictation shortcut.
 
+Choose **Pause download** in setup to stop the transfer and keep the files already downloaded. **Resume download** continues from those files and verifies the complete model set before activating it.
+
 Open a new terminal after Setup to run `jardctl` by name. Setup adds Jaro's stable `bin` folder to your user PATH and removes that entry on uninstall. For clients that ask for an absolute path, use `%LOCALAPPDATA%\Programs\Jaro\bin\jardctl.exe`. For an offline install from a pinned model cache, run `jardctl model install --all --from` followed by the cache path.
 
 Choose **Settings → Dictation → Replay setup** or run `jardctl onboarding reset` while Jaro is running. The tour checks your existing models, microphone access, and shortcut. You can skip practice or finish setup later.

@@ -50,24 +50,35 @@ def model_status(*, all_models=False):
         raise RuntimeError("Could not read the pinned Jaro model status.") from error
 
 
-async def install_workspace_models(report, *, repair=False):
-    await install_models(report, all_models=True, repair=repair)
+async def install_workspace_models(report, *, repair=False, pause=None):
+    await install_models(report, all_models=True, repair=repair, pause=pause)
 
 
-async def install_models(report, *, all_models=False, repair=False, source=None):
+async def install_models(report, *, all_models=False, repair=False, source=None, pause=None):
     # Descendants stay in the desktop's owned process group or Windows Job.
     command = model_command("models", all_models=all_models)
     if repair:
         command.append("--repair")
+    if pause is not None:
+        command.append("--pause-on-parent-close")
     if source is not None:
         command.extend(("--from", str(source.resolve(strict=True))))
     process = await asyncio.create_subprocess_exec(
         *command, env=model_environment(),
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if pause is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
     ready = False
+    paused = False
     failure = None
+    pause_task = None
+    if pause is not None:
+        async def close_on_pause():
+            await pause.wait()
+            process.stdin.close()
+
+        pause_task = asyncio.create_task(close_on_pause())
     try:
         async for line in process.stdout:
             event = json.loads(line)
@@ -78,12 +89,19 @@ async def install_models(report, *, all_models=False, repair=False, source=None)
                     failure = event.get("message")
                 case "ready":
                     ready = event.get("ready") is True
-        if await process.wait() or not ready:
+                case "paused":
+                    paused = pause is not None and pause.is_set()
+        if await process.wait() or not (ready or paused):
             raise RuntimeError(failure or "Could not verify the installed models.")
     finally:
+        if pause_task is not None:
+            pause_task.cancel()
+            await asyncio.gather(pause_task, return_exceptions=True)
+            process.stdin.close()
         if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.terminate()
+            if pause_task is None:
+                with suppress(ProcessLookupError):
+                    process.terminate()
             try:
                 await asyncio.wait_for(process.communicate(), timeout=2)
             except TimeoutError:

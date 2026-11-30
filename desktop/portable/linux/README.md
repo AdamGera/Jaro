@@ -21,6 +21,8 @@ python3 desktop/portable/linux/package.py \
 
 Install the package with `sudo apt install ./package.deb`. Pick the file ending in `_amd64.deb` or `_arm64.deb` to match `dpkg --print-architecture`. Ubuntu packages also include `_ubuntu24.04` in the filename. Launch Jaro from the desktop menu or run `jaro` to open guided setup. It prepares local models, helps enable the shortcut and Wayland paste access, and lets you try dictation. If you already have the pinned assets in a local cache, use `jardctl model install --all --from /path/to/model-cache` to verify and copy them offline.
 
+Choose **Pause download** in setup to stop the transfer and keep the files already downloaded. **Resume download** continues from those files and verifies the complete model set before activating it.
+
 ### Fedora RPM builds
 
 Fedora 44 and 45 use the same build commands with `python3.13` for the package step. On either x86-64 or ARM64, use these Fedora development packages alongside Bun, Node 24, the Native SDK CLI 0.11.1, and Zig 0.16.0.

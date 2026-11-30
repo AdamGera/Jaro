@@ -512,7 +512,7 @@ async def start_workspace_speech(app):
         state.model_setup["additional"] = True
 
 
-async def setup_workspace_speech(app, *, repair=False):
+async def setup_workspace_speech(app, *, repair=False, pause=None):
     state = app.state
 
     def report(completed, total):
@@ -520,10 +520,16 @@ async def setup_workspace_speech(app, *, repair=False):
             state.model_setup.update(completed=completed, total=total)
 
     try:
-        await install_workspace_models(report, repair=repair)
+        await install_workspace_models(report, repair=repair, pause=pause)
     except (AttributeError, KeyError, OSError, RuntimeError, ValueError):
         logger.exception("Could not install the desktop model set.")
         state.model_setup["phase"] = "download-error"
+        return
+    finally:
+        state.model_setup_pause = None
+        state.model_setup.pop("pausing", None)
+    if pause is not None and pause.is_set():
+        state.model_setup["phase"] = "paused"
         return
     state.model_setup["phase"] = "starting"
     if state.model_setup.get("additional"):
@@ -693,6 +699,7 @@ async def lifespan(app: FastAPI):
     app.state.jobs = set()
     portable = getattr(app.state, "portable_workspace", False)
     app.state.model_setup = {"phase": "checking"} if portable else None
+    app.state.model_setup_pause = None
     app.state.portable_shortcut_ready = asyncio.Event() if portable else None
     linux_audio = portable and sys.platform == "linux"
     windows_audio = portable and sys.platform == "win32"
@@ -1206,8 +1213,7 @@ async def status(request: Request, challenge: str = Query("", max_length=64)):
     }
 
 
-@app.post("/api/portable/models", status_code=202)
-async def start_model_setup(request: Request):
+def model_setup_owner(request: Request):
     state = request.app.state
     if not getattr(state, "portable_workspace", False):
         raise HTTPException(404, "Desktop model setup is unavailable.")
@@ -1215,11 +1221,28 @@ async def start_model_setup(request: Request):
         raise HTTPException(403, "Open Jaro’s desktop workspace to set up the models.")
     if state.draining:
         raise HTTPException(409, "Jaro is preparing to close.")
+    return state
+
+
+@app.post("/api/portable/models", status_code=202)
+async def start_model_setup(request: Request):
+    state = model_setup_owner(request)
     setup = state.model_setup
-    if setup and setup["phase"] in ("needed", "download-error", "load-error"):
+    if setup and setup["phase"] in ("needed", "paused", "download-error", "load-error"):
         repair = setup["phase"] == "load-error" or setup.get("repair", False)
         setup.update(phase="downloading", completed=0, repair=repair)
-        start_job(state, setup_workspace_speech(request.app, repair=repair))
+        state.model_setup_pause = pause = asyncio.Event()
+        start_job(state, setup_workspace_speech(request.app, repair=repair, pause=pause))
+    return {"modelSetup": setup}
+
+
+@app.delete("/api/portable/models", status_code=202)
+async def pause_model_setup(request: Request):
+    state = model_setup_owner(request)
+    setup = state.model_setup
+    if setup and setup["phase"] == "downloading" and (pause := state.model_setup_pause) is not None:
+        setup["pausing"] = True
+        pause.set()
     return {"modelSetup": setup}
 
 
