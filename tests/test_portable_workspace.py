@@ -1768,7 +1768,8 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 playing.return_value = {}
                 self.assertEqual(await take.playback_sources(), ())
                 playing.side_effect = ValueError("PipeWire unavailable")
-                self.assertEqual(await take.playback_sources(), ())
+                with self.assertRaisesRegex(ValueError, "PipeWire unavailable"):
+                    await take.playback_sources()
                 monitors.assert_not_awaited()
                 playing.side_effect = None
                 playing.return_value = {"app:browser": ("Browser", (AppStream(299),))}
@@ -1786,6 +1787,56 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(command[:2], ("pw-record", "--raw"))
         self.assertIn('target.object = "201"', command[-2])
         self.assertIn("node.dont-fallback = true", command[-2])
+
+    async def test_linux_meeting_keeps_live_routes_through_incomplete_inventory_until_scope_changes(self):
+        import meeting_output
+        from linux_meeting_audio import AppStream, LinuxMeetingRecording, Source
+
+        for scope, target, inventory in (
+            ("app:browser", AppStream(201), "playing_apps"),
+            ("headset", "headset.monitor", "list_sinks"),
+        ):
+            with self.subTest(scope=scope), TemporaryDirectory() as directory:
+                root = Path(directory)
+                take = LinuxMeetingRecording(uuid4(), root / "take.wav", "both")
+                take.meeting_output_settings = config = meeting_output.settings_path(root)
+                take.output_choice = True, scope, "Current scope"
+                meeting_output.save(config, *take.output_choice)
+                await take.spawn()
+                attempted = asyncio.Event()
+
+                async def failed_lookup():
+                    attempted.set()
+                    raise CaptureError("Inventory unavailable")
+
+                async def idle_source(_):
+                    await asyncio.sleep(10)
+
+                with (patch.object(Source, "read", idle_source),
+                      patch(f"linux_meeting_audio.{inventory}", side_effect=failed_lookup),
+                      patch("linux_meeting_audio.ROUTE_INTERVAL", .01)):
+                    await take.select_playback((target,))
+                    original = take.outputs[target]
+                    watch = asyncio.create_task(take.watch_route(take.playback_sources, take.select_playback))
+                    try:
+                        await asyncio.wait_for(attempted.wait(), 1)
+                        self.assertIs(take.outputs[target], original)
+                        self.assertFalse(original.task.done())
+                        original.task.cancel()
+                        await asyncio.gather(original.task, return_exceptions=True)
+                        attempted.clear()
+                        await asyncio.wait_for(attempted.wait(), 1)
+                        self.assertIs(take.outputs[target], original, "Do not reopen an unverified stream")
+
+                        next_scope = "app:new" if scope.startswith("app:") else "other-device"
+                        meeting_output.save(config, True, next_scope, "New scope")
+                        attempted.clear()
+                        await asyncio.wait_for(attempted.wait(), 1)
+                        self.assertFalse(take.outputs, "Do not keep a previously selected source")
+                    finally:
+                        watch.cancel()
+                        await asyncio.gather(watch, return_exceptions=True)
+                        await take.close_sources(take.outputs.values())
 
     async def test_linux_audio_tool_reads_stderr_only_for_the_help_probe(self):
         from linux_capture import audio_tool_output

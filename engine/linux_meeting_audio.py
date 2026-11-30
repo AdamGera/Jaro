@@ -405,35 +405,35 @@ class LinuxMeetingRecording(LinuxDualRecording):
     output_choice = meeting_output.DEFAULT
 
     async def playback_sources(self):
+        was_scoped, previous, _ = self.output_choice
         if self.meeting_output_settings:
             with suppress(OSError, ValueError):
                 self.output_choice = meeting_output.read(self.meeting_output_settings, fallback=self.output_choice)
         enabled, device, _ = self.output_choice
-        if enabled and device.startswith("app:"):
-            try:
-                selected = (await playing_apps()).get(device)
-                if not selected:
-                    return ()
-                if self.pipewire_raw is None:
-                    help_text = await audio_tool_output("pw-record", "--help", include_stderr=True,
-                                                        env={**os.environ, "LC_ALL": "C"})
-                    self.pipewire_raw = ("--raw",) if "--raw" in help_text else ()
-                return selected[1]
-            except (CaptureError, ValueError):
+        scope = device if enabled else ""
+        # Retire the old route even if the new scope's inventory is unreadable.
+        if self.outputs and scope != (previous if was_scoped else ""):
+            await self.select_playback(())
+        # A failed lookup leaves running routes alone. A successful empty
+        # lookup confirms absence and lets the writer use silence.
+        if scope.startswith("app:"):
+            selected = (await playing_apps()).get(scope)
+            if not selected:
                 return ()
-        if enabled and device:
-            try:
-                return tuple(sink["monitor_source"] for sink in await list_sinks()
-                             if sink.get("name") == device and isinstance(sink.get("monitor_source"), str)
-                             and sink["monitor_source"] not in ("", "n/a", "default"))
-            except (CaptureError, ValueError):
-                # An explicit selection must never keep a different route running.
-                return ()
+            if self.pipewire_raw is None:
+                help_text = await audio_tool_output("pw-record", "--help", include_stderr=True,
+                                                    env={**os.environ, "LC_ALL": "C"})
+                self.pipewire_raw = ("--raw",) if "--raw" in help_text else ()
+            return selected[1]
+        if scope:
+            return tuple(sink["monitor_source"] for sink in await list_sinks()
+                         if sink.get("name") == scope and isinstance(sink.get("monitor_source"), str)
+                         and sink["monitor_source"] not in ("", "n/a", "default"))
         try:
             return await read_monitors()
         except (CaptureError, ValueError):
             if self.outputs:
-                return tuple(self.outputs)
+                raise
             return await super().playback_sources()
 
 

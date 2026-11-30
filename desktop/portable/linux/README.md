@@ -90,7 +90,7 @@ If the draft cannot be imported automatically, use **Recover** on Home.
 
 During a Meeting or a two-source Session on PipeWire, Jaro keeps using the current microphone until the new default microphone is ready. Audio already captured from an outgoing playback device stays in the recording. If the microphone disconnects or all playback monitors fail, Jaro shows a reconnecting warning and keeps recording the available audio. **Stop & Save** remains available.
 
-With PipeWire and `pipewire-bin` installed, **Settings → Meetings → Recording → Choose meeting audio** can limit the computer track to one app. Start playback in that app, then select it under **Apps playing audio**. The microphone keeps recording while the selected app is quiet or closed.
+With PipeWire and `pipewire-bin` installed, **Settings → Meetings → Recording → Choose meeting audio** can limit the computer track to one app. Start playback in that app, then select it under **Apps playing audio**. A temporary error reading the app list leaves the connected stream recording. The microphone keeps recording while the selected app is quiet or closed.
 
 Use `jardctl meetings list --json` to get the full meeting UUID,
 then `jardctl meetings delete <uuid>` to move a settled meeting to the desktop
