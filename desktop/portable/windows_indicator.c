@@ -9,11 +9,33 @@ static BOOL paste_copied;
 static double level;
 static ULONGLONG started;
 static UINT dpi = 96;
+static HMONITOR dock_monitor;
+static RECT anchor;
+static int work_bottom;
 static const WCHAR paste_message[] = L"Paste blocked. Dictation copied.";
 #define METER_FRAME (WM_APP + 1)
+enum { DRAW_TIMER = 1, DOCK_TIMER = 2 };
 
 static int scaled(int value) {
     return MulDiv(value, dpi, 96);
+}
+
+static int clear_capture_cards(void) {
+    int y = anchor.top, previous;
+    int gap = scaled(8), height = anchor.bottom - anchor.top;
+    do {
+        previous = y;
+        // Meeting and Annotate cards share this class and keep their positions.
+        for (HWND card = NULL; (card = FindWindowExW(NULL, card, L"JaroMeetingControls", NULL));) {
+            RECT box;
+            if (!IsWindowVisible(card) || IsIconic(card) ||
+                MonitorFromWindow(card, MONITOR_DEFAULTTONULL) != dock_monitor || !GetWindowRect(card, &box)) continue;
+            if (anchor.left >= box.right + gap || anchor.right + gap <= box.left ||
+                y >= box.bottom + gap || y + height + gap <= box.top) continue;
+            if (box.bottom + gap + height <= work_bottom) y = box.bottom + gap;
+        }
+    } while (y != previous);
+    return y;
 }
 
 static void paint(HWND window) {
@@ -93,7 +115,13 @@ static LRESULT CALLBACK indicator(HWND window, UINT message, WPARAM w, LPARAM l)
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case METER_FRAME: processing = (int)w; level = l / 100.0; return 0;
     case WM_TIMER:
-        if (paste_copied) DestroyWindow(window);
+        if (w == DOCK_TIMER) {
+            int y = clear_capture_cards();
+            RECT current;
+            if (GetWindowRect(window, &current) && current.top != y) {
+                SetWindowPos(window, NULL, anchor.left, y, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+            }
+        } else if (paste_copied) DestroyWindow(window);
         else InvalidateRect(window, NULL, FALSE);
         return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
@@ -125,14 +153,20 @@ int wmain(int argc, wchar_t **argv) {
     int height = scaled(paste_copied ? 44 : METER_HEIGHT);
     int inset = scaled(METER_MARGIN + (paste_copied ? METER_HEIGHT + 8 : 0));
     int x = (work.left + work.right - width) / 2;
-    int y = wcscmp(argv[1], L"bottom") == 0 ? work.bottom - height - inset : work.top + inset;
+    BOOL top = wcscmp(argv[1], L"bottom") != 0;
+    int y = top ? work.top + inset : work.bottom - height - inset;
+    dock_monitor = monitor;
+    anchor = (RECT){x, y, x + width, y + height};
+    work_bottom = work.bottom;
+    if (top) y = clear_capture_cards();
     HRGN outline = CreateRoundRectRgn(0, 0, width + 1, height + 1, height, height);
     if (outline && !SetWindowRgn(window, outline, FALSE)) DeleteObject(outline);
     if (!SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA)) return 3;
     started = GetTickCount64();
     HANDLE control = paste_copied ? NULL : CreateThread(NULL, 0, receive, window, 0, NULL);
-    if ((!paste_copied && !control) || !SetTimer(window, 1, paste_copied ? 3500 : 17, NULL) ||
+    if ((!paste_copied && !control) || !SetTimer(window, DRAW_TIMER, paste_copied ? 3500 : 17, NULL) ||
         !SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW)) return 3;
+    if (top) SetTimer(window, DOCK_TIMER, 125, NULL);
     MSG message;
     while (GetMessageW(&message, NULL, 0, 0) > 0) DispatchMessageW(&message);
     if (control) {
