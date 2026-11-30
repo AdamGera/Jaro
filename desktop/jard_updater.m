@@ -24,7 +24,7 @@ static const char startupReceipt[] = ".startup-ready";
 static const int64_t feedLimit = 64 * 1024;
 static const int64_t rolloutFeedLimit = 128 * 1024;
 static const uint64_t archiveLimit = 4ULL * 1024 * 1024 * 1024;
-static const NSTimeInterval restartFeedTimeout = 15;
+static const NSTimeInterval restartCheckTimeout = 15;
 static const NSTimeInterval feedTimeout = 60;
 static const NSTimeInterval developmentCheckInterval = 600;
 static const NSTimeInterval stableCheckInterval = 3600;
@@ -239,7 +239,7 @@ typedef void (^JardArchiveCompletion)(NSURL *file, NSString *failure);
         }
         self.offset = (uint64_t)info.st_size <= self.size ? (uint64_t)info.st_size : 0;
         [self pruneCache:folder];
-        self.deadline = NSProcessInfo.processInfo.systemUptime + archiveTimeout;
+        if (!self.deadline) self.deadline = NSProcessInfo.processInfo.systemUptime + archiveTimeout;
         [self requestPiece];
     });
 }
@@ -362,7 +362,8 @@ typedef void (^JardArchiveCompletion)(NSURL *file, NSString *failure);
         [self requestPiece];
     } else if (++self.failures < archiveAttempts) {
         self.location = nil;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), archiveQueue().underlyingQueue, ^{
+        NSTimeInterval retry = MAX(0, MIN(2, self.deadline - NSProcessInfo.processInfo.systemUptime));
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(retry * NSEC_PER_SEC)), archiveQueue().underlyingQueue, ^{
             [self requestPiece];
         });
     } else {
@@ -1136,7 +1137,7 @@ int JardRunUpdateRelaunch(int argc, const char *argv[]) {
     self.offerDigest = nil;
     [self scheduleStageCleanup];
     self.lastAttempt = [self updateUptime];
-    NSTimeInterval timeout = self.restartCheck ? restartFeedTimeout : feedTimeout;
+    NSTimeInterval timeout = self.restartCheck ? restartCheckTimeout : feedTimeout;
     self.feedDeadline = self.lastAttempt + timeout;
     [self downloadFeed:feed timeout:timeout];
 }
@@ -1317,6 +1318,11 @@ int JardRunUpdateRelaunch(int argc, const char *argv[]) {
     archive.digest = self.sha256;
     archive.size = self.archiveBytes;
     archive.authenticationDelegate = self;
+    if (self.restartCheck) {
+        // A newer download shares the final feed's budget while a verified update is ready.
+        NSTimeInterval remaining = MAX(0, self.feedDeadline - [self updateUptime]);
+        archive.deadline = NSProcessInfo.processInfo.systemUptime + remaining;
+    }
     NSUInteger generation = self.generation;
     __weak typeof(self) weakSelf = self;
     archive.completion = ^(NSURL *file, NSString *failure) {

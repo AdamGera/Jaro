@@ -245,16 +245,17 @@ def verify_retention(library, helper, api, base, managed_meeting):
                 assert error.code == 404
         assert all(row["id"] != identifier for row in json.loads(helper("jardctl", "meetings", "list", "--json")))
         for _ in range(50):
-            if retained.is_dir() and not audio.exists() and trashed_export.is_file():
+            if retained.is_dir() and not audio.exists() and managed_archive.is_dir():
                 break
             time.sleep(0.2)
         assert (retained / "Audio" / "source.wav").read_bytes() == b"disposable recording"
         assert "Disposable transcript." in (retained / "Transcript.md").read_text()
         assert (retained / "Notes.md").is_file()
-        assert trashed_export.read_bytes() == transcript_contents and not transcript_file.exists()
+        assert (managed_archive / "Transcript.md").is_file() and (managed_archive / "Notes.md").is_file()
+        assert not trashed_export.exists() and transcript_file.read_bytes() == transcript_contents
         assert notes_file.read_bytes() == edited_notes and manual_copy.read_bytes() == transcript_contents
         print("Packaged expiry hid the meeting from all readers and moved its audio, transcript, and notes to macOS Trash.", flush=True)
-        print("Packaged expiry moved the renamed managed transcript to Trash and preserved edited notes and manual Markdown.", flush=True)
+        print("Packaged expiry archived the managed meeting and kept its exported transcript, edited notes, and manual Markdown byte for byte.", flush=True)
     finally:
         for entry in (retained, managed_archive, trashed_export):
             if entry.exists():

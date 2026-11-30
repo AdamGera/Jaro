@@ -81,6 +81,8 @@ def exercise(root, executable):
                 except (OSError, ssl.SSLError):
                     return
                 return
+            if name == "slow-restart.json":
+                sleep(6)
             if name == "resume.zip" and (root / "resume-behavior").read_text() == "resume":
                 self.send_response(302)
                 self.send_header("Location", "/resume-cdn.zip")
@@ -97,7 +99,16 @@ def exercise(root, executable):
             self.send_header("Content-Length", str(file.stat().st_size))
             self.end_headers()
             with file.open("rb") as source:
-                shutil.copyfileobj(source, self.wfile)
+                if name == "slow-restart.zip":
+                    try:
+                        while block := source.read(4096):
+                            self.wfile.write(block)
+                            self.wfile.flush()
+                            sleep(1)
+                    except OSError:
+                        return
+                else:
+                    shutil.copyfileobj(source, self.wfile)
 
         def rollout_feed(self, name):
             mode = (root / name.removesuffix(".json")).read_text()
@@ -237,6 +248,7 @@ def exercise(root, executable):
         publish("stable-four", "stable", "stable", "4.0.0")
         publish("stable-five", "stable", "stable", "5.0.0")
         publish("stable-six", "stable", "stable", "6.0.0")
+        publish("slow-restart", "stable", "stable", "6.0.0")
         publish("dev-first", "dev", "dev")
         history = root / "prior-development-notes.json"
         history.write_bytes(development_release_notes("1.1.0", "- Older change\n* Shared change", None))
@@ -288,6 +300,7 @@ def exercise(root, executable):
             assert requests.count("stable-four.zip") == 2, requests
             assert requests.count("stable-five.zip") == 2, requests
             assert requests.count("stalled-feed.json") == 1, requests
+            assert requests.count("slow-restart.json") == requests.count("slow-restart.zip") == 1, requests
             assert requests.count("dev-wrong-bundle.zip") == 1, requests
             assert requests.count("dev-second.zip") == 1, requests
             assert requests.count("dev-first.zip") == 2, requests

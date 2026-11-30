@@ -648,6 +648,17 @@ int main(int argc, const char *argv[]) {
             writeAt(root, @"stable-feed", @"stable");
             printf("A fresh Stable release replaced a recent stage. A trickling feed timed out in %.1f seconds and kept that stage.\n", elapsed);
 
+            writeAt(root, @"stable-feed", @"slow-restart");
+            start = NSProcessInfo.processInfo.systemUptime;
+            [updater checkBeforeRestart:^{ finalChecks++; }];
+            assert([awaitPhase(updater, @"downloading")[@"version"] isEqual:@"5.0.0"]);
+            offline = awaitPhase(updater, @"ready");
+            elapsed = NSProcessInfo.processInfo.systemUptime - start;
+            assert(elapsed >= 13 && elapsed < 19 && finalChecks == 3);
+            assert([offline[@"version"] isEqual:@"5.0.0"] && [offline[@"staged"] boolValue] && [offline[@"message"] length]);
+            printf("A delayed signed feed and a trickling archive shared the restart timeout (%.1f seconds).\n", elapsed);
+            writeAt(root, @"stable-feed", @"stable");
+
             writeAt(root, @"development-feed", @"invalid-key");
             assert([updater selectChannel:@"dev" reason:&failure]);
             assert([awaitPhase(updater, @"ready")[@"message"] containsString:@"signed update feed"]);
