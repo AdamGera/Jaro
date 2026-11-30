@@ -34,7 +34,7 @@ import meeting_output
 from session_store import SHUTDOWN_INTERRUPTION, MissingSession, SessionStore, open_library
 from annotation_assets import MAX_TIMELINE_SECONDS, annotation_movie_info, read_staged_annotation, staged_annotation_paths
 from diagnostics import PROCESS_LOG, compact_logs, log_directory, maintain_logs, open_log
-from native_recordings import capture_active, is_meeting_stage, list_drafts, meeting_title_path, normalize_meeting_title, portable_meeting_drafts, read_meeting_title, read_wav_header, recording_marker, recording_metadata, recover_wav, recover_tracks, source_tracks
+from native_recordings import capture_active, is_meeting_stage, list_drafts, meeting_title_path, normalize_meeting_title, portable_audio_drafts, read_meeting_title, read_wav_header, recording_marker, recording_metadata, recover_wav, recover_tracks, source_tracks
 from managed_preferences import (ManagedFeatureError, annotate_managed, meetings_managed, opencode_managed,
                                  require_annotation, require_meetings, require_opencode)
 from dictation_output import (MAX_PROFILE_CORRECTIONS, MAX_PROFILE_DOCUMENT, MAX_REWRITE_DEADLINE, MAX_VOCABULARY, correction_rules,
@@ -875,7 +875,11 @@ async def lifespan(app: FastAPI):
         if not portable or recorder is not None:
             # Snapshotted at launch so automatic recovery never imports a new take.
             drafts = state.portable_recording_dir if portable else state.staging
-            state.startup_stranded = {marker.stem for marker in drafts.glob("*.recording")} if not managed_meetings else set()
+            if portable:
+                stranded = await run_in_threadpool(lambda: list(portable_audio_drafts(drafts, include_meetings=not managed_meetings)))
+                state.startup_stranded = {draft["id"] for draft in stranded}
+            else:
+                state.startup_stranded = {marker.stem for marker in drafts.glob("*.recording")} if not managed_meetings else set()
             state.startup_recovery = bool(state.startup_stranded or
                                           library.has_pending_recordings(include_meetings=not managed_meetings))
             background.append(asyncio.create_task(resume_recordings(state)))
@@ -954,7 +958,7 @@ async def lifespan(app: FastAPI):
                     with suppress(OSError):
                         await capture.stop()
                 finally:
-                    if claim := getattr(capture, "meeting_claim", None):
+                    if claim := getattr(capture, "recording_claim", None):
                         claim.close()
             if sdk_discovery is not None:
                 remove_sdk(root, sdk_discovery)
@@ -1125,7 +1129,7 @@ async def recover_pending_recording(state, stranded):
     include_meetings = not meetings_managed()
     pending = state.library.claim_recording_finalization(include_meetings=include_meetings)
     if pending is None:
-        return include_meetings and await recover_stranded_meeting(state, stranded)
+        return await recover_stranded_recording(state, stranded, include_meetings)
     state.startup_recovery = True
     key, options = pending["id"], pending["options"]
     source = pending["source"]
@@ -1136,23 +1140,29 @@ async def recover_pending_recording(state, stranded):
     return True
 
 
-async def recover_stranded_meeting(state, stranded):
+async def recover_stranded_recording(state, stranded, include_meetings):
     if not stranded:
         return False
     if getattr(state, "portable_workspace", False):
-        drafts = await run_in_threadpool(lambda: list(portable_meeting_drafts(state.portable_recording_dir)))
+        drafts = await run_in_threadpool(lambda: list(portable_audio_drafts(
+            state.portable_recording_dir, include_meetings=include_meetings)))
         draft = min((draft for draft in drafts if draft["id"] in stranded),
                     key=lambda draft: (draft["modified"], draft["id"]), default=None)
         if draft is None:
             return False
         key = draft["id"]
         try:
-            if await finish_portable_capture(state, UUID(key), (), diarization=True, live=True, recovering=True) is None:
+            if await finish_portable_capture(state, UUID(key), (), diarization=draft["meeting"], live=draft["meeting"],
+                                             name="" if draft["meeting"] else "Recovered recording", recovering=True) is None:
                 return True
+            state.sessions_revision = token_hex(16)
         except (HTTPException, OSError):
-            logger.warning("Could not import interrupted meeting %s. Its files remain available for recovery.", key)
+            logger.warning("Could not import interrupted recording %s. Its files remain available for recovery.", key)
         stranded.discard(key)
         return True
+
+    if not include_meetings:
+        return False
 
     import fcntl
 
@@ -3806,7 +3816,7 @@ async def start_portable_recording(request: Request, mode: Literal["mic", "syste
 
 async def begin_portable_recording(state, mode, meeting, languages, *, provider="Meeting", call_binaries=(), title="",
                                     live=False, diarization=False):
-    from portable_capture import CaptureError, claim_meeting_draft, clear_draft
+    from portable_capture import CaptureError, claim_recording_draft, clear_draft
     from recording_power import keep_awake_until
 
     if meeting:
@@ -3823,12 +3833,12 @@ async def begin_portable_recording(state, mode, meeting, languages, *, provider=
         recorder = state.portable_meeting_recorder if meeting else state.portable_recorder
         capture = recorder(key, path, mode, call_binaries=call_binaries) if call_binaries else recorder(key, path, mode)
         capture.meeting = meeting
+        metadata = {"recordingMode": mode, "languageHints": list(languages), "live": live, "diarization": diarization}
         claim = None
         if meeting:
             if getattr(state, "portable_meeting_outputs", None):
                 capture.meeting_output_settings = meeting_output.settings_path(state.library.root)
-            metadata = {"meetingProvider": provider, "meetingStartedAt": datetime.now(timezone.utc).isoformat(),
-                        "languageHints": list(languages)}
+            metadata.update(meetingProvider=provider, meetingStartedAt=datetime.now(timezone.utc).isoformat())
             if title:
                 metadata["meetingTitle"] = title
             capture.meeting_metadata = metadata
@@ -3838,12 +3848,12 @@ async def begin_portable_recording(state, mode, meeting, languages, *, provider=
             if meeting:
                 voice = await run_in_threadpool(read_meeting_voice_input, state)
                 metadata["meetingVoiceInput"] = voice
-                try:
-                    claim = claim_meeting_draft(path, metadata)
-                except OSError as error:
-                    raise HTTPException(503, "Could not prepare the meeting draft.") from error
                 if voice["noiseCleanup"]:
                     stupase_cleanup(state).prepare()
+            try:
+                claim = claim_recording_draft(path, metadata)
+            except OSError as error:
+                raise HTTPException(503, "Could not prepare the recording draft.") from error
             if mode in ("system", "both") and (dictation := getattr(state, "portable_dictation", None)):
                 await dictation.audio_control.settle()
             await capture.start()
@@ -3862,8 +3872,7 @@ async def begin_portable_recording(state, mode, meeting, languages, *, provider=
             state.portable_system_audio_starting = False
             if meeting:
                 state.portable_meeting_starting = None
-        if meeting:
-            capture.meeting_claim = claim
+        capture.recording_claim = claim
         capture.preview_live = live
         capture.preview_enabled = meeting or live
         capture.preview_chunks = deque(maxlen=160)
@@ -5352,7 +5361,7 @@ async def portable_recording_drafts(request: Request):
     saved, recordings = await run_in_threadpool(audio_recording_drafts, state)
     recovering = getattr(state, "startup_recovery", False) and state.status != "error"
     if recovering:
-        recordings = [draft for draft in recordings if not (draft["meeting"] and draft["id"] in state.startup_stranded)]
+        recordings = [draft for draft in recordings if draft["id"] not in state.startup_stranded]
     if folder := getattr(state, "screen_draft_dir", None):
         from screen_draft import ScreenDraft
 
@@ -5444,7 +5453,7 @@ async def stopped_portable_recording(state, key):
                 await finish_live_preview(preview, 0.35, logger, key)
             yield capture
         finally:
-            if claim := getattr(capture, "meeting_claim", None):
+            if claim := getattr(capture, "recording_claim", None):
                 claim.close()
 
 
@@ -5484,6 +5493,15 @@ async def finish_portable_capture(state, key, languages, *, name="", diarization
                     metadata = await run_in_threadpool(draft_metadata, path)
                 provider = metadata.get("meetingProvider")
                 explicit_meeting = isinstance(provider, str) and bool(provider)
+                if explicit_meeting or capture is None:
+                    saved_languages = metadata.get("languageHints")
+                    if isinstance(saved_languages, list) and all(isinstance(code, str) and code in LANGUAGES for code in saved_languages):
+                        languages = tuple(dict.fromkeys(saved_languages))
+                if capture is None and not explicit_meeting:
+                    if type(metadata.get("diarization")) is bool:
+                        diarization = metadata["diarization"]
+                    if type(metadata.get("live")) is bool:
+                        live = metadata["live"]
                 started = None
                 voice = None
                 title = None
@@ -5494,9 +5512,6 @@ async def finish_portable_capture(state, key, languages, *, name="", diarization
                         value = datetime.fromisoformat(metadata.get("meetingStartedAt"))
                         if value.utcoffset() == timedelta(0) and 2000 <= value.year < 9999:
                             started = value
-                    saved_languages = metadata.get("languageHints")
-                    if isinstance(saved_languages, list) and all(isinstance(code, str) and code in LANGUAGES for code in saved_languages):
-                        languages = tuple(dict.fromkeys(saved_languages))
                     if isinstance(inputs := metadata.get("meetingVoiceInput"), dict):
                         voice = {key: True for key in ("noiseCleanup", "boostMicrophone") if inputs.get(key) is True}
                     title = metadata.get("meetingTitle")

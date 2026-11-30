@@ -175,7 +175,7 @@ def repair_portable_draft(path, expected_frames=None):
     return frames
 
 
-def portable_meeting_drafts(folder):
+def portable_audio_drafts(folder, *, meetings_only=False, include_meetings=True):
     for marker in folder.glob("*.recording"):
         try:
             key = str(UUID(marker.stem))
@@ -188,13 +188,18 @@ def portable_meeting_drafts(folder):
             with open_portable_recording_marker(marker) as claim:
                 metadata = recording_metadata(claim)
                 provider = metadata.get("meetingProvider")
-                if not isinstance(provider, str) or not provider or not (frames := portable_draft_frames(path, recovery=True)):
+                meeting = isinstance(provider, str) and bool(provider)
+                if meeting and not include_meetings:
+                    continue
+                if not meeting and (meetings_only or metadata.get("recordingMode") not in ("mic", "system", "both")):
+                    continue
+                if not (frames := portable_draft_frames(path, recovery=True)):
                     continue
                 modified = path.stat().st_mtime
         except (OSError, ValueError):
             continue
         yield dict(id=key, path=str(path), duration=frames / PORTABLE_RECORDING_RATE, modified=modified,
-                   meeting=True, provider=provider, started=metadata.get("meetingStartedAt"), calendar=None,
+                   meeting=meeting, provider=provider if meeting else None, started=metadata.get("meetingStartedAt"), calendar=None,
                    meetingTitle=metadata.get("meetingTitle"))
 
 

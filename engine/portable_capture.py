@@ -298,7 +298,7 @@ def draft_tracks(path, committed_frames, *, recovery=False):
     return tracks
 
 
-def claim_meeting_draft(path, metadata):
+def claim_recording_draft(path, metadata):
     marker = recording_marker(path)
     claim = open_portable_recording_marker(marker, create=True)
     try:

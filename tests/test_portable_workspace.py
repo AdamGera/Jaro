@@ -1241,7 +1241,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 decode.assert_awaited_once()
 
     async def test_failed_portable_startup_import_leaves_meeting_available_on_home(self):
-        from portable_capture import claim_meeting_draft
+        from portable_capture import claim_recording_draft
         from server import portable_recording_drafts, recover_pending_recording
         from session_store import SessionStore
 
@@ -1260,7 +1260,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             meeting, recording = (str(uuid4()) for _ in range(2))
             state.startup_stranded = {meeting}
             source = state.portable_recording_dir / f"{meeting}.wav"
-            with claim_meeting_draft(source, {"meetingProvider": "Meeting"}), private_wav(source) as (audio, _):
+            with claim_recording_draft(source, {"meetingProvider": "Meeting"}), private_wav(source) as (audio, _):
                 audio.writeframes(bytes(SAMPLE_RATE * 2))
             with private_wav(state.portable_recording_dir / f"{recording}.wav") as (audio, _):
                 audio.writeframes(bytes(SAMPLE_RATE * 2))
@@ -4239,27 +4239,34 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(mic.readframes(3), b"\x01\x00" * 2)
 
     async def test_interrupted_portable_wavs_restore_samples_and_source_tracks(self):
-        from portable_capture import claim_meeting_draft
-        from server import audio_recording_drafts, finish_portable_capture, recover_pending_recording
+        from personal_notes import NoteEdit, get as get_personal_note, save_draft
+        from portable_capture import claim_recording_draft
+        from server import audio_recording_drafts, recover_pending_recording
         from session_store import SessionStore
 
         with TemporaryDirectory() as directory:
             state = SimpleNamespace(library=SessionStore(Path(directory)), status="ready", portable_workspace=True,
                                     draining=False, portable_recording=None, portable_screencast=None,
                                     portable_dictation=None, portable_recording_lock=asyncio.Lock(), jobs=set(),
-                                    diarizer=None)
+                                    diarizer=object(), sessions_revision="before")
             state.portable_recording_dir = Path(directory) / "microphone-drafts"
             state.portable_recording_dir.mkdir()
             for meeting in (False, True):
                 key = uuid4()
+                identifier = str(key)
                 path = state.portable_recording_dir / f"{key}.wav"
+                metadata = {"recordingMode": "both", "languageHints": ["es"], "diarization": True, "live": False}
+                if meeting:
+                    metadata.update(meetingProvider="Meeting", meetingTitle="Interrupted review")
+                with claim_recording_draft(path, metadata):
+                    pass
+                document = {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Keep my note."}]}]}
+                with state.library.connection() as db:
+                    save_draft(db, identifier, NoteEdit(revision=0, document=document))
                 mix_frames = SAMPLE_RATE
                 targets = [(path, mix_frames, 500)]
-                if meeting:
-                    with claim_meeting_draft(path, {"meetingProvider": "Meeting", "meetingTitle": "Interrupted review"}):
-                        pass
-                    tracks = source_tracks(path)
-                    targets.extend([(tracks["mic"], mix_frames + 2, 1200), (tracks["system"], mix_frames + 2, -200)])
+                tracks = source_tracks(path)
+                targets.extend([(tracks["mic"], mix_frames + 2, 1200), (tracks["system"], mix_frames + 2, -200)])
                 for filename, frame_count, sample in targets:
                     with private_wav(filename) as (writer, _):
                         writer.writeframes(struct.pack("<h", sample) * frame_count)
@@ -4273,27 +4280,33 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(audio_recording_drafts(state)[1], [{"id": str(key), "seconds": 1, "meeting": meeting}])
                 # Listing an interrupted draft must not write to it.
                 self.assertEqual(struct.unpack_from("<I", path.read_bytes(), 40)[0], 0)
+                revision = state.sessions_revision
                 with patch("server.process_saved_audio", new_callable=AsyncMock) as finalize:
-                    if meeting:
-                        stranded = {str(key)}
+                    stranded = {identifier}
+                    with patch("server.meetings_managed", return_value=not meeting):
                         self.assertTrue(await recover_pending_recording(state, stranded))
-                        self.assertFalse(stranded)
-                    else:
-                        response = await finish_portable_capture(state, key, ())
-                        self.assertEqual(response.status_code, 202)
+                    self.assertFalse(stranded)
+                    self.assertNotEqual(state.sessions_revision, revision)
                     await asyncio.gather(*state.jobs)
                     finalize.assert_awaited_once()
                     finalize_args = finalize.await_args
-                    self.assertEqual(finalize_args.args[1], str(key))
+                    self.assertEqual(finalize_args.args[1], identifier)
+                    options = finalize_args.args[3]
+                    self.assertEqual(options["languageHints"], ["es"])
+                    self.assertTrue(options["diarization"])
+                    self.assertIs(options["live"], meeting)
+                    self.assertIs(options.get("meeting", False), meeting)
                     saved_audio = finalize_args.args[2]
                     with wave.open(str(saved_audio), "rb") as audio:
                         self.assertEqual(audio.getnframes(), mix_frames)
                         self.assertEqual(audio.readframes(mix_frames + 2), struct.pack("<h", 500) * mix_frames)
-                    for name, sample in (("mic", 1200), ("system", -200)) if meeting else ():
+                    for name, sample in (("mic", 1200), ("system", -200)):
                         with wave.open(str(saved_audio.with_name(f"{name}.wav")), "rb") as source:
                             self.assertEqual(source.getnframes(), mix_frames)
                             self.assertEqual(source.readframes(mix_frames + 2), struct.pack("<h", sample) * mix_frames)
-                    self.assertTrue(state.library.exists(str(key)))
+                    self.assertTrue(state.library.exists(identifier))
+                    with state.library.connection() as db:
+                        self.assertEqual(get_personal_note(db, identifier)["document"], document)
                     self.assertFalse(path.exists())
 
     @unittest.skipUnless(os.name == "posix", "requires an executable script for the capture helper fixture")

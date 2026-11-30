@@ -8,7 +8,7 @@ from uuid import UUID
 
 from meeting_rolling import MIXED_SPEAKERS, RATE, SOURCE_LABELS, read_rolling
 from meeting_search import rank_passages, words
-from native_recordings import list_drafts, portable_meeting_drafts
+from native_recordings import list_drafts, portable_audio_drafts
 from personal_notes import document_text
 from session_store import MissingSession
 
@@ -88,7 +88,8 @@ def meeting_span(row):
 
 
 def interrupted_meetings(library):
-    drafts = chain(list_drafts(library.root / "staging"), portable_meeting_drafts(library.root / "microphone-drafts"))
+    drafts = chain(list_drafts(library.root / "staging"),
+                   portable_audio_drafts(library.root / "microphone-drafts", meetings_only=True))
     for draft in drafts:
         if not draft["meeting"] or library.exists(draft["id"]):
             continue

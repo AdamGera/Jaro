@@ -807,7 +807,7 @@ class SharedLiveAndStopTests(unittest.IsolatedAsyncioTestCase):
                 key=cancel_key,
                 stop=fake_stop,
                 preview_task=preview_task,
-                meeting_claim=None,
+                recording_claim=None,
             )
 
             async def run_stop():
