@@ -12,7 +12,7 @@ from uuid import uuid4
 import httpx
 from fastapi import FastAPI, HTTPException
 from portable_call_pages import BrowserPage, Call, displayed_meet_room, select_call
-from portable_call_surface import act, current_control, present
+from portable_call_surface import act, current_control, present, watch_desktop_calls
 from portable_calls import CallWatcher
 from session_store import SessionStore
 from windows_capture import parse_browser_calls
@@ -53,7 +53,7 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
                 await self.watch.stop(key, monitoring=True)
 
     async def test_finished_notice_and_actions_use_the_exact_saved_meeting(self):
-        from server import finished_meeting_action, offer_finished_meeting
+        from server import meeting_card_action, offer_finished_meeting
 
         def save(title, *, complete=True):
             waveform = self.state.library.root / "fixture.wav"
@@ -82,7 +82,7 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
         with (patch.dict(os.environ, JARO_DESKTOP_TRAY=str(tray)),
               patch("desktop_clipboard.copy_text", new_callable=AsyncMock) as clipboard,
               patch("server.portable_cli_path", return_value="jardctl")):
-            action = lambda key, choice: finished_meeting_action(self.state, key, choice)
+            action = lambda card, choice: meeting_card_action(self.state, card, choice)
             self.assertTrue(await act(self.watch, control, b"copy", action))
             self.assertIn("First meeting", clipboard.await_args.args[0])
             self.assertNotIn("Second meeting", clipboard.await_args.args[0])
@@ -114,7 +114,101 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
         executable.chmod(0o700)
         finished = AsyncMock(side_effect=[None, HTTPException(409, "Could not copy")])
         self.assertEqual(await asyncio.wait_for(present(self.watch, executable, control, finished), 5), b"open")
-        self.assertEqual([call.args for call in finished.await_args_list], [(key, b"copy"), (key, b"prompt")])
+        self.assertEqual([call.args for call in finished.await_args_list], [(control, b"copy"), (control, b"prompt")])
+
+    async def test_live_card_copies_the_active_meeting_without_falling_back_to_history(self):
+        from meeting_rolling import RATE, append_rolling
+        from server import SAMPLE_RATE, meeting_card_action
+
+        self.state.draining = False
+        self.settings(zoom="auto")
+        await self.observe({"zoom"}, 3)
+        control = current_control(self.watch)
+        capture = self.state.portable_recording
+        capture.meeting_metadata = {"meetingProvider": "Zoom", "meetingStartedAt": "2026-11-30T06:00:00+00:00"}
+        capture.frames = 5 * SAMPLE_RATE
+        capture.preview_processed = 2 * SAMPLE_RATE
+        drafts = self.state.library.root / "microphone-drafts"
+        drafts.mkdir()
+        waveform = drafts / f"{capture.key}.wav"
+        old = drafts / "older.wav"
+        old.write_bytes(b"earlier audio")
+        saved, _ = self.state.library.create(old, "Earlier meeting", "audio/wav",
+                                            {"recording": True, "meeting": True, "diarization": False}, 4)
+        self.state.library.append(saved, {"text": "Earlier words", "segments": [], "words": []}, 4)
+        self.state.library.finish(saved)
+        action = lambda card, choice: meeting_card_action(self.state, card, choice)
+        with (patch("desktop_clipboard.copy_text", new_callable=AsyncMock) as clipboard,
+              patch("server.portable_cli_path", return_value="jardctl")):
+            self.assertFalse(await act(self.watch, control, b"copy", action))
+            clipboard.assert_not_awaited()
+            self.assertTrue(await act(self.watch, control, b"prompt", action))
+            self.assertIn(f"meetings show {capture.key} --md", clipboard.await_args.args[0])
+            self.assertIn("still recording", clipboard.await_args.args[0])
+            append_rolling(waveform, 0, RATE * 2, {"text": "Current words", "words": [], "activity": [],
+                "segments": [{"speaker": 1, "start": 0, "end": 2, "text": "Current words"}]})
+            self.assertTrue(await act(self.watch, control, b"copy", action))
+            self.assertIn("**00:00 · Speaker 1**", clipboard.await_args.args[0])
+            self.assertIn("Current words", clipboard.await_args.args[0])
+            self.assertNotIn("Earlier words", clipboard.await_args.args[0])
+            await self.watch.stop(capture.key)
+            self.assertFalse(await act(self.watch, control, b"prompt", action))
+            self.assertEqual(clipboard.await_count, 2)
+
+    @unittest.skipIf(os.name == "nt", "Uses a POSIX fixture executable")
+    async def test_live_card_stop_does_not_wait_for_copy(self):
+        self.settings(zoom="auto")
+        await self.observe({"zoom"}, 3)
+        control = current_control(self.watch)
+        executable = self.state.library.root / "fixture-helper"
+        started = executable.with_name("copy-started")
+        cancelled = asyncio.Event()
+        executable.write_text("#!/bin/sh\n"
+                              "printf 'copy\\n'\n"
+                              "while test ! -f \"${0%/*}/copy-started\"; do sleep .01; done\n"
+                              "printf 'stop\\n'\n")
+        executable.chmod(0o700)
+
+        async def slow_copy(card, operation):
+            self.assertEqual((card, operation), (control, b"copy"))
+            started.touch()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        self.assertEqual(await asyncio.wait_for(present(self.watch, executable, control, slow_copy), 2), b"stop")
+        self.assertTrue(cancelled.is_set())
+        self.assertTrue(await act(self.watch, control, b"stop"))
+        self.finish.assert_awaited_once_with(control.key)
+
+    @unittest.skipIf(os.name == "nt", "Uses a POSIX notification fixture")
+    async def test_copy_notification_keeps_stop_available(self):
+        self.settings(zoom="auto")
+        await self.observe({"zoom"}, 3)
+        control = current_control(self.watch)
+        executable = self.state.library.root / "fixture-notification"
+        executable.write_text("#!/bin/sh\n"
+                              "marker=\"${0%/*}/copy-requested\"\n"
+                              "if test -f \"$marker\"; then printf 'stop\\n'; "
+                              "else touch \"$marker\"; printf 'prompt-once\\n'; fi\n")
+        executable.chmod(0o700)
+        copied, stopped = AsyncMock(), asyncio.Event()
+
+        async def stop(key):
+            await self.saved(key)
+            stopped.set()
+
+        self.finish.side_effect = stop
+        with patch.dict(os.environ, JARO_CALL_SURFACE=str(executable)):
+            task = asyncio.create_task(watch_desktop_calls(self.watch, copied))
+            try:
+                await asyncio.wait_for(stopped.wait(), 2)
+                copied.assert_awaited_once_with(control, b"prompt")
+                self.finish.assert_awaited_once_with(control.key)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
     async def test_permissions_ask_and_snooze_without_starting_capture(self):
         await self.observe({"slack"}, 5)

@@ -52,6 +52,10 @@ static BOOL countdown(void) {
     return mode == ENDING || mode == SWITCHING;
 }
 
+static BOOL meeting_live(void) {
+    return mode == RECORDING || mode == AUTOMATIC;
+}
+
 static int scale(int px) {
     return MulDiv(px, dpi, 96);
 }
@@ -150,9 +154,10 @@ static LRESULT CALLBACK panel(HWND window, UINT message, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_APP + 2:
-        if (mode == FINISHED) {
+        if (mode == FINISHED || meeting_live()) {
             HWND button = GetDlgItem(window, w == 'p' || w == 'P' ? 3 : 2);
             SetWindowTextW(button, w == 'c' || w == 'p' ? L"Copied" : L"Copy failed");
+            EnableWindow(button, TRUE);
             InvalidateRect(button, NULL, TRUE);
         }
         return 0;
@@ -183,13 +188,14 @@ static LRESULT CALLBACK panel(HWND window, UINT message, WPARAM w, LPARAM l) {
             result = "cancel";
         } else if (mode == ANNOTATION_UNDO && LOWORD(w) == 1) {
             result = "undo";
-        } else if (mode == FINISHED) {
+        } else if (mode == FINISHED || meeting_live()) {
             if (LOWORD(w) == 2 || LOWORD(w) == 3) {
+                EnableWindow((HWND)l, FALSE);
                 SetWindowTextW((HWND)l, L"Copying…");
                 InvalidateRect((HWND)l, NULL, TRUE);
                 if (!announce(LOWORD(w) == 2 ? "copy\n" : "prompt\n")) DestroyWindow(window);
-            } else if (LOWORD(w) == 1) result = "open";
-            else if (LOWORD(w) == 4) result = "dismiss";
+            } else if (LOWORD(w) == 1) result = mode == FINISHED ? "open" : "stop";
+            else if (mode == FINISHED && LOWORD(w) == 4) result = "dismiss";
         } else if (LOWORD(w) == 1) {
             result = countdown() ? "keep" : "stop";
         } else if (LOWORD(w) == 2) result = "stop";
@@ -220,7 +226,7 @@ static DWORD WINAPI watch_parent(void *window) {
     }
     char ignored;
     DWORD count;
-    if (mode == FINISHED) {
+    if (mode == FINISHED || meeting_live()) {
         while (ReadFile(input, &ignored, 1, &count, NULL) && count)
             PostMessageW(window, WM_APP + 2, (WPARAM)ignored, 0);
     } else ReadFile(input, &ignored, 1, &count, NULL);
@@ -230,8 +236,9 @@ static DWORD WINAPI watch_parent(void *window) {
 
 static BOOL button(HWND window, HINSTANCE instance, const wchar_t *label, int id, int x, int width) {
     BOOL close = mode == FINISHED && id == 4;
+    int y = close ? 8 : meeting_live() && id == 1 ? 103 : 64;
     return CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
-        scale(x), scale(close ? 8 : 64), scale(width), scale(close ? 25 : 29),
+        scale(x), scale(y), scale(width), scale(close ? 25 : 29),
         window, (HMENU)(INT_PTR)id, instance, NULL) != NULL;
 }
 
@@ -316,12 +323,16 @@ int wmain(int argc, wchar_t **argv) {
                              button(window, instance, L"Copy transcript", 2, 78, 107) &&
                              button(window, instance, L"Copy agent prompt", 3, 192, 121) &&
                              button(window, instance, L"Close", 4, 260, 53); break;
+    case RECORDING:
+    case AUTOMATIC: controls = button(window, instance, L"Copy transcript", 2, 78, 107) &&
+                               button(window, instance, L"Copy agent prompt", 3, 192, 121) &&
+                               button(window, instance, L"Stop & Save", 1, 204, 109); break;
     case SCREEN: controls = button(window, instance, L"Stop & Save", 1, 204, 109) &&
                             (!allow_pen || button(window, instance, L"Toggle pen", 2, 96, 100)); break;
     default: controls = button(window, instance, L"Stop & Save", 1, 204, 109); break;
     }
     if (!controls) return 3;
-    int width = scale(328), height = scale(mode == SAVING || mode == ANNOTATION_RESULT ? 66 : 106);
+    int width = scale(328), height = scale(mode == SAVING || mode == ANNOTATION_RESULT ? 66 : meeting_live() ? 145 : 106);
     HRGN region = CreateRoundRectRgn(0, 0, width + 1, height + 1, scale(28), scale(28));
     if (region && !SetWindowRgn(window, region, FALSE)) DeleteObject(region);
     started = GetTickCount64();

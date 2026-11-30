@@ -10,7 +10,7 @@ static guint32 notification;
 static gboolean notification_closed;
 static GMainLoop *loop;
 static GtkLabel *detail;
-static GtkButton *finished_copy, *finished_prompt;
+static GtkButton *copy_transcript, *copy_prompt;
 static const char *mode;
 static const char *action;
 static gint64 started;
@@ -23,6 +23,10 @@ static const int finished_seconds = 15;
 
 static gboolean meeting_finished(void) {
     return !strcmp(mode, "finished");
+}
+
+static gboolean meeting_live(void) {
+    return !strcmp(mode, "recording") || !strcmp(mode, "automatic");
 }
 
 static gboolean annotation_send(void) {
@@ -116,13 +120,14 @@ static gboolean disconnected(GIOChannel *pipe, GIOCondition event, gpointer data
         g_free(line);
         if (status == G_IO_STATUS_NORMAL || status == G_IO_STATUS_AGAIN) return G_SOURCE_CONTINUE;
     }
-    if (meeting_finished() && finished_copy && (event & G_IO_IN)) {
+    if (copy_transcript && (event & G_IO_IN)) {
         char message;
         gsize bytes;
         GIOStatus status = g_io_channel_read_chars(pipe, &message, 1, &bytes, NULL);
         if (status == G_IO_STATUS_NORMAL && bytes == 1) {
-            GtkButton *button = message == 'p' || message == 'P' ? finished_prompt : finished_copy;
+            GtkButton *button = message == 'p' || message == 'P' ? copy_prompt : copy_transcript;
             gtk_button_set_label(button, message == 'c' || message == 'p' ? "Copied" : "Copy failed");
+            gtk_widget_set_sensitive(GTK_WIDGET(button), TRUE);
             return G_SOURCE_CONTINUE;
         }
         if (status == G_IO_STATUS_AGAIN) return G_SOURCE_CONTINUE;
@@ -164,7 +169,8 @@ static gboolean annotation_key(GtkEventControllerKey *keys, guint key, guint cod
 }
 
 static void clicked(GtkButton *button, gpointer choice) {
-    if (meeting_finished() && (!strcmp(choice, "copy") || !strcmp(choice, "prompt"))) {
+    if (copy_transcript && (!strcmp(choice, "copy") || !strcmp(choice, "prompt"))) {
+        gtk_widget_set_sensitive(GTK_WIDGET(button), FALSE);
         gtk_button_set_label(button, "Copying…");
         announce(choice);
         return;
@@ -180,6 +186,11 @@ static GtkButton *add_button(GtkBox *buttons, const char *label, const char *cho
     g_signal_connect(button, "clicked", G_CALLBACK(clicked), (gpointer)choice);
     gtk_box_append(buttons, button);
     return GTK_BUTTON(button);
+}
+
+static void add_copy_actions(GtkBox *buttons) {
+    copy_transcript = add_button(buttons, "Copy transcript", "copy", FALSE);
+    copy_prompt = add_button(buttons, "Copy agent prompt", "prompt", FALSE);
 }
 
 static void place_x11(GdkSurface *surface) {
@@ -257,7 +268,7 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
         GtkWidget *heading = gtk_label_new(name);
         gtk_widget_add_css_class(heading, "call-name");
         gtk_label_set_xalign(GTK_LABEL(heading), 0);
-        if (annotation_panel() || meeting_finished()) {
+        if (annotation_panel() || meeting_finished() || meeting_live()) {
             gtk_label_set_ellipsize(GTK_LABEL(heading), PANGO_ELLIPSIZE_END);
             gtk_label_set_max_width_chars(GTK_LABEL(heading), 32);
         }
@@ -291,8 +302,15 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
         char time[96];
         g_snprintf(time, sizeof(time), "%s · %d:%02d", summary(), seconds / 60, seconds % 60);
         gtk_label_set_text(detail, time);
-        finished_copy = add_button(buttons, "Copy transcript", "copy", FALSE);
-        finished_prompt = add_button(buttons, "Copy agent prompt", "prompt", FALSE);
+        add_copy_actions(buttons);
+    } else if (meeting_live()) {
+        GtkBox *copies = GTK_BOX(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7));
+        gtk_widget_set_halign(GTK_WIDGET(copies), GTK_ALIGN_END);
+        gtk_widget_set_margin_top(GTK_WIDGET(copies), 8);
+        add_copy_actions(copies);
+        gtk_box_append(GTK_BOX(card), GTK_WIDGET(copies));
+        add_button(buttons, "Stop & Save", "stop", FALSE);
+        timer = TRUE;
     } else if (annotation_send()) {
         annotation_window = window;
         annotation_layer = x11 || layer_shell;
@@ -347,7 +365,9 @@ static void invoked(GDBusConnection *connection, const gchar *sender, const gcha
         if (!strcmp(choice, "default") || !strcmp(choice, "open")) action = "open";
         else if (!strcmp(choice, "copy")) action = "copy";
         else if (!strcmp(choice, "prompt")) action = "prompt";
-    } else if (!strcmp(choice, "record")) action = "record";
+    } else if (meeting_live() && !strcmp(choice, "copy")) action = "copy-once";
+    else if (meeting_live() && !strcmp(choice, "prompt")) action = "prompt-once";
+    else if (!strcmp(choice, "record")) action = "record";
     else if (!strcmp(choice, "dismiss")) action = "dismiss";
     else if (!strcmp(choice, "more")) action = "more";
     else if (!strcmp(choice, "back")) action = "back";
@@ -406,10 +426,15 @@ static gboolean show_notification(const char *name) {
     } else {
         notification_button(&actions, "stop", "Stop & Save");
         if (ending) notification_button(&actions, "keep", "Keep recording");
+        if (meeting_live()) {
+            notification_button(&actions, "copy", "Copy transcript");
+            notification_button(&actions, "prompt", "Copy agent prompt");
+        }
     }
     const char *title = options() ? name : summary();
     char *body = meeting_finished() ? g_markup_printf_escaped("%s · %d:%02d", name, seconds / 60, seconds % 60) :
-        ending ? g_strdup_printf("%s · Stops in %d seconds", name, seconds) : g_strdup(options() ? summary() : name);
+        ending ? g_strdup_printf("%s · Stops in %d seconds", name, seconds) :
+        meeting_live() ? g_markup_escape_text(name, -1) : g_strdup(options() ? summary() : name);
     int timeout = meeting_finished() ? finished_seconds * 1000 : offer || ending ? seconds * 1000 : options() ? 0 : -1;
     guint subscription = g_dbus_connection_signal_subscribe(connection, bus, bus, "ActionInvoked",
         path, NULL, G_DBUS_SIGNAL_FLAGS_NONE, invoked, NULL, NULL);

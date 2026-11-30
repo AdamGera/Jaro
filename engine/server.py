@@ -47,7 +47,10 @@ from meeting_echo import reduce_mixed_echo
 from meeting_retention import readable_source
 from meeting_transcript import FRAME as MEETING_FRAME, RATE as MEETING_RATE, read_window, merge_sources
 from saved_dictations import shared_vocabulary
-from saved_meetings import export_name, get_meeting, latest_transcript, meeting_detail, read_portable_live_meeting, render_export, saved_meeting_clipboard
+from saved_meetings import (
+    export_name, get_meeting, latest_transcript, markdown_turns, meeting_detail,
+    read_portable_live_meeting, render_export, saved_meeting_clipboard,
+)
 from sdk_discovery import SDK_MAX_REQUESTS, SDK_MAX_UPLOAD, SDK_VERSION, publish_sdk, remove_sdk, sdk_proof
 
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request
@@ -859,7 +862,7 @@ async def lifespan(app: FastAPI):
                                               browser_pages=browser_pages)
             call_tasks = [asyncio.create_task(state.portable_calls.run()),
                           asyncio.create_task(watch_desktop_calls(
-                              state.portable_calls, lambda key, action: finished_meeting_action(state, key, action)
+                              state.portable_calls, lambda control, action: meeting_card_action(state, control, action)
                           ))]
         if portable:
             tray_directory = Path(os.environ.get("JARO_DESKTOP_TRAY", ""))
@@ -4770,25 +4773,45 @@ async def copy_latest_portable_meeting(state):
     return {"id": key, "copied": True}
 
 
-async def finished_meeting_action(state, key, action):
+async def meeting_card_action(state, control, action):
     from desktop_clipboard import copy_text
 
+    key = str(control.key)
+    live = control.mode != "finished"
     try:
         if state.draining:
             raise HTTPException(409, "Jaro is preparing to close.")
-        if action == b"copy":
-            await copy_text(await run_in_threadpool(saved_meeting_clipboard, state.library, key))
-            return
-        meeting = await run_in_threadpool(meeting_completion, state.library, key)
-        if meeting["status"] != "complete" or not meeting["hasSpeech"]:
+        capture = state.portable_recording if live else None
+        if live and (not capture or str(capture.key) != key or not getattr(capture, "meeting_metadata", None)):
             raise MissingSession(key)
+        if action == b"copy":
+            if live:
+                snapshot = portable_live_meeting(state)
+
+                def live_text():
+                    meeting = read_portable_live_meeting(state.library.root, snapshot)
+                    detail = meeting_detail(get_meeting(state.library, key, live=meeting, staged=False))
+                    return "\n\n".join(markdown_turns(turn for turn in detail["turns"] if turn["text"].strip()))
+
+                text = await run_in_threadpool(live_text)
+                if not text or state.portable_recording is not capture or state.draining:
+                    raise MissingSession(key)
+            else:
+                text = await run_in_threadpool(saved_meeting_clipboard, state.library, key)
+            await copy_text(text)
+            return
+        if not live:
+            meeting = await run_in_threadpool(meeting_completion, state.library, key)
+            if meeting["status"] != "complete" or not meeting["hasSpeech"]:
+                raise MissingSession(key)
         if action == b"open":
             run_portable_window_command(state, PortableWindowCommand(action="show", pane="meeting-library"), session=key)
         elif action == b"prompt":
             cli = portable_cli_path()
             command = "& '" + cli.replace("'", "''") + "'" if os.name == "nt" and cli != "jardctl" else shlex.quote(cli)
+            status = " This meeting is still recording. Re-read it for new turns as they become available." if live else ""
             await copy_text(
-                f"Use Jaro’s local transcript to answer questions about this meeting ({key}).\n\n"
+                f"Use Jaro’s local transcript to answer questions about this meeting ({key}).{status}\n\n"
                 f"Read it with {command} meetings show {key} --md\n"
                 f"Search it with {command} meetings search --meeting {key} \"keyword\"\n\n"
                 "Cite timestamps. Ask before sharing recording content outside this chat."

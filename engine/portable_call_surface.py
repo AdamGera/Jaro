@@ -13,15 +13,17 @@ from fastapi import HTTPException
 from portable_calls import OFFER_ACTIONS, POLICY_ACTIONS, recording_label
 
 logger = logging.getLogger(__name__)
+LIVE_CARD_MODES = ("recording", "automatic")
+COPY_ACTIONS = (b"copy", b"prompt")
 ACTIONS = {
     "offer": tuple(action.encode("ascii") for action in OFFER_ACTIONS),
     "offer-options": tuple(action.encode("ascii") for action in POLICY_ACTIONS),
-    "recording": (b"stop",),
-    "automatic": (b"stop",),
+    "recording": (b"stop", *COPY_ACTIONS),
+    "automatic": (b"stop", *COPY_ACTIONS),
     "ending": (b"stop", b"keep"),
     "switching": (b"stop", b"keep"),
     "saving": (),
-    "finished": (b"open", b"copy", b"prompt"),
+    "finished": (b"open", *COPY_ACTIONS),
 }
 
 
@@ -61,7 +63,7 @@ def current_control(watcher):
     return None if watcher.state.portable_recording else watcher.completion_notice
 
 
-async def act(watcher, control, action, finished=None):
+async def act(watcher, control, action, meeting_action=None):
     if action not in ACTIONS[control.mode] or current_control(watcher) != control:
         return False
     try:
@@ -70,10 +72,10 @@ async def act(watcher, control, action, finished=None):
             await watcher.answer(control.key, action.decode("ascii"), ())
         elif action == b"keep":
             watcher.keep_recording(control.key)
-        elif control.mode == "finished":
-            if finished is None:
+        elif action == b"open" or action in COPY_ACTIONS:
+            if meeting_action is None:
                 return False
-            await finished(control.key, action)
+            await meeting_action(control, action)
         else:
             await watcher.stop(control.key)
         return True
@@ -83,29 +85,42 @@ async def act(watcher, control, action, finished=None):
     return False
 
 
-async def present(watcher, executable, control, finished=None):
+async def present(watcher, executable, control, meeting_action=None):
     options = ("always",) if control.can_always else ()
     child = await asyncio.create_subprocess_exec(
         executable, control.mode, control.name, str(control.seconds(watcher.clock())), *options,
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
+
+    async def reply_to_copy(action, *, busy=False):
+        copied = not busy and await act(watcher, control, action, meeting_action)
+        with suppress(BrokenPipeError, ConnectionResetError):
+            child.stdin.write(action[:1] if copied else action[:1].upper())
+            await child.stdin.drain()
+
     line = b""
+    copying = None
     try:
         while current_control(watcher) == control:
             try:
                 line = (await asyncio.wait_for(child.stdout.readline(), timeout=0.25)).rstrip(b"\r\n")
             except TimeoutError:
                 continue
-            if control.mode == "finished" and line in (b"copy", b"prompt"):
-                copied = await act(watcher, control, line, finished)
-                with suppress(BrokenPipeError, ConnectionResetError):
-                    child.stdin.write(line[:1] if copied else line[:1].upper())
-                    await child.stdin.drain()
+            if line in COPY_ACTIONS and line in ACTIONS[control.mode]:
+                if control.mode == "finished":
+                    await reply_to_copy(line)
+                elif copying and not copying.done():
+                    await reply_to_copy(line, busy=True)
+                else:
+                    copying = asyncio.create_task(reply_to_copy(line))
                 line = b""
                 continue
             break
     finally:
+        if copying:
+            copying.cancel()
+            await asyncio.gather(copying, return_exceptions=True)
         child.stdin.close()
         try:
             await asyncio.wait_for(child.wait(), timeout=3)
@@ -119,7 +134,7 @@ async def present(watcher, executable, control, finished=None):
     return line
 
 
-async def watch_desktop_calls(watcher, finished):
+async def watch_desktop_calls(watcher, meeting_action):
     helper = Path(os.environ.get("JARO_CALL_SURFACE", ""))
     if not helper.is_absolute() or not helper.is_file():
         return
@@ -136,11 +151,16 @@ async def watch_desktop_calls(watcher, finished):
             try:
                 if control.mode == "finished" and watcher.clock() - control.began >= 15:
                     continue
-                action = await present(watcher, helper, control, finished)
+                action = await present(watcher, helper, control, meeting_action)
                 if control.mode == "finished":
-                    await act(watcher, control, action, finished)
-                elif action in ACTIONS[control.mode]:
-                    task = asyncio.create_task(act(watcher, control, action))
+                    await act(watcher, control, action, meeting_action)
+                    continue
+                if control.mode in LIVE_CARD_MODES and action in (b"copy-once", b"prompt-once"):
+                    # A notification action can dismiss the card. Restore its Stop control.
+                    action = action.removesuffix(b"-once")
+                    shown = None
+                if action in ACTIONS[control.mode]:
+                    task = asyncio.create_task(act(watcher, control, action, meeting_action))
                     actions.add(task)
                     task.add_done_callback(actions.discard)
             except (OSError, ValueError):

@@ -39,6 +39,8 @@ Choose **Copy agent prompt** in the workspace toolbar for a saved Session or Mee
 
 When a recorded meeting's transcript is ready, its card can open that meeting directly, copy its transcript, or copy its agent prompt. The card stays open while you hover over it. Linux desktops that use system notifications show these actions in the notification.
 
+During a meeting on Windows or Linux, the recording card can copy the timestamped transcript so far or an agent prompt for that meeting. Use **Stop & Save** on the same card when you are done.
+
 Jaro preserves external edits to managed Markdown. If an editor saves while a descriptive filename is changing, both filenames may remain so the edited copy stays available.
 
 Automatic meeting expiry moves the library recording to Trash and keeps exported transcripts and notes in their folders. Choosing **Move to Trash** on a finished meeting also moves its unchanged automatic exports.
