@@ -21,6 +21,7 @@ from uuid import UUID
 import httpx
 
 from annotation_agent_skill import AGENTS, manage as manage_annotation_guide
+import cli_completion
 from diagnostics import EVENT_LOG, PROCESS_LOG, open_log, tail_log
 from dictation_settings import SETTINGS_LIMIT, validate_changes
 from engine_lifecycle import PORT, URL, desktop_control_path, library_path, read_native_token, running_engine
@@ -762,6 +763,9 @@ def build_parser():
     parser.add_argument("--json", action="store_true", help="Emit machine-readable output.")
     actions = parser.add_subparsers(dest="command", required=True)
 
+    completion = actions.add_parser("completions", help="Print a shell completion script.")
+    completion.add_argument("shell", choices=cli_completion.SCRIPTS)
+
     actions.add_parser("status", parents=[json_parent], help="Check local engine and desktop status.")
     logs = actions.add_parser("logs", help="Read local diagnostic logs without opening Jaro.")
     logs.add_argument("--process", action="store_true", help="Read the engine process log.")
@@ -1128,7 +1132,14 @@ def run_status(root):
 
 def main():
     parser, dictate, annotate, annotation_start = build_parser()
+    if len(sys.argv) >= 3 and sys.argv[1] == "completions" and sys.argv[2].startswith("--query="):
+        prefix = sys.argv[2].removeprefix("--query=")
+        cli_completion.write("".join(word + "\n" for word in cli_completion.candidates(parser, sys.argv[3:], prefix)))
+        return
     args = parser.parse_args()
+    if args.command == "completions":
+        cli_completion.write(cli_completion.SCRIPTS[args.shell])
+        return
     annotation_command = args.command in ("annotate", "capture")
     if annotation_command and args.action == "start" and args.area is not None:
         if sys.platform != "linux":

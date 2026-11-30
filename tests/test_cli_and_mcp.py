@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from annotation_assets import staged_annotation_paths
+import cli_completion
 from engine_paths import ENGINE_ROOT
 import jardctl
 import meeting_mcp
@@ -149,6 +150,39 @@ class CliAndMcpTests(unittest.TestCase):
         self.assertTrue(missing["result"]["isError"])
         self.assertEqual(missing["result"]["content"][0]["text"], "Meeting not found.")
         self.assertFalse(self.library_root.exists())
+
+    def test_completion_scripts_and_queries_work_without_a_library(self):
+        for shell, registration in (
+            ("bash", "complete -o default -F"),
+            ("zsh", "compdef _jardctl jardctl"),
+            ("fish", "complete -c jardctl"),
+            ("elvish", "edit:completion:arg-completer[jardctl]"),
+            ("powershell", "Register-ArgumentCompleter -Native"),
+        ):
+            with self.subTest(shell=shell):
+                result = self.run_cli("completions", shell)
+                self.assertIn(registration, result.stdout)
+                self.assertEqual(result.stderr, "")
+        self.assertEqual(self.run_cli("completions", "--query=ch", "--json", "meetings").stdout, "chapters\n")
+        self.assertEqual(self.run_cli("completions", "--query=--s", "sessions", "show", "latest").stdout, "--srt\n")
+        self.assertEqual(self.run_cli("completions", "invalid", check=False).returncode, 2)
+        self.assertFalse(self.library_root.exists())
+
+    def test_completion_uses_the_current_command_and_option_value(self):
+        parser, *_ = jardctl.build_parser()
+        for words, prefix, expected in (
+            ([], "cap", ["capture"]),
+            (["capture", "start"], "--source=w", ["--source=window"]),
+            (["capture", "start", "--source"], "w", ["window"]),
+            (["capture", "start", "--source=window"], "--so", []),
+            (["window", "show"], "his", ["history"]),
+            (["history", "--query", "clear"], "--o", ["--offset", "--oldest-first"]),
+            (["history", "clear"], "--y", ["--yes"]),
+            (["sessions", "show", "--", "latest"], "--", []),
+            (["transcribe", "--language", "en"], "--lang", ["--language"]),
+        ):
+            with self.subTest(words=words, prefix=prefix):
+                self.assertEqual(cli_completion.candidates(parser, words, prefix), expected)
 
     def test_published_chapters_copy_their_source_across_one_continuous_turn(self):
         store = SessionStore(self.library_root)

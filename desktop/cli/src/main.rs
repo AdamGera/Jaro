@@ -34,14 +34,15 @@ use crate::time_util::frame_time;
 
 const TOP_HELP: &str = "\
 usage: jardctl [-h] [--json]
-               {status,logs,start,quit,restart,window,settings,transforms,vocabulary,launch-at-login,check-for-updates,update-channel,model,transcribe,dictation,sessions,meetings,annotate,capture,mcp,history,setup,onboarding}
+               {completions,status,logs,start,quit,restart,window,settings,transforms,vocabulary,launch-at-login,check-for-updates,update-channel,model,transcribe,dictation,sessions,meetings,annotate,capture,mcp,history,setup,onboarding}
                ...
 
 Local status, dictation, sessions, meetings, annotations, history, and file
 transcription for Jaro.
 
 positional arguments:
-  {status,logs,start,quit,restart,window,settings,transforms,vocabulary,launch-at-login,check-for-updates,update-channel,model,transcribe,dictation,sessions,meetings,annotate,capture,mcp,history,setup,onboarding}
+  {completions,status,logs,start,quit,restart,window,settings,transforms,vocabulary,launch-at-login,check-for-updates,update-channel,model,transcribe,dictation,sessions,meetings,annotate,capture,mcp,history,setup,onboarding}
+    completions         Print a shell completion script.
     status              Check local engine and desktop status.
     logs                Read local diagnostic logs without opening Jaro.
     start               Open Jaro if it is closed.

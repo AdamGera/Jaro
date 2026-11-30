@@ -7,6 +7,21 @@
 - [System Dictation setup, shortcuts, and settings](system-dictation.md)
 - [TypeScript SDK and local transcription service](../sdk/typescript/README.md)
 
+### CLI tab completion
+
+Once `jardctl` is on your PATH, run the line for your shell to enable Tab
+completion for commands, flags, and named arguments in the current terminal.
+Put the same line in your shell's startup file to enable it in new terminals.
+Jaro can stay closed.
+
+| Shell | Setup |
+| --- | --- |
+| Bash | `eval "$(jardctl completions bash)"` |
+| Zsh | `autoload -Uz compinit && compinit && eval "$(jardctl completions zsh)"` |
+| Fish | `jardctl completions fish \| source` |
+| Elvish | `eval (jardctl completions elvish \| slurp)` |
+| PowerShell | `jardctl completions powershell \| Out-String \| Invoke-Expression` |
+
 ## Develop and release
 
 - [Build Jaro for iOS and Android](../mobile/README.md)
