@@ -631,14 +631,16 @@ class WaylandPasteTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("persist_mode", self.desktop.select_options[-1])
         self.assertEqual(self.paste.restore_token, "")
 
-    async def test_paste_uses_keyboard_and_restores_all_formats(self):
+    async def test_paste_keeps_the_transcript_for_a_slow_reader_and_restores_all_formats(self):
         await self.paste.approve()
         self.assertEqual(self.desktop.devices, KEYBOARD)
         self.assertTrue(self.desktop.requested_clipboard)
         text = "The notebook is on the table. دفتر"
         delivery = asyncio.create_task(self.paste.paste(text, True, lambda: True))
         await self.key_sent()
-        self.assertEqual(await self.desktop.read_owned("text/plain;charset=utf-8"), text.encode())
+        # An app can process its queued paste after the original 500 ms window.
+        await asyncio.sleep(.75)
+        self.assertEqual(await self.desktop.read_owned("text/plain"), text.encode())
         self.assertEqual(await delivery, "Paste shortcut sent.")
         await self.paste.wait_for_restore()
         self.assertEqual(self.desktop.key_events, [(KEY_LEFTCTRL, 1), (KEY_LEFTSHIFT, 1), (KEY_V, 1),

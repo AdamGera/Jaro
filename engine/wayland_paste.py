@@ -26,7 +26,9 @@ CLIPBOARD_FORMAT_TIMEOUT = .35
 CLIPBOARD_READ_PRIORITY = {
     mime: index for index, mime in enumerate(("text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "image/png"))
 }
-RESTORE_DELAY = .5
+# An editor can receive the injected key before it is ready to process paste.
+# Restore in the background so a busy editor has time to read the transcript.
+RESTORE_DELAY = 1.5
 PASTE_SETTLE = .1
 PASTE_SENT = "Paste shortcut sent."
 PASTE_FALLBACK = "Dictation is ready. Use Copy last to paste it into your app."
