@@ -53,7 +53,7 @@ try {
 
 Send packets in order and await each push. A packet can contain up to `stream.maxPacketBytes`. Jaro admits one stream at a time and holds up to 120 seconds of pending audio while system-wide dictation takes priority. If `push()` reports `stream-backlog-full`, retry the same packet after Jaro catches up. Partial text replaces the current tentative text. Finalized segments use millisecond offsets and keep their text. Calling `finish()` includes the last samples, even when they fall short of a preview window.
 
-The SDK renews the stream’s ten-second lease while the handle is open. Call `finish()` or `cancel()` when you are done. An expired stream discards pending audio and ends with an error event. The app keeps the most recent stream’s events in memory until the next stream starts. This workflow uses the running app’s speech model and creates no Sessions, saved dictations, or clipboard entries.
+The SDK renews the stream’s ten-second lease while the handle is open, including while `finish()` waits for queued audio. Call `finish()` or `cancel()` when you are done. An expired stream discards pending audio and ends with a `lease-expired` event. The app keeps the most recent stream’s events in memory until the next stream starts. This workflow uses the running app’s speech model and creates no Sessions, saved dictations, or clipboard entries.
 
 ## Record with the desktop app
 

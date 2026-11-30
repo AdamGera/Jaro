@@ -196,6 +196,32 @@ class SDKStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sum(map(len, blocks)), 19000 * 16 * 4)
             self.assertLessEqual(max(map(len, blocks)), 8000 * 16 * 4)
 
+    async def test_abandoned_finish_expires_and_releases_queued_audio(self):
+        state = self.app.state
+        state.portable_dictation.busy = True
+        with patch("sdk_audio_stream.LEASE_SECONDS", .3):
+            path, owner = await self.open()
+            self.assertEqual((await self.push(path, owner, struct.pack("<h", 1600) * 100)).status_code, 200)
+            stream = state.sdk_audio_stream
+            finish = asyncio.create_task(self.client.post(path + "finish", headers=owner))
+            try:
+                async with asyncio.timeout(2):
+                    while not stream.finishing:
+                        await asyncio.sleep(0)
+                self.assertEqual((await self.push(path, owner, b"\0\0")).status_code, 409)
+                self.assertEqual((await self.client.post(path + "heartbeat", headers=owner)).status_code, 200)
+            finally:
+                finish.cancel()
+                await asyncio.gather(finish, return_exceptions=True)
+
+            response = await self.client.get(path + "events?after=1", headers=owner)
+            self.assertTrue(response.json()["done"])
+            self.assertEqual(response.json()["events"][-1]["code"], "lease-expired")
+            self.assertFalse(stream.audio)
+            await asyncio.wait_for(asyncio.gather(*state.jobs), 2)
+            self.assertFalse(state.jobs)
+            await self.open()
+
     async def test_cancel_returns_to_finishing_client_and_fences_late_inference(self):
         entered, release = asyncio.Event(), asyncio.Event()
 

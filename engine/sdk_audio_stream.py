@@ -46,7 +46,8 @@ class AudioStream:
         self.renew()
 
     def renew(self):
-        self.require_open()
+        if self.terminal:
+            raise StreamError(409, "stream-ended", "This stream has ended.")
         if self.lease:
             self.lease.cancel()
         self.lease = asyncio.get_running_loop().call_later(
@@ -113,7 +114,7 @@ class AudioStream:
     async def finish(self):
         if not self.terminal and not self.finishing:
             self.finishing = True
-            self.lease.cancel()
+            self.renew()
             self.changed.set()
         try:
             await asyncio.wait_for(self.ended.wait(), 120)
