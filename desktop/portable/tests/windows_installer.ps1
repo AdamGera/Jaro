@@ -1,4 +1,4 @@
-# Run on a clean Windows 11 x64 test VM with the release signing chain trusted.
+# Run on a clean, offline Windows 11 x64 test VM with the release signing chain trusted.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string]$PreviousInstaller,
@@ -12,10 +12,38 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not ('JaroFixture.NativePaths' -as [type])) {
-    Add-Type -Namespace JaroFixture -Name NativePaths -MemberDefinition @'
+if (-not ('JaroFixture.InstallerNative' -as [type])) {
+    Add-Type -Namespace JaroFixture -Name InstallerNative -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true)]
 public static extern uint GetLongPathNameW(string path, System.Text.StringBuilder buffer, uint capacity);
+
+[System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true)]
+private static extern IntPtr CommandLineToArgvW(string command, out int count);
+
+[System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling = true)]
+private static extern IntPtr LocalFree(IntPtr memory);
+
+public static bool UsesWebViewProfile(string command, string profile) {
+    if (String.IsNullOrEmpty(command)) return false;
+    int count;
+    IntPtr args = CommandLineToArgvW(command, out count);
+    if (args == IntPtr.Zero) return false;
+    try {
+        const string prefix = "--user-data-dir=";
+        for (int index = 1; index < count; index++) {
+            string arg = System.Runtime.InteropServices.Marshal.PtrToStringUni(
+                System.Runtime.InteropServices.Marshal.ReadIntPtr(args, index * IntPtr.Size));
+            if (!arg.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            var buffer = new System.Text.StringBuilder(32768);
+            uint length = GetLongPathNameW(arg.Substring(prefix.Length), buffer, (uint)buffer.Capacity);
+            if (length == 0 || length >= buffer.Capacity) return false;
+            var actual = buffer.ToString().TrimEnd('\\');
+            return String.Equals(actual, profile, StringComparison.OrdinalIgnoreCase) ||
+                   String.Equals(actual, System.IO.Path.Combine(profile, "EBWebView"), StringComparison.OrdinalIgnoreCase);
+        }
+        return false;
+    } finally { LocalFree(args); }
+}
 '@
 }
 
@@ -34,6 +62,15 @@ $trial = Join-Path $app 'windows-startup-trial'
 $bin = Join-Path $app 'bin'
 $cli = Join-Path $bin 'jardctl.exe'
 $model = Join-Path $library 'model\model.safetensors'
+$webViewProfile = Join-Path $library '.webview2'
+$profileMarker = Join-Path $webViewProfile 'jaro-upgrade-test-profile.txt'
+$profileToken = [Guid]::NewGuid().ToString('N')
+$dictationPreferences = @{
+    'dictation.languages' = @('es')
+    'dictation.placement' = 'bottom'
+    'dictation.retention' = 30
+    'dictation.soundVolume' = 27
+}
 $logs = Join-Path ([IO.Path]::GetTempPath()) ("jaro-setup-" + [Guid]::NewGuid())
 
 function Assert-Check([bool]$Condition, [string]$Message) {
@@ -100,6 +137,41 @@ function Install-TestModel {
     }
 }
 
+function Set-TestPreferences {
+    $path = Join-Path $logs 'preferences.json'
+    [IO.File]::WriteAllText($path, ($dictationPreferences | ConvertTo-Json -Compress), [Text.Encoding]::ASCII)
+    $previousLibrary = $env:RUMBLE_DATA_DIR
+    try {
+        $env:RUMBLE_DATA_DIR = $library
+        $null = & $cli settings apply $path --json
+        Assert-Check ($LASTEXITCODE -eq 0) 'The installed CLI could not save the fixture settings'
+    } finally {
+        $env:RUMBLE_DATA_DIR = $previousLibrary
+    }
+}
+
+function Assert-WorkspacePreferences([string]$Step) {
+    $settings = & $cli settings get dictation. --json
+    Assert-Check ($LASTEXITCODE -eq 0) "$Step workspace could not read the saved dictation settings"
+    $settings = $settings | ConvertFrom-Json
+    foreach ($key in $dictationPreferences.Keys) {
+        $actual = ConvertTo-Json -InputObject ($settings.$key) -Compress
+        $expected = ConvertTo-Json -InputObject ($dictationPreferences[$key]) -Compress
+        Assert-Check ($actual -ceq $expected) "$Step workspace changed $key"
+    }
+    Assert-Check (Test-Path -LiteralPath $webViewProfile -PathType Container) "$Step workspace did not create its WebView2 profile"
+    $resolved = Get-LongPath $webViewProfile
+    $runningProfile = @(Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe'" |
+        Where-Object { [JaroFixture.InstallerNative]::UsesWebViewProfile($_.CommandLine, $resolved) })
+    Assert-Check ($runningProfile.Count -gt 0) "$Step workspace did not use the saved library's WebView2 profile"
+    if (-not $script:profileInitialized) {
+        [IO.File]::WriteAllText($profileMarker, $profileToken, [Text.Encoding]::ASCII)
+        $script:profileInitialized = $true
+    }
+    Assert-Check ((Test-Path -LiteralPath $profileMarker -PathType Leaf) -and
+        [IO.File]::ReadAllText($profileMarker) -ceq $profileToken) "$Step workspace lost its original WebView2 profile marker"
+}
+
 function Assert-WorkspaceSpeech([string]$Step) {
     $deadline = [DateTime]::UtcNow.AddSeconds(60)
     do {
@@ -115,6 +187,7 @@ function Assert-WorkspaceSpeech([string]$Step) {
     Assert-Check ($actualWords -ieq $expectedWords) "$Step workspace returned an unexpected transcript '$transcript'"
     $status = & $cli status --json
     Assert-Check ($LASTEXITCODE -eq 0 -and ($status | ConvertFrom-Json).engine -eq 'ready') "$Step workspace speech engine did not stay ready"
+    Assert-WorkspacePreferences $Step
 }
 
 function New-TestLibrary([string]$InstalledVersion) {
@@ -188,15 +261,19 @@ function Assert-UninstallBlocked([string]$Step, [string]$Message) {
     Assert-Installed $Version
 }
 
+function Get-LongPath([string]$Path) {
+    $expanded = [Text.StringBuilder]::new(32768)
+    $length = [JaroFixture.InstallerNative]::GetLongPathNameW($Path, $expanded, $expanded.Capacity)
+    if ($length -eq 0 -or $length -ge $expanded.Capacity) {
+        throw "Could not expand the test directory: $Path"
+    }
+    return $expanded.ToString()
+}
+
 function New-UpdateStage {
     $path = Join-Path ([IO.Path]::GetTempPath()) ('jaro-update-' + [Guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $path
-    $expanded = [Text.StringBuilder]::new(32768)
-    $length = [JaroFixture.NativePaths]::GetLongPathNameW($path, $expanded, $expanded.Capacity)
-    if ($length -eq 0 -or $length -ge $expanded.Capacity) {
-        throw "Could not expand the update staging directory: $path"
-    }
-    return $expanded.ToString()
+    Get-LongPath $path
 }
 
 function Write-UpdateIntent([string]$Stage, [string]$Source, [string]$TargetVersion, [switch]$RejectChecksum) {
@@ -223,14 +300,9 @@ function Invoke-SignedUpgrade([string]$PreviousVersion, [string]$Source, [string
 
     $previousLibrary = $env:RUMBLE_DATA_DIR
     $previousModel = $env:JARD_MODEL_DIR
-    $previousProxy = $env:HTTPS_PROXY
-    $previousNoProxy = $env:NO_PROXY
     try {
         $env:RUMBLE_DATA_DIR = $library
         $env:JARD_MODEL_DIR = $null
-        # Keep the background release check from replacing the fixture installer.
-        $env:HTTPS_PROXY = 'http://127.0.0.1:1'
-        $env:NO_PROXY = 'localhost,127.0.0.1'
         $started = & $cli start --json
         Assert-Check ($LASTEXITCODE -eq 0 -and ($started | ConvertFrom-Json).status -eq 'running') 'The previous WebView2 workspace did not connect'
         $running = @(Get-Process -Name 'Jaro' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $launcher })
@@ -266,8 +338,6 @@ function Invoke-SignedUpgrade([string]$PreviousVersion, [string]$Source, [string
     } finally {
         $env:RUMBLE_DATA_DIR = $previousLibrary
         $env:JARD_MODEL_DIR = $previousModel
-        $env:HTTPS_PROXY = $previousProxy
-        $env:NO_PROXY = $previousNoProxy
     }
 }
 
@@ -310,6 +380,7 @@ Assert-Check ($system.ProductType -eq 1 -and [int]$system.BuildNumber -ge 22000 
     $cpu.Architecture -eq 9 -and [Environment]::Is64BitProcess) 'Use a 64-bit PowerShell session on Windows 11 x64'
 Assert-Check (-not (Test-Path -LiteralPath $app) -and
     -not (Test-Path -LiteralPath $library)) 'Use a clean Windows test profile without an existing Jaro installation or library'
+Assert-Check (-not $env:WEBVIEW2_USER_DATA_FOLDER) 'Remove the WebView2 profile override to test the default library profile'
 Assert-Check ((Test-Path -LiteralPath $modelSourcePath -PathType Container) -and
     (Test-Path -LiteralPath $speechPath -PathType Leaf) -and $expectedWords.Length -gt 0) 'Provide a pinned model directory, an English speech file, and its expected transcript'
 Assert-Check ([IO.Path]::GetFileName($installerPath) -eq "Jaro-Setup-$Version-windows-x64.exe") 'Expected the Windows x64 release installer'
@@ -339,6 +410,7 @@ $null = Assert-SignedInstallation $previousVersion
 Install-TestModel
 $modelHash = (Get-FileHash -LiteralPath $model).Hash
 $recording = New-TestLibrary $previousVersion
+Set-TestPreferences
 $audioHash = (Get-FileHash -LiteralPath $recording.audio).Hash
 Assert-TestLibrary $recording $audioHash $modelHash
 Invoke-SignedUpgrade $previousVersion $upgradePath $upgradeVersion -RejectChecksum
@@ -407,4 +479,20 @@ Assert-Check ((Invoke-Setup $installerPath 'reinstall') -eq 0) 'Reinstall failed
 Assert-Installed $Version
 $null = Assert-SignedInstallation $Version
 Assert-TestLibrary $recording $audioHash $modelHash
-Write-Output "Verified install, checksum rejection and recovery, signed restart and upgrade from Jaro $previousVersion to $Version, offline speech before and after upgrade, interrupted update recovery, uninstall guards, and reinstall. Logs are in $logs."
+$previousLibrary = $env:RUMBLE_DATA_DIR
+$previousModel = $env:JARD_MODEL_DIR
+try {
+    $env:RUMBLE_DATA_DIR = $library
+    $env:JARD_MODEL_DIR = $null
+    $started = & $cli start --json
+    Assert-Check ($LASTEXITCODE -eq 0 -and ($started | ConvertFrom-Json).status -eq 'running') 'The reinstalled WebView2 workspace did not connect'
+    try { Assert-WorkspaceSpeech 'Reinstalled' }
+    finally {
+        $null = & $cli quit --json
+        Assert-Check ($LASTEXITCODE -eq 0) 'The reinstalled workspace did not quit cleanly'
+    }
+} finally {
+    $env:RUMBLE_DATA_DIR = $previousLibrary
+    $env:JARD_MODEL_DIR = $previousModel
+}
+Write-Output "Verified install, checksum rejection and recovery, signed restart and upgrade from Jaro $previousVersion to $Version, offline speech, saved settings and WebView2 profile, interrupted update recovery, uninstall guards, and reinstall. Logs are in $logs."
