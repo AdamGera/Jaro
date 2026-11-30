@@ -247,10 +247,10 @@ def list_drafts(folder):
     return sorted(drafts, key=lambda row: row["modified"], reverse=True)
 
 
-def capture_active(folder):
+def capture_active(folder, patterns=("*.recording", "*.dictation")):
     import fcntl
 
-    for pattern in ("*.recording", "*.dictation"):
+    for pattern in patterns:
         for marker in folder.glob(pattern):
             try:
                 with marker.open("rb") as claim:

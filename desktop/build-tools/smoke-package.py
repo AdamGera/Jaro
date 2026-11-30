@@ -598,12 +598,15 @@ def run(app, model_source, rust_model=None):
             sdk_record = library / ".jard-sdk.json"
             assert sdk_file.is_file() and sdk_record.stat().st_mode & 0o777 == 0o600
             if node := shutil.which("node"):
-                subprocess.run([node, "--input-type=module", "-", str(sdk_file), str(audio), str(library)], check=True,
+                pcm = work / "sdk-stream.pcm"
+                helper("ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(audio),
+                       "-ac", "1", "-ar", "16000", "-f", "s16le", str(pcm))
+                subprocess.run([node, "--input-type=module", "-", str(sdk_file), str(audio), str(library), str(pcm)], check=True,
                                text=True, timeout=50, input=r"""
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import { pathToFileURL } from "node:url"
-const [modulePath, file, library] = process.argv.slice(2)
+const [modulePath, file, library, pcmPath] = process.argv.slice(2)
 const { connect } = await import(pathToFileURL(modulePath).href)
 const client = await connect({ library })
 assert.equal(await client.health().then(health => health.status), "ready")
@@ -613,6 +616,22 @@ const result = await client.transcribe(await readFile(file), { languages: ["en"]
 assert.match(result.transcript, /library/i)
 assert.ok(result.durationMs > 1000 && result.durationMs < 15000)
 console.log("Packaged Node SDK verified endpoint ownership and transcribed real audio with Rumble2 Flash.")
+assert.equal((await client.capabilities()).streams, true)
+const stream = await client.streams.start({ languages: ["en"] })
+const observer = stream.events[Symbol.asyncIterator]()
+assert.equal((await observer.next()).value.type, "ready")
+const pcm = await readFile(pcmPath)
+await stream.push(pcm)
+const partial = (await observer.next()).value
+assert.equal(partial.type, "partial")
+assert.match(partial.tentative, /library/i)
+const finished = await stream.finish()
+assert.match(finished.transcript, /library/i)
+assert.equal(finished.durationMs, Math.round(pcm.length / 32))
+assert.equal((await observer.next()).value.type, "segment")
+assert.deepEqual((await observer.next()).value, { type: "final", ...finished })
+assert.equal((await observer.next()).done, true)
+console.log("Packaged Node SDK streamed caller-supplied PCM and verified a partial before Finish and the exact final duration.")
 """)
                 with api("/api/sessions") as response:
                     assert not json.load(response), "SDK transcription must not save a Session."

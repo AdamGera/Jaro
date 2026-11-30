@@ -186,7 +186,7 @@ def trim_boundary_overlap(previous_text: str, next_text: str, *, max_words: int 
 class LiveWindowPlanner:
     """Decides when to emit fast tentative previews, commit stable windows, or skip backlog."""
 
-    def __init__(self, rate: int):
+    def __init__(self, rate: int, *, max_backlog_seconds: float = MAX_BACKLOG_SECONDS):
         if rate <= 0 or rate % (1000 // FRAME_MS) != 0:
             raise ValueError("Sample rate must divide cleanly into 20 ms frames.")
         self.rate = rate
@@ -197,7 +197,7 @@ class LiveWindowPlanner:
         self.min_commit = self._snap(MIN_COMMIT_SECONDS)
         self.max_commit = self._snap(MAX_COMMIT_SECONDS)
         self.silence_advance = self._snap(SILENCE_ADVANCE_SECONDS)
-        self.max_backlog = self._snap(MAX_BACKLOG_SECONDS)
+        self.max_backlog = self._snap(max_backlog_seconds)
         self.cursor = 0
         self.last_tentative_end = 0
 

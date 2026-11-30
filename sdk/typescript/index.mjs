@@ -93,11 +93,12 @@ async function discoverFile(path) {
   return record
 }
 
-function exchange(port, agent, path, { token, owner, body, method = body ? "POST" : "GET", signal, timeoutMs = 3000, verifiedSocket } = {}) {
+function exchange(port, agent, path, { token, owner, streamOwner, body, method = body ? "POST" : "GET", signal, timeoutMs = 3000, verifiedSocket } = {}) {
   return new Promise((resolve, reject) => {
     const headers = {}
     if (token) headers.Authorization = `Bearer ${token}`
     if (owner) headers["X-Jard-Dictation-Token"] = owner
+    if (streamOwner) headers["X-Jard-Stream-Token"] = streamOwner
     if (body) {
       headers["Content-Type"] = "application/octet-stream"
       headers["Content-Length"] = body.byteLength
@@ -270,6 +271,72 @@ function recordingFor(record, { id, ownerToken, sampleRate }) {
   })
 }
 
+function streamFor(record, { id, ownerToken, sampleRate, sampleFormat, leaseMs, maxPacketBytes }) {
+  if (typeof id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)
+      || typeof ownerToken !== "string" || !/^[0-9a-f]{64}$/.test(ownerToken)
+      || sampleRate !== 16000 || !["s16le", "f32le"].includes(sampleFormat)
+      || !Number.isInteger(leaseMs) || leaseMs < 1000 || leaseMs > 60_000
+      || !Number.isInteger(maxPacketBytes) || maxPacketBytes < 4 || maxPacketBytes > 262_144) {
+    throw new JardSDKError("invalid-response", "Jaro returned an invalid audio stream handle.")
+  }
+  const send = (path, options) => verifiedExchange(record, `/streams/${id}/${path}`, { ...options, streamOwner: ownerToken })
+  let timer
+  let ended = false
+  function stopLease() {
+    ended = true
+    clearTimeout(timer)
+  }
+  function schedule() {
+    timer = setTimeout(async () => {
+      try {
+        await send("heartbeat", { method: "POST" })
+      } catch (error) {
+        if (["stream-ended", "stream-not-found", "engine-stopping", "not-running"].includes(error.code)) stopLease()
+      } finally {
+        if (!ended) schedule()
+      }
+    }, Math.floor(leaseMs / 3)).unref()
+  }
+  schedule()
+
+  async function* observe() {
+    let cursor = 0
+    for (;;) {
+      const page = await send(`events?after=${cursor}`, { timeoutMs: 6000 })
+      if (!Array.isArray(page.events) || page.cursor !== cursor + page.events.length
+          || typeof page.done !== "boolean") {
+        throw new JardSDKError("invalid-response", "Jaro returned an invalid audio stream cursor.")
+      }
+      cursor = page.cursor
+      if (page.done) stopLease()
+      yield* page.events
+      if (page.done) return
+    }
+  }
+  return Object.freeze({
+    id, sampleRate, sampleFormat, maxPacketBytes,
+    events: { [Symbol.asyncIterator]: observe },
+    async push(audio, { signal } = {}) {
+      const body = audio instanceof ArrayBuffer ? Buffer.from(audio)
+        : audio instanceof Uint8Array ? Buffer.from(audio.buffer, audio.byteOffset, audio.byteLength) : null
+      if (!body?.byteLength || body.byteLength % (sampleFormat === "s16le" ? 2 : 4) !== 0) {
+        throw new JardSDKError("invalid-audio", "Pass a nonempty packet containing whole PCM samples.")
+      }
+      if (body.byteLength > maxPacketBytes) throw new JardSDKError("audio-too-large", "Split the PCM into smaller packets.")
+      await send("audio", { body, signal, timeoutMs: 8000 })
+    },
+    async finish({ signal } = {}) {
+      const result = await send("finish", { method: "POST", signal, timeoutMs: 125_000 })
+      stopLease()
+      return result
+    },
+    async cancel({ signal } = {}) {
+      await send("cancel", { method: "POST", signal })
+      stopLease()
+    },
+  })
+}
+
 export async function connect({ library = defaultLibrary(), signal } = {}) {
   signal?.throwIfAborted()
   const record = process.platform === "win32" ? await discoverWindows(library, signal) : await discoverFile(library)
@@ -279,6 +346,20 @@ export async function connect({ library = defaultLibrary(), signal } = {}) {
   await verifiedExchange(record, "/health", { signal })
   return Object.freeze({
     ...clientFor(record),
+    streams: Object.freeze({
+      async start({ sampleFormat = "s16le", languages = [], signal } = {}) {
+        if (!["s16le", "f32le"].includes(sampleFormat)) {
+          throw new JardSDKError("invalid-audio", "Use s16le or f32le PCM.")
+        }
+        if (!Array.isArray(languages) || languages.some(language => typeof language !== "string")) {
+          throw new JardSDKError("invalid-language", "Pass the language codes as an array.")
+        }
+        const query = new URLSearchParams({ sampleFormat })
+        for (const language of languages) query.append("language", language)
+        const result = await verifiedExchange(record, "/streams?" + query, { method: "POST", signal })
+        return streamFor(record, result)
+      },
+    }),
     dictation: Object.freeze({
       async start({ source = "SDK", languages = [], signal } = {}) {
         if (typeof source !== "string" || source.length > 80 || !source.trim()) {

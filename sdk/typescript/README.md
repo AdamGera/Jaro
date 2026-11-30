@@ -29,6 +29,32 @@ Transcription accepts a `Uint8Array` or `ArrayBuffer` and returns final text and
 
 File transcription creates no Session or history entry and never pastes. Aborting a request disconnects the client. An inference block already in progress finishes before Jaro discards the request’s temporary audio.
 
+## Stream your own audio
+
+When `capabilities().streams` is true, send 16 kHz mono PCM to the running desktop app and read live transcription events. Request `s16le` for signed 16-bit samples or `f32le` for 32-bit floating-point samples. Supply each packet as bytes with little-endian samples.
+
+```js
+const stream = await jard.streams.start({ sampleFormat: "s16le", languages: ["en"] })
+const updates = (async () => {
+  for await (const event of stream.events) {
+    if (event.type === "partial") console.log(event.tentative)
+    if (event.type === "segment") console.log(event.startMs, event.text)
+  }
+})()
+try {
+  for await (const pcm of pcmPackets) await stream.push(pcm)
+  const { transcript, segments, durationMs } = await stream.finish()
+  console.log(transcript, segments, durationMs)
+  await updates
+} finally {
+  await stream.cancel().catch(() => {})
+}
+```
+
+Send packets in order and await each push. A packet can contain up to `stream.maxPacketBytes`. Jaro admits one stream at a time and holds up to 120 seconds of pending audio while system-wide dictation takes priority. If `push()` reports `stream-backlog-full`, retry the same packet after Jaro catches up. Partial text replaces the current tentative text. Finalized segments use millisecond offsets and keep their text. Calling `finish()` includes the last samples, even when they fall short of a preview window.
+
+The SDK renews the stream’s ten-second lease while the handle is open. Call `finish()` or `cancel()` when you are done. An expired stream discards pending audio and ends with an error event. The app keeps the most recent stream’s events in memory until the next stream starts. This workflow uses the running app’s speech model and creates no Sessions, saved dictations, or clipboard entries.
+
 ## Record with the desktop app
 
 `connect()` can use Jaro’s microphone access and its selected input device. If `capabilities().serviceCapture` is `true`, request a take when the user chooses to record. The desktop app refuses the request if it needs microphone access or another capture is active. On Windows and Linux, takes last up to two minutes.

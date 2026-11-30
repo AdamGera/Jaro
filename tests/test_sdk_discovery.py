@@ -1,7 +1,9 @@
 import asyncio
 import base64
 from collections import deque
+from contextlib import nullcontext
 import json
+import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -18,10 +20,11 @@ from starlette.datastructures import State
 from starlette.requests import ClientDisconnect
 
 from sdk_discovery import SDK_DISCOVERY, SDK_MAX_REQUESTS, publish_sdk, read_sdk_record, remove_sdk, sdk_identity, sdk_proof
+from sdk_audio_stream import MAX_PACKET_BYTES
 from sdk_embedded import owned_service, read_ready, sdk_service_status, sdk_transcription
 from portable_sdk_capture import PortableSDKCapture
 from portable_workspace import BOOTSTRAP, configure_workspace
-from server import app, portable_work_in_progress, quiesce_update, sdk_router
+from server import SpeechInference, app, portable_work_in_progress, quiesce_update, sdk_router
 
 
 class EmbeddedStartupTests(unittest.TestCase):
@@ -75,6 +78,148 @@ print(record[40:], flush=True)
                     read_ready(child, 0.05)
             finally:
                 child.stdin.close()
+
+
+class SDKStreamTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.app = FastAPI()
+        self.app.include_router(sdk_router)
+        state = self.app.state
+        state.sdk = {"token": "a" * 64}
+        state.status = "ready"
+        state.draining = False
+        state.jobs = set()
+        state.inference = SpeechInference()
+        state.portable_dictation = SimpleNamespace(busy=False)
+        state.insights = SimpleNamespace(model=SimpleNamespace(audio_priority=nullcontext))
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app),
+                                        base_url="http://127.0.0.1/api/sdk/v1")
+        self.addAsyncCleanup(self.client.aclose)
+        self.auth = {"Authorization": "Bearer " + state.sdk["token"]}
+        vocabulary = patch("server.speech_vocabulary", return_value=("test phrase",))
+        vocabulary.start()
+        self.addCleanup(vocabulary.stop)
+
+    async def asyncTearDown(self):
+        jobs = tuple(self.app.state.jobs)
+        for task in jobs:
+            task.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+
+    async def open(self, sample_format="s16le"):
+        response = await self.client.post("streams", headers=self.auth,
+                                          params={"sampleFormat": sample_format, "sampleRate": 16000, "language": "en"})
+        self.assertEqual(response.status_code, 201, response.text)
+        result = response.json()
+        return "streams/" + result["id"] + "/", {**self.auth, "X-Jard-Stream-Token": result["ownerToken"]}
+
+    async def push(self, path, headers, pcm):
+        return await self.client.post(path + "audio", content=pcm, headers={**headers,
+                                      "Content-Type": "application/octet-stream"})
+
+    async def test_stream_yields_to_dictation_then_emits_partial_segment_and_exact_final_tail(self):
+        self.assertEqual((await self.client.post("streams")).status_code, 401)
+        self.assertEqual((await self.client.post("streams", headers={**self.auth, "Origin": "https://example.com"})).status_code, 403)
+        self.assertEqual((await self.client.post("streams", headers=self.auth, params={"sampleRate": 8000})).status_code, 400)
+        self.app.state.portable_dictation.busy = True
+        voice = struct.pack("<hh", -1600, 1600)
+        with patch("server.decode_pcm", side_effect=[{"text": "First"}, {"text": "First phrase."}, {"text": "Tail."}]) as decode:
+            path, owner = await self.open()
+            self.assertEqual((await self.client.post("streams", headers=self.auth)).status_code, 409)
+            self.assertEqual((await self.client.get(path + "events", headers=self.auth)).status_code, 404)
+            self.assertEqual((await self.push(path, owner, voice * 22400)).status_code, 200)
+            await asyncio.sleep(.12)
+            decode.assert_not_awaited()
+            self.app.state.portable_dictation.busy = False
+            ready = (await self.client.get(path + "events", headers=owner)).json()
+            self.assertEqual(ready["events"][0]["type"], "ready")
+            if ready["cursor"] > 1:
+                partial = ready["events"][1]
+            else:
+                partial, = (await self.client.get(path + "events?after=1", headers=owner)).json()["events"]
+            self.assertEqual(partial, {"type": "partial", "segment": 0, "stable": "", "tentative": "First"})
+
+            # A real pause commits the first window while recording continues.
+            self.assertEqual((await self.push(path, owner, bytes(2 * 14400))).status_code, 200)
+            segment, = (await self.client.get(path + "events?after=2", headers=owner)).json()["events"]
+            self.assertEqual(segment["type"], "segment")
+            self.assertEqual(segment["text"], "First phrase.")
+            self.assertGreater(segment["endMs"], 2500)
+            self.assertEqual((await self.push(path, owner, voice * 3051)).status_code, 200)
+            result = (await self.client.post(path + "finish", headers=owner)).json()
+            self.assertEqual(result["transcript"], "First phrase. Tail.")
+            self.assertEqual(result["durationMs"], round((44800 + 14400 + 6102) / 16))
+            self.assertEqual(result["segments"][-1]["startMs"], segment["endMs"])
+            self.assertEqual(result["segments"][-1]["endMs"], result["durationMs"])
+            self.assertEqual(result, (await self.client.post(path + "finish", headers=owner)).json())
+            end = (await self.client.get(path + "events?after=3", headers=owner)).json()
+            self.assertTrue(end["done"])
+            self.assertEqual(end["events"][-1], {"type": "final", **result})
+            self.assertEqual(decode.await_args.args[2], ("en",))
+            self.assertEqual(decode.await_args.kwargs["vocabulary"], ("test phrase",))
+
+    async def test_bad_audio_is_rejected_and_idle_or_cancelled_stream_releases_its_slot(self):
+        with patch("sdk_audio_stream.LEASE_SECONDS", .2):
+            path, owner = await self.open("f32le")
+            self.assertEqual((await self.push(path, owner, b"abc")).status_code, 400)
+            self.assertEqual((await self.push(path, owner, struct.pack("<f", float("nan")))).status_code, 400)
+            self.assertEqual((await self.push(path, owner, bytes(MAX_PACKET_BYTES + 4))).status_code, 413)
+            response = await self.client.get(path + "events?after=1", headers=owner)
+            self.assertTrue(response.json()["done"])
+            self.assertEqual(response.json()["events"][-1]["code"], "lease-expired")
+            self.assertFalse(self.app.state.sdk_audio_stream.audio)
+        next_path, next_owner = await self.open("f32le")
+        self.assertEqual((await self.push(next_path, next_owner, struct.pack("<f", 2.0))).status_code, 200)
+        self.assertEqual(self.app.state.sdk_audio_stream.audio, struct.pack("<f", 1.0))
+        cancel = await self.client.post(next_path + "cancel", headers=next_owner)
+        self.assertEqual(cancel.status_code, 200)
+        self.assertFalse(self.app.state.sdk_audio_stream.audio)
+        self.assertEqual((await self.client.post(next_path + "finish", headers=next_owner)).json()["detail"]["code"],
+                         "stream-cancelled")
+
+    async def test_stream_keeps_pending_audio_after_dictation_and_rejects_overflow_before_accepting_it(self):
+        state = self.app.state
+        state.portable_dictation.busy = True
+        voice = struct.pack("<hh", -1600, 1600)
+        with patch("sdk_audio_stream.BACKLOG_SECONDS", 20), patch("server.decode_pcm", return_value={"text": "Speech."}) as decode:
+            path, owner = await self.open()
+            for seconds in (7, 7, 5):
+                self.assertEqual((await self.push(path, owner, voice * (8000 * seconds))).status_code, 200)
+            too_much = await self.push(path, owner, voice * 24000)
+            self.assertEqual(too_much.status_code, 429)
+            self.assertEqual(too_much.json()["detail"]["code"], "stream-backlog-full")
+            decode.assert_not_awaited()
+            state.portable_dictation.busy = False
+            done = (await self.client.post(path + "finish", headers=owner)).json()
+            self.assertEqual(done["durationMs"], 19000)
+            blocks = [call.args[1] for call in decode.await_args_list]
+            self.assertEqual(sum(map(len, blocks)), 19000 * 16 * 4)
+            self.assertLessEqual(max(map(len, blocks)), 8000 * 16 * 4)
+
+    async def test_cancel_returns_to_finishing_client_and_fences_late_inference(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def decode(*args, **options):
+            entered.set()
+            await release.wait()
+            return {"text": "Late text"}
+
+        with patch("server.decode_pcm", side_effect=decode):
+            path, owner = await self.open()
+            self.assertEqual((await self.push(path, owner, struct.pack("<h", 1600) * 100)).status_code, 200)
+            finish = asyncio.create_task(self.client.post(path + "finish", headers=owner))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                self.assertEqual((await self.client.post(path + "cancel", headers=owner)).status_code, 200)
+                result = await asyncio.wait_for(finish, 2)
+                self.assertEqual(result.json()["detail"]["code"], "stream-cancelled")
+                self.assertEqual((await self.client.post("streams", headers=self.auth)).status_code, 409)
+            finally:
+                release.set()
+                await asyncio.gather(finish, *self.app.state.jobs, return_exceptions=True)
+            events = (await self.client.get(path + "events?after=1", headers=owner)).json()
+            self.assertEqual(events["events"], [{"type": "cancelled"}])
+            await self.open()
 
 
 class SDKDiscoveryTests(unittest.IsolatedAsyncioTestCase):

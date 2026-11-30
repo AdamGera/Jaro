@@ -52,6 +52,7 @@ from saved_meetings import (
     read_portable_live_meeting, render_export, saved_meeting_clipboard,
 )
 from sdk_discovery import SDK_MAX_REQUESTS, SDK_MAX_UPLOAD, SDK_VERSION, publish_sdk, remove_sdk, sdk_proof
+from sdk_audio_stream import AudioStream, LEASE_SECONDS, MAX_PACKET_BYTES, StreamError
 
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
@@ -6619,6 +6620,7 @@ async def sdk_capabilities(request: Request):
     except HTTPException:
         available = False
     return {"apiVersion": SDK_VERSION, "transcription": True, "serviceCapture": available is True,
+            "streams": not getattr(request.app.state, "sdk_embedded", False),
             "maxUploadBytes": SDK_MAX_UPLOAD, "maxAudioSeconds": MAX_AUDIO_SECONDS}
 
 
@@ -6709,6 +6711,100 @@ async def sdk_control_dictation(request: Request, capture: UUID, action: str, cu
     return await sdk_desktop_request(request.app.state, "sdk-" + action, capture=str(capture), owner=owner, cursor=cursor)
 
 
+@sdk_router.post("/streams", status_code=201)
+async def sdk_start_stream(request: Request, sampleFormat: Literal["s16le", "f32le"] = "s16le",
+                           sampleRate: int = 16000):
+    sdk_record(request)
+    state = request.app.state
+    if getattr(state, "sdk_embedded", False):
+        raise StreamError(404, "streams-unavailable", "Connect to the running Jaro app to stream audio.")
+    if state.draining:
+        raise StreamError(503, "engine-stopping", "Jaro is preparing to restart.")
+    if sampleRate != SAMPLE_RATE:
+        raise StreamError(400, "unsupported-sample-rate", "Stream 16 kHz mono PCM audio.")
+    languages = transcription_languages(request)
+    previous = getattr(state, "sdk_audio_stream", None)
+    if previous and (not previous.terminal or previous.decoding):
+        raise StreamError(409, "stream-busy", "Jaro already has an audio stream.")
+
+    def dictation_busy():
+        return (
+            state.inference.active or state.inference.waiting_dictation
+            or getattr(getattr(state, "portable_dictation", None), "busy", False)
+            or getattr(state, "sdk_native_dictations", 0)
+            or (sys.platform == "darwin" and getattr(state, "native_token", None)
+                and capture_active(state.staging, ("*.dictation",)))
+        )
+
+    vocabulary = None
+
+    async def decode(pcm, hints):
+        nonlocal vocabulary
+        if vocabulary is None:
+            vocabulary = await speech_vocabulary(state)
+        if dictation_busy():
+            return None
+        async with state.insights.model.audio_priority():
+            result = await decode_pcm(state, pcm, hints, live=True, vocabulary=vocabulary, screen_nonspeech=True)
+        return result["text"].strip()
+
+    stream = AudioStream(sampleFormat, languages)
+    start_job(state, stream.run(decode, dictation_busy))
+    state.sdk_audio_stream = stream
+    return {**stream.events[0], "ownerToken": stream.owner, "leaseMs": LEASE_SECONDS * 1000,
+            "maxPacketBytes": MAX_PACKET_BYTES}
+
+
+@sdk_router.api_route("/streams/{key}/{action}", methods=["GET", "POST"])
+async def sdk_control_stream(request: Request, key: UUID, action: str, after: int = Query(0, ge=0)):
+    sdk_record(request)
+    stream = getattr(request.app.state, "sdk_audio_stream", None)
+    owner = request.headers.get("x-jard-stream-token", "")
+    if (stream is None or stream.id != str(key)
+            or not hmac.compare_digest(owner.encode(), stream.owner.encode())):
+        raise StreamError(404, "stream-not-found", "This audio stream is unavailable.")
+    method = {"events": "GET", "audio": "POST", "heartbeat": "POST", "finish": "POST", "cancel": "POST"}.get(action)
+    if method != request.method:
+        raise HTTPException(404, "Audio stream command not found.")
+    if action == "events":
+        return await stream.page(after)
+    if action == "finish":
+        return await stream.finish()
+    if action == "cancel":
+        stream.end({"type": "cancelled"})
+    elif action == "heartbeat":
+        stream.renew()
+    else:
+        stream.require_open()
+        if request.headers.get("content-type") != "application/octet-stream":
+            raise StreamError(415, "invalid-audio", "Expected raw PCM audio bytes.")
+        declared = request.headers.get("content-length", "")
+        if not re.fullmatch(r"[0-9]+", declared):
+            raise StreamError(411, "length-required", "Supply the PCM packet size.")
+        if len(declared) > len(str(MAX_PACKET_BYTES)) or (length := int(declared)) > MAX_PACKET_BYTES:
+            raise StreamError(413, "audio-too-large", "The PCM packet exceeds the audio stream limit.")
+        if stream.uploading:
+            raise StreamError(409, "stream-uploading", "Wait for the previous PCM packet to be accepted.")
+        stream.uploading = True
+        try:
+            raw = bytearray()
+            async with asyncio.timeout(5):
+                async for packet in request.stream():
+                    if len(raw) + len(packet) > length:
+                        raise StreamError(400, "invalid-audio", "The PCM packet size does not match its declared length.")
+                    raw.extend(packet)
+            if len(raw) != length:
+                raise StreamError(400, "invalid-audio", "The PCM packet size does not match its declared length.")
+            stream.push(raw)
+        except TimeoutError as error:
+            raise StreamError(408, "audio-timeout", "The PCM packet did not arrive in time.") from error
+        except ClientDisconnect as error:
+            raise StreamError(499, "client-disconnected", "The audio client disconnected.") from error
+        finally:
+            stream.uploading = False
+    return {}
+
+
 @sdk_router.post("/transcriptions")
 async def sdk_transcribe(request: Request, speech_screen: bool = False):
     sdk_record(request)
@@ -6775,9 +6871,14 @@ async def native_dictation(request: Request, key: UUID,
     vocabulary = tuple(dict.fromkeys(word.strip() for word in request.query_params.getlist("vocabulary") if word.strip()))
     if len(vocabulary) > 32 or any(len(word) > 80 for word in vocabulary):
         raise HTTPException(400, "Use up to 32 vocabulary entries of at most 80 characters.")
-    return await transcribe_with_voice_input(request.app.state, path, languages, vocabulary,
-                                             noise_cleanup=noise_cleanup, boost=boost_microphone_input,
-                                             screen_recording=True, measure_inference=True, release_frame=release_frame)
+    state = request.app.state
+    state.sdk_native_dictations = getattr(state, "sdk_native_dictations", 0) + 1
+    try:
+        return await transcribe_with_voice_input(state, path, languages, vocabulary,
+                                                noise_cleanup=noise_cleanup, boost=boost_microphone_input,
+                                                screen_recording=True, measure_inference=True, release_frame=release_frame)
+    finally:
+        state.sdk_native_dictations -= 1
 
 
 def staged_meeting_title_rows(path, through):

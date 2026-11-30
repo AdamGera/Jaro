@@ -19,6 +19,10 @@ test("only the socket that proved ownership receives audio and credentials", { s
   let wrongProof = false
   let closeBeforeRequest = false
   let authenticated = 0
+  const id = "98765432-1234-4321-8000-0123456789ab"
+  const ownerToken = "c".repeat(64)
+  const stream = { transcript: "Streamed text.", durationMs: 1000,
+    segments: [{ segment: 0, startMs: 0, endMs: 1000, text: "Streamed text." }] }
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://127.0.0.1")
     let data = { status: "ready", model: "Reson8/Rumble-2-Flash" }
@@ -39,6 +43,26 @@ test("only the socket that proved ownership receives audio and credentials", { s
         assert.deepEqual(Buffer.concat(chunks), Buffer.from([1, 2, 3]))
         assert.equal(url.searchParams.get("language"), "en")
         data = { transcript: "Test text.", durationMs: 123 }
+      } else if (url.pathname.endsWith("/streams")) {
+        assert.equal(req.method, "POST")
+        assert.equal(url.searchParams.get("sampleFormat"), "s16le")
+        assert.deepEqual(url.searchParams.getAll("language"), ["fr", "en"])
+        data = { id, ownerToken, sampleRate: 16000, sampleFormat: "s16le", leaseMs: 10_000, maxPacketBytes: 262_144 }
+      } else if (url.pathname.includes(`/streams/${id}/`)) {
+        assert.equal(req.headers["x-jard-stream-token"], ownerToken)
+        if (url.pathname.endsWith("/audio")) {
+          const chunks = []
+          for await (const chunk of req) chunks.push(chunk)
+          assert.deepEqual(Buffer.concat(chunks), Buffer.from([1, 2]))
+          data = {}
+        } else if (url.pathname.endsWith("/finish")) {
+          data = stream
+        } else if (url.pathname.endsWith("/events")) {
+          const after = Number(url.searchParams.get("after"))
+          data = after === 0
+            ? { events: [{ type: "partial", segment: 0, stable: "", tentative: "Streamed" }], cursor: 1, done: false }
+            : { events: [{ type: "final", ...stream }], cursor: 2, done: true }
+        }
       }
     }
     res.setHeader("Content-Type", "application/json")
@@ -58,6 +82,17 @@ test("only the socket that proved ownership receives audio and credentials", { s
     closeBeforeRequest = true
     await assert.rejects(client.health(), { code: "unverified-service" })
     assert.equal(authenticated, 2)
+    closeBeforeRequest = false
+    const recording = await client.streams.start({ languages: ["fr", "en"] })
+    assert.equal(recording.sampleRate, 16000)
+    await assert.rejects(recording.push(new Uint8Array([1])), { code: "invalid-audio" })
+    await recording.push(new Uint8Array([0, 1, 2, 3]).subarray(1, 3))
+    assert.deepEqual(await recording.finish(), stream)
+    const events = []
+    for await (const event of recording.events) events.push(event)
+    assert.equal(events[0].tentative, "Streamed")
+    assert.deepEqual(events[1], { type: "final", ...stream })
+    assert.equal(authenticated, 7)
     await chmod(file, 0o644)
     await assert.rejects(connect({ library }), { code: "invalid-discovery" })
   } finally {

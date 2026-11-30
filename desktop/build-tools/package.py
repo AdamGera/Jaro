@@ -197,7 +197,7 @@ def copy_engine(resources):
         "annotation_sites.py", "annotation_storage.py", "desktop_file_dialog.py", "screen_contact_sheet.py",
         "annotation_rollback.py", "saved_annotations.py", "dictation_cleanup.py", "dictation_output.py", "dictation_settings.py", "output_transform_catalog.py", "output_transform_network.py", "output_transform_policy.py", "output_transform_operations.py", "output_transform_runtime.py", "output_transform_workspace.py", "jardctl.py", "server.py", "session_images.py", "session_notes.py", "session_store.py",
         "meeting_mcp.py", "meeting_brief.py", "meeting_edits.py", "meeting_exports.py", "meeting_output.py", "meeting_retention.py", "meeting_rolling.py", "meeting_search.py", "meeting_speakers.py", "saved_dictations.py", "saved_meetings.py",
-        "linux_capture.py", "managed_preferences.py", "portable_capture.py", "portable_workspace.py", "sdk_discovery.py", "sdk_embedded.py", "speaker_alignment.py", "transcription_pieces.py", "title_words.py", "writing_api.py", "writing_cache.py",
+        "linux_capture.py", "managed_preferences.py", "portable_capture.py", "portable_workspace.py", "sdk_audio_stream.py", "sdk_discovery.py", "sdk_embedded.py", "speaker_alignment.py", "transcription_pieces.py", "title_words.py", "writing_api.py", "writing_cache.py",
         "overview_autonyms.json", "overview_languages.json", "place_names.json", "windows_job.py",
         "dictation_input.py", "stupase_runner.py", "portable_dictation_sounds.py", "portable_audio_control.py",
         "opencode_wsl_worker.py", "session_agent_context.py", "windows_dictation_commands.py", "workspace_drafts.py",
