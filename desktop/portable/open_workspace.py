@@ -138,25 +138,28 @@ def run_owned_workspace(instance, host, *, installed, background):
         scheduled = False
         try:
             result = run_workspace(instance, host, command, environment, background=background)
-            # Apply the prepared update only after the workspace shuts down cleanly.
-            if result or not staging or not (staging / "restart.json").is_file():
+            if not staging or not (staging / "restart.json").is_file():
                 return result
-            try:
-                if direct:
-                    subprocess.Popen([direct / "manager.py", "apply", staging], start_new_session=True,
-                                     stdin=subprocess.DEVNULL)
+            if result:
+                if STARTUP_ENV in environment:
+                    return result  # Let the update supervisor observe the probe's failure.
+                print("Could not close Jaro cleanly for an update.", file=sys.stderr)
+            else:
+                try:
+                    if direct:
+                        subprocess.Popen([direct / "manager.py", "apply", staging], start_new_session=True,
+                                         stdin=subprocess.DEVNULL)
+                    else:
+                        start_windows_update(staging)
+                except OSError as error:
+                    print(f"Could not start the Jaro updater: {error}", file=sys.stderr)
                 else:
-                    start_windows_update(staging)
-            except OSError as error:
-                print(f"Could not start the Jaro updater: {error}", file=sys.stderr)
-                # No worker took ownership. Keep this installation and its
-                # desktop lock, then start a fresh workspace in the foreground.
-                environment["JARO_UPDATE_ERROR"] = "1"
-                environment.pop(STARTUP_ENV, None)
-                background = False
-                continue
-            scheduled = True
-            return 0
+                    scheduled = True
+                    return 0
+            # Keep this installation and its desktop lock while reopening.
+            environment["JARO_UPDATE_ERROR"] = "1"
+            environment.pop(STARTUP_ENV, None)
+            background = False
         finally:
             if staging and not scheduled:
                 shutil.rmtree(staging, ignore_errors=True)

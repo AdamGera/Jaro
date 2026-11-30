@@ -146,7 +146,8 @@ def run_owned_service(build_app, *, allow_audio_restore=False):
             record = sdk_identity(root, port)
 
             app = build_app(root, record)
-            server = uvicorn.Server(uvicorn.Config(app, access_log=False, ws="none", timeout_graceful_shutdown=3))
+            server = uvicorn.Server(uvicorn.Config(app, access_log=False, ws="none", lifespan="on",
+                                                   timeout_graceful_shutdown=3))
             app.state.request_shutdown = lambda: setattr(server, "should_exit", True)
             app.state.is_shutting_down = lambda: server.should_exit
 
@@ -182,7 +183,8 @@ def run_owned_service(build_app, *, allow_audio_restore=False):
             Thread(target=watch_parent, daemon=True).start()
             Thread(target=report_ready, daemon=True).start()
             server.run(sockets=[listener])
-            return 0 if server.started else 1
+            cleanup_failed = server.lifespan.shutdown_failed or server.lifespan.error_occurred
+            return 0 if server.started and not cleanup_failed else 1
     finally:
         finished.set()
 

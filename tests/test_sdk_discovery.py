@@ -18,13 +18,37 @@ from starlette.datastructures import State
 from starlette.requests import ClientDisconnect
 
 from sdk_discovery import SDK_DISCOVERY, SDK_MAX_REQUESTS, publish_sdk, read_sdk_record, remove_sdk, sdk_identity, sdk_proof
-from sdk_embedded import read_ready, sdk_service_status, sdk_transcription
+from sdk_embedded import owned_service, read_ready, sdk_service_status, sdk_transcription
 from portable_sdk_capture import PortableSDKCapture
 from portable_workspace import BOOTSTRAP, configure_workspace
 from server import app, portable_work_in_progress, quiesce_update, sdk_router
 
 
 class EmbeddedStartupTests(unittest.TestCase):
+    def test_owned_engine_reports_asgi_shutdown_failure(self):
+        script = """
+import sys
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+
+sys.path.insert(0, sys.argv[1])
+from sdk_embedded import run_owned_service
+
+@asynccontextmanager
+async def lifespan(app):
+    yield
+    if sys.argv[2] == "fail":
+        raise OSError("Fixture could not finish engine shutdown.")
+
+raise SystemExit(run_owned_service(lambda root, record: FastAPI(lifespan=lifespan)))
+"""
+        engine = Path(__file__).resolve().parents[1] / "engine"
+        for mode, expected in (("clean", 0), ("fail", 1)):
+            with self.subTest(mode=mode):
+                with owned_service([sys.executable, "-B", "-c", script, str(engine), mode]) as (_, process):
+                    self.assertIsNone(process.poll())
+                self.assertEqual(process.returncode, expected)
+
     def test_reads_fragmented_handshake_and_checks_the_owned_pid(self):
         script = """
 import json, os, sys, time

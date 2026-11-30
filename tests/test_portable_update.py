@@ -491,19 +491,21 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                 start(Path("jaro-update-fixture"))
                 self.assertEqual([call.kwargs["creationflags"] for call in spawn.call_args_list], [flags, plain])
 
-    def test_update_worker_launch_failure_reopens_the_owned_installation(self):
+    def test_failed_update_reopens_the_owned_installation(self):
         launcher = Path(__file__).resolve().parents[1] / "desktop/portable/open_workspace.py"
         launch = run_path(str(launcher))["run_owned_workspace"]
         with TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             (root / "portable-release.json").write_text('{"version":"0.0.15"}')
-            for platform in ("linux", "win32"):
-                with self.subTest(platform=platform):
+            for platform, shutdown_status in (("linux", 0), ("linux", 7), ("win32", 0), ("win32", 7)):
+                with self.subTest(platform=platform, shutdown_status=shutdown_status):
                     failed = root / f"jaro-update-{platform}-failed"
                     fresh = root / f"jaro-update-{platform}-fresh"
                     for staging in (failed, fresh):
                         staging.mkdir()
-                    env = {"RUMBLE_DATA_DIR": str(root / "library"), linux_direct.STARTUP_ENV: "previous-probe"}
+                    env = {"RUMBLE_DATA_DIR": str(root / "library")}
+                    if not shutdown_status:
+                        env[linux_direct.STARTUP_ENV] = "previous-probe"
                     instance, host = object(), root / "bin" / "jaro"
                     calls = []
 
@@ -514,9 +516,9 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                         if len(calls) == 1:
                             self.assertEqual(environment["JARO_UPDATE_STAGING"], str(failed))
                             (failed / "restart.json").touch()
-                        else:
-                            self.assertFalse(failed.exists())
-                            self.assertEqual(environment["JARO_UPDATE_STAGING"], str(fresh))
+                            return shutdown_status
+                        self.assertFalse(failed.exists())
+                        self.assertEqual(environment["JARO_UPDATE_STAGING"], str(fresh))
                         return 0
 
                     worker = Mock(side_effect=PermissionError("Could not execute update worker"))
@@ -534,15 +536,15 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                     reopened, reopened_background = calls[1]
                     self.assertTrue(initial_background)
                     self.assertFalse(reopened_background)
-                    self.assertEqual(initial[linux_direct.STARTUP_ENV], "previous-probe")
+                    self.assertEqual(initial.get(linux_direct.STARTUP_ENV), env.get(linux_direct.STARTUP_ENV))
                     self.assertNotIn(linux_direct.STARTUP_ENV, reopened)
                     self.assertEqual(reopened["JARO_UPDATE_ERROR"], "1")
                     self.assertEqual(reopened["RUMBLE_DATA_DIR"], env["RUMBLE_DATA_DIR"])
                     self.assertEqual(reopened["JARO_PORTABLE_RELEASE"], initial["JARO_PORTABLE_RELEASE"])
                     self.assertFalse(fresh.exists())
-                    worker.assert_called_once()
+                    self.assertEqual(worker.call_count, 0 if shutdown_status else 1)
 
-    def test_update_handoff_requires_a_clean_workspace_exit(self):
+    def test_failed_startup_probe_skips_update_handoff_and_reports_failure(self):
         launcher = Path(__file__).resolve().parents[1] / "desktop/portable/open_workspace.py"
         launch = run_path(str(launcher))["run_owned_workspace"]
         with TemporaryDirectory() as folder:
@@ -557,7 +559,8 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                     worker = Mock()
                     with (patch.dict(launch.__globals__, ROOT=root, run_workspace=Mock(return_value=status),
                                      start_windows_update=worker, os=SimpleNamespace(
-                                         name="nt" if platform == "win32" else "posix", environ={}
+                                         name="nt" if platform == "win32" else "posix",
+                                         environ={linux_direct.STARTUP_ENV: "previous-probe"}
                                      ), sys=SimpleNamespace(platform=platform, executable=sys.executable)),
                           patch("portable_login.installed_launcher", return_value=host),
                           patch("linux_direct.managed_root", return_value=root),
