@@ -40,6 +40,7 @@ def make_png_bytes() -> bytes:
 
 def seed_library(root: Path):
     from session_store import SessionStore
+    from session_notes import publish
     import personal_notes
 
     store = SessionStore(root)
@@ -56,6 +57,7 @@ def seed_library(root: Path):
             "diarization": True,
             "meeting": True,
             "sourceSpeakerTurns": True,
+            "retentionApplies": 0,
             "meetingProvider": "Zoom",
             "meetingStartedAt": "2026-10-20T14:00:00+00:00",
             "meetingEndedAt": "2026-10-20T14:05:00+00:00",
@@ -70,12 +72,17 @@ def seed_library(root: Path):
             {"speaker": 1, "start": 1.2, "end": 5.5, "text": "Let's review the Kubernetes deployment timeline."},
             {"speaker": 2, "start": 10.0, "end": 14.4, "text": "Soundfolio search feels much faster now."},
         ],
-        "words": [],
+        "words": [{"speaker": 2, "text": word, "start": 10.0 + i, "end": 10.4 + i}
+                  for i, word in enumerate("Soundfolio search feels much faster now.".split())],
         "activity": [],
     }
     store.append(mid, chunk1, 300.0)
     store.finish(mid)
     with store.connection() as db:
+        publish(db, mid, "en", {"title": "Architecture", "summary": "", "language": "en", "topics": [
+            {"id": 1, "start": 1.2, "label": "Deployment", "detail": ""},
+            {"id": 2, "start": 11.0, "label": "Search", "detail": "Search improvements."},
+        ]})
         doc = {
             "type": "doc",
             "content": [
@@ -234,6 +241,9 @@ class RustCliParityTests(unittest.TestCase):
                 ["meetings", "list", "--query", "architecture", "--json"],
                 ["meetings", "show", "latest", "--json"],
                 ["meetings", "show", mid[:8], "--from", "5", "--to", "20", "--json"],
+                ["meetings", "chapters", mid[:8], "--json"],
+                ["meetings", "show", mid, "--chapter", "2", "--json"],
+                ["sessions", "chapters", sid, "--json"],
                 ["meetings", "search", "kubernetis", "--json"],
                 ["meetings", "search", "kubernetis", "--no-fuzzy", "--json"],
                 ["meetings", "search", "\"Rust CLI\"", "--json"],
@@ -253,6 +263,9 @@ class RustCliParityTests(unittest.TestCase):
             # Text / Markdown / SRT / VTT commands: exact stdout parity
             for args in (
                 ["meetings", "list"],
+                ["meetings", "chapters", mid],
+                ["meetings", "show", mid, "--chapter=2"],
+                ["sessions", "chapters", sid],
                 ["meetings", "show", "latest", "--md"],
                 ["meetings", "show", "latest", "--notes"],
                 ["meetings", "show", "latest", "--srt"],
@@ -386,6 +399,9 @@ class RustCliParityTests(unittest.TestCase):
                 json.dumps({"jsonrpc": "2.0", "id": 19, "method": "tools/call", "params": {"name": "no_such_tool", "arguments": {}}}),
                 json.dumps({"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "get_transcript", "arguments": {"meeting_id": "latest", "start": 0, "from": 0}}}),
                 json.dumps({"jsonrpc": "2.0", "id": 21, "method": "resources/read", "params": {"uri": "jard-meeting://deadbeef"}}),
+                json.dumps({"jsonrpc": "2.0", "id": 22, "method": "tools/call", "params": {"name": "get_chapters", "arguments": {"meeting_id": mid}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 23, "method": "tools/call", "params": {"name": "get_transcript", "arguments": {"meeting_id": mid, "chapter": 2}}}),
+                json.dumps({"jsonrpc": "2.0", "id": 24, "method": "tools/call", "params": {"name": "get_transcript", "arguments": {"meeting_id": mid, "chapter": 2, "end": 12}}}),
             ]
             stdin_payload = "\n".join(requests) + "\n"
             py, rs = self.run_both(["mcp"], env, stdin_text=stdin_payload)

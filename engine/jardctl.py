@@ -31,6 +31,10 @@ from native_recordings import normalize_meeting_title
 from saved_annotations import annotation_context, annotation_detail, frame_time
 from saved_dictations import history_page, preferences_path, read_private_history_plist, render_history
 from saved_meetings import (
+    chapter_clock,
+    chapter_detail,
+    chapter_list,
+    chapter_markdown,
     get_meeting,
     meeting_detail,
     meeting_search_report,
@@ -551,8 +555,18 @@ def read_meetings(library, args, live, *, meetings_only=True):
                                        until=args.until, live=live, include_in_progress=args.include_in_progress,
                                        fuzzy=args.fuzzy, meetings_only=meetings_only)
         return report["passages"] if args.json else render_meeting_search(report, meetings_only=meetings_only)
+    if args.action == "chapters":
+        listing = chapter_list(get_meeting(library, args.id, turns=False, live=live, meetings_only=meetings_only))
+        return listing if args.json else "\n".join(
+            f"{topic['number']}  {chapter_clock(topic['start'])}  {topic['label']}" for topic in listing["chapters"]
+        ) or "This recording has no saved chapters."
     if args.json and args.format:
         raise ValueError("Choose a single meeting output format.")
+    if args.chapter is not None:
+        if args.start is not None or args.end is not None or args.format not in (None, "md"):
+            raise ValueError("Use --chapter with Markdown or JSON and without time offsets.")
+        detail = chapter_detail(get_meeting(library, args.id, live=live, meetings_only=meetings_only), args.chapter)
+        return detail if args.json else chapter_markdown(detail)
     detail = meeting_detail(get_meeting(library, args.id, live=live, meetings_only=meetings_only), args.start, args.end)
     if args.json:
         return detail
@@ -726,8 +740,12 @@ def _add_recording_read_subparsers(subparsers, *, target_flag, json_parent):
         action.add_argument("--since", help="Include items overlapping this date or time onward.")
         action.add_argument("--until", help="Include items starting before this time. A date includes that entire day.")
         action.add_argument("--no-in-progress", action="store_false", dest="include_in_progress")
+    identifier = f"{target_flag.lstrip('-').capitalize()} UUID, unique prefix, or latest."
+    chapters = subparsers.add_parser("chapters", parents=[json_parent], help="List saved Timeline chapters.")
+    chapters.add_argument("id", help=identifier)
     show = subparsers.add_parser("show")
-    show.add_argument("id", help=f"{target_flag.lstrip('-').capitalize()} UUID, unique prefix, or latest.")
+    show.add_argument("id", help=identifier)
+    show.add_argument("--chapter", type=int, metavar="N", help="Read one saved Timeline chapter by number.")
     show.add_argument("--from", dest="start", help="Start offset in seconds, MM:SS, HH:MM:SS, or with an s, m, or h suffix.")
     show.add_argument("--to", dest="end", help="End offset in the same format as --from.")
     formats = show.add_mutually_exclusive_group()
@@ -1257,9 +1275,9 @@ def main():
                 history_reader=lambda **filters: read_history_snapshot(root, **filters),
             )
             return
-        if args.command in ("sessions", "meetings") and args.action in ("list", "show", "search"):
+        if args.command in ("sessions", "meetings") and args.action in ("list", "show", "search", "chapters"):
             meetings_only = args.command == "meetings"
-            live = live_meeting(root, turns=args.action != "list") if getattr(args, "include_in_progress", True) else None
+            live = live_meeting(root, turns=args.action in ("show", "search")) if getattr(args, "include_in_progress", True) else None
             result = read_meetings(SessionStore(root, read_only=True), args, live, meetings_only=meetings_only)
             if args.action == "show" and args.format in ("srt", "vtt"):
                 sys.stdout.write(result)

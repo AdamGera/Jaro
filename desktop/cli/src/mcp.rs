@@ -7,6 +7,7 @@ use crate::annotations::{
     annotation_context, annotation_detail, annotations, capture_document, inline_contact_sheet,
     stroke_times,
 };
+use crate::chapters::{chapter_detail, chapter_list};
 use crate::control::live_meeting;
 use crate::error::CliError;
 use crate::history::{HistoryFilters, read_history_snapshot, search_vocabulary};
@@ -104,7 +105,7 @@ fn tools_list() -> Vec<Value> {
         ),
         tool_spec(
             "get_transcript",
-            "Read live or saved turns for a meeting or session overlapping the requested time range.",
+            "Read turns for a meeting or session by time range or saved Timeline chapter.",
             json!({
                 "meeting_id": meeting_id,
                 "session_id": session_id,
@@ -113,9 +114,16 @@ fn tools_list() -> Vec<Value> {
                 "from": offset,
                 "to": offset,
                 "speaker": text,
+                "chapter": {"type": "integer", "minimum": 1, "description": "Saved chapter number from get_chapters. Omit time offsets when supplied."},
                 "cursor": {"type": "integer", "minimum": 0},
                 "max_chars": {"type": "integer", "minimum": 1000, "maximum": 60000},
             }),
+            &[],
+        ),
+        tool_spec(
+            "get_chapters",
+            "List saved Timeline chapters for a meeting or session, with start and end offsets in seconds.",
+            json!({"meeting_id": meeting_id, "session_id": session_id}),
             &[],
         ),
         tool_spec(
@@ -385,6 +393,11 @@ fn call_tool(
                 &vocab,
             )
         }
+        "get_chapters" => {
+            let (ident, meetings_only) = resolve_target(args, true)?;
+            let record = get_meeting(library, ident.as_deref().unwrap(), false, live, true, meetings_only)?;
+            Ok(chapter_list(&record))
+        }
         "get_meeting_notes" => {
             let (ident, meetings_only) = resolve_target(args, true)?;
             let record = get_meeting(library, ident.as_deref().unwrap(), false, live, true, meetings_only)?;
@@ -417,7 +430,14 @@ fn call_tool(
             let end = offset_to_string(args.get("end").or_else(|| args.get("to")));
             let speaker = args.get("speaker").and_then(Value::as_str);
             let session = get_meeting(library, ident.as_deref().unwrap(), true, live, true, meetings_only)?;
-            let mut detail = meeting_detail(&session, start.as_deref(), end.as_deref(), speaker)?;
+            let mut detail = if let Some(number) = args.get("chapter").and_then(Value::as_u64) {
+                if ["from", "to", "start", "end"].iter().any(|key| args.contains_key(*key)) {
+                    return Err(CliError::value("Use either a chapter or transcript time offsets."));
+                }
+                chapter_detail(&session, number, speaker)?
+            } else {
+                meeting_detail(&session, start.as_deref(), end.as_deref(), speaker)?
+            };
             let obj = detail.as_object_mut().unwrap();
             obj.remove("notes");
             let turns = obj
@@ -579,7 +599,7 @@ pub fn reply(library: &SessionStore, root: &Path, incoming: &Value) -> Option<Va
             };
             let needs_live = matches!(
                 tool_name,
-                "list_meetings" | "list_sessions" | "search_transcripts" | "get_transcript" | "get_meeting_notes"
+                "list_meetings" | "list_sessions" | "search_transcripts" | "get_transcript" | "get_meeting_notes" | "get_chapters"
             );
             let inc_in_progress = args_val
                 .as_object()

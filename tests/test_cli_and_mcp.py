@@ -16,6 +16,7 @@ import meeting_mcp
 from personal_notes import NoteEdit, save as save_note
 from portable_dictation_history import PortableDictationHistory
 import saved_dictations
+from session_notes import publish
 from session_store import SessionStore
 
 
@@ -148,6 +149,53 @@ class CliAndMcpTests(unittest.TestCase):
         self.assertTrue(missing["result"]["isError"])
         self.assertEqual(missing["result"]["content"][0]["text"], "Meeting not found.")
         self.assertFalse(self.library_root.exists())
+
+    def test_published_chapters_copy_their_source_across_one_continuous_turn(self):
+        store = SessionStore(self.library_root)
+        audio = self.root / "clip.wav"
+        audio.write_bytes(b"fixture")
+        key, _ = store.create(audio, "Project log", "audio/wav",
+                              {"meeting": True, "recording": True, "diarization": True}, 15)
+        text = "We shipped the revised layout. Café stickers are next."
+        words = [{"speaker": 1, "start": float(i), "end": i + 0.5, "text": word}
+                 for i, word in enumerate(text.split(), 1)]
+        store.append(key, {"text": text, "language": "English", "words": words, "speakerNames": {"1": "Maria"},
+                           "segments": [{"speaker": 1, "start": 1.0, "end": 9.5, "text": text}]}, 15)
+        store.finish(key)
+        with store.connection() as db:
+            publish(db, key, "en", {"title": "Project log", "summary": "", "language": "en", "topics": [
+                {"id": 1, "start": 1.0, "label": "Layout", "detail": "The finished redesign."},
+                {"id": 2, "start": 6.0, "label": "Stickers [P2]", "detail": "Next on the list."},
+            ]})
+            # Reading while fresh writing is queued still uses the last displayed revision.
+            db.execute("UPDATE overviews SET status='queued' WHERE id=?", (key,))
+
+        listing = json.loads(self.run_cli("meetings", "chapters", key[:12], "--json").stdout)
+        self.assertEqual(listing["chapters"], [
+            {"number": 1, "start": 1.0, "end": 6.0, "label": "Layout", "detail": "The finished redesign."},
+            {"number": 2, "start": 6.0, "end": None, "label": "Stickers", "detail": "Next on the list."},
+        ])
+        self.assertEqual(self.run_cli("meetings", "show", key, "--chapter", "1").stdout,
+                         "## Layout\n\nThe finished redesign.\n\n**0:01 Maria**  We shipped the revised layout.\n")
+        self.assertEqual(self.run_cli("sessions", "show", key, "--chapter=2").stdout,
+                         "## Stickers\n\nNext on the list.\n\n**0:06 Maria**  Café stickers are next.\n")
+        with store.connection() as db:
+            self.assertEqual(db.execute("SELECT status FROM overviews WHERE id=?", (key,)).fetchone()[0], "queued")
+
+        def tool(identifier, name, **arguments):
+            return {"id": identifier, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+        chapters, detail, conflict, missing = self.run_mcp(
+            tool(1, "get_chapters", session_id=key),
+            tool(2, "get_transcript", meeting_id=key, chapter=2, speaker="MARIA"),
+            tool(3, "get_transcript", meeting_id=key, chapter=2, start=0),
+            tool(4, "get_transcript", meeting_id=key, chapter=3),
+        )
+        self.assertEqual(json.loads(chapters["result"]["content"][0]["text"]), listing)
+        excerpt = json.loads(detail["result"]["content"][0]["text"])
+        self.assertEqual(excerpt["turns"], [{"start": 6.0, "end": 9.5, "speaker": "Maria", "text": "Café stickers are next."}])
+        self.assertIsNone(excerpt["next_cursor"])
+        self.assertTrue(conflict["result"]["isError"])
+        self.assertTrue(missing["result"]["isError"])
 
     def test_mcp_protocol_handles_blank_lines_nulls_nan_and_broken_pipe(self):
         responses = self.run_mcp(

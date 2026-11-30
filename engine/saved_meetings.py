@@ -220,6 +220,89 @@ def resolve_speaker_label(speaker, labels):
     return f"Speaker {speaker}"
 
 
+_PASSAGE_CITATION = re.compile(r"[ \t]*\[P\d+(?:\s*[,;]\s*P?\d+)*\]")
+
+
+def chapter_list(session):
+    """Read the same published revision as the Timeline, including during regeneration."""
+    version = (session.get("overview") or {}).get("version") or {}
+    chapters = []
+    for number, topic in enumerate(version.get("topics") or [], 1):
+        if not isinstance(topic, dict):
+            continue
+        start = topic.get("start")
+        if type(start) not in (int, float) or not math.isfinite(start) or start < 0:
+            continue
+        label, detail = (_PASSAGE_CITATION.sub("", value).strip() if isinstance(value, str) else ""
+                         for value in (topic.get("label"), topic.get("detail")))
+        if chapters:
+            chapters[-1]["end"] = start
+        chapters.append({"number": number, "start": start, "end": None, "label": label, "detail": detail})
+    return {"id": session["id"], "title": session["name"], "language": version.get("language"), "chapters": chapters}
+
+
+def chapter_detail(session, number, *, speaker=None):
+    chapters = chapter_list(session)
+    topic = next((chapter for chapter in chapters["chapters"] if chapter["number"] == number), None)
+    if topic is None:
+        raise ValueError(f"This recording has no saved chapter {number}.")
+    transcript = session["transcript"]
+    words = transcript.get("words") or []
+    segments = transcript["segments"] or [{"text": transcript["text"], "start": 0, "end": None, "speaker": None}]
+    names = transcript.get("speakerNames") or {}
+    word_index = 0
+    turns = []
+    for segment in segments:
+        original = segment["text"]
+        start, stop = segment["start"] or 0, segment["end"]
+        first = 0 if start >= topic["start"] else None
+        end, offset = None, 0
+        while word_index < len(words) and offset < len(original):
+            word = words[word_index]
+            if word.get("speaker") and segment["speaker"] and word["speaker"] != segment["speaker"]:
+                break
+            value = word["text"]
+            if not value:
+                word_index += 1
+                continue
+            match = original.find(value, offset)
+            if match < 0:
+                break
+            offset = match + len(value)
+            word_index += 1
+            if (at := word.get("start")) is None:
+                continue
+            if first is None and at >= topic["start"]:
+                first, start = match, at
+            if end is None and topic["end"] is not None and at >= topic["end"]:
+                end, stop = match, at
+        if first is None or (topic["end"] is not None and start >= topic["end"]):
+            continue
+        text = original[first:end].strip()
+        label = None
+        if channel := segment["speaker"]:
+            name = names.get(str(channel))
+            label = (name.strip() if isinstance(name, str) else "") or f"Speaker {chr(64 + channel) if 1 <= channel <= 26 else channel}"
+        if text and (not speaker or (label and label.casefold() == speaker.casefold())):
+            turns.append({"start": start, "end": stop, "speaker": label, "text": text})
+    return {"id": chapters["id"], "title": chapters["title"], "language": chapters["language"],
+            "chapter": topic, "turns": turns}
+
+
+def chapter_clock(seconds):
+    formatted = timestamp(math.floor(seconds))
+    return formatted[1:] if len(formatted) == 5 and formatted.startswith("0") else formatted
+
+
+def chapter_markdown(detail):
+    topic = detail["chapter"]
+    lines = []
+    for turn in detail["turns"]:
+        label = f" {turn['speaker']}" if turn["speaker"] else ""
+        lines.append(f"**{chapter_clock(turn['start'])}{label}**  {turn['text']}")
+    return "\n\n".join(filter(None, [f"## {topic['label']}", topic["detail"], *lines]))
+
+
 def meeting_detail(session, start=None, end=None, *, speaker=None):
     start, end = parse_offset(start), parse_offset(end)
     if end is not None and end <= (start or 0):

@@ -1,4 +1,5 @@
 mod annotations;
+mod chapters;
 mod control;
 mod error;
 mod fallback;
@@ -19,6 +20,7 @@ use crate::annotations::{
     annotation_context, annotation_detail, annotations, capture_document, is_package_reference,
     stroke_times,
 };
+use crate::chapters::{chapter_clock, chapter_detail, chapter_list, chapter_markdown};
 use crate::control::{control, desktop, live_meeting, running_engine, tail_log};
 use crate::error::CliError;
 use crate::fallback::exec_python_fallback_with_mode;
@@ -122,7 +124,7 @@ fn main() {
         "status" if is_macos => Some(("meeting", global_json, run_status(global_json, rest))),
         "logs" => Some(("meeting", global_json, run_logs(rest))),
         "meetings" => match rest.first().map(String::as_str) {
-            Some("list" | "show" | "search") => {
+            Some("list" | "show" | "search" | "chapters") => {
                 let (json_flag, res) = run_recordings(true, global_json, rest);
                 Some(("meeting", json_flag, res))
             }
@@ -133,7 +135,7 @@ fn main() {
             _ => None,
         },
         "sessions" => match rest.first().map(String::as_str) {
-            Some("list" | "show" | "search") => {
+            Some("list" | "show" | "search" | "chapters") => {
                 let (json_flag, res) = run_recordings(false, global_json, rest);
                 Some(("session", json_flag, res))
             }
@@ -459,10 +461,39 @@ fn run_recordings(meetings_only: bool, global_json: bool, rest: &[String]) -> (b
             });
             (json_out, res)
         }
+        "chapters" => {
+            let mut id = None;
+            for argument in args {
+                match argument.as_str() {
+                    "--json" => json_out = true,
+                    value if !value.starts_with('-') && id.is_none() => id = Some(value),
+                    other => return (json_out, Err(CliError::usage(format!("unrecognized arguments: {other}")))),
+                }
+            }
+            let Some(id) = id else {
+                return (json_out, Err(CliError::usage("the following arguments are required: id")));
+            };
+            let live = live_meeting(&root, false);
+            let result = get_meeting(&library, id, false, live.as_ref(), true, meetings_only).map(|session| {
+                let listing = chapter_list(&session);
+                if json_out {
+                    println!("{listing}");
+                } else if let Some(chapters) = listing["chapters"].as_array().filter(|topics| !topics.is_empty()) {
+                    for chapter in chapters {
+                        let clock = chapter_clock(chapter["start"].as_f64().unwrap());
+                        println!("{}  {clock}  {}", chapter["number"], chapter["label"].as_str().unwrap());
+                    }
+                } else {
+                    println!("This recording has no saved chapters.");
+                }
+            });
+            (json_out, result)
+        }
         "show" => {
             let mut id: Option<String> = None;
             let mut start: Option<String> = None;
             let mut end: Option<String> = None;
+            let mut chapter = None;
             let mut format: Option<&'static str> = None;
             let mut sub_json = false;
             let mut i = 0;
@@ -497,6 +528,12 @@ fn run_recordings(meetings_only: bool, global_json: bool, rest: &[String]) -> (b
                     s if s.starts_with("--from=") => { start = Some(s["--from=".len()..].to_string()); Ok(()) }
                     "--to" => next_opt(args, &mut i, a).map(|v| end = Some(v.to_string())),
                     s if s.starts_with("--to=") => { end = Some(s["--to=".len()..].to_string()); Ok(()) }
+                    "--chapter" => next_opt(args, &mut i, a).and_then(|value| {
+                        chapter = Some(parse_chapter_number(value)?);
+                        Ok(())
+                    }),
+                    s if s.starts_with("--chapter=") => parse_chapter_number(&s["--chapter=".len()..])
+                        .map(|number| chapter = Some(number)),
                     other if other.starts_with('-') => Err(CliError::usage(format!("unrecognized arguments: {other}"))),
                     pos => {
                         if id.is_none() {
@@ -519,6 +556,18 @@ fn run_recordings(meetings_only: bool, global_json: bool, rest: &[String]) -> (b
                 return (json_out, Err(CliError::value("Choose a single meeting output format.")));
             }
             let live = live_meeting(&root, true);
+            if let Some(number) = chapter {
+                if start.is_some() || end.is_some() || format.is_some_and(|kind| kind != "md") {
+                    return (json_out, Err(CliError::value("Use --chapter with Markdown or JSON and without time offsets.")));
+                }
+                let result = get_meeting(&library, &ident, true, live.as_ref(), true, meetings_only)
+                    .and_then(|session| chapter_detail(&session, number, None))
+                    .map(|detail| {
+                        if json_out { println!("{detail}"); }
+                        else { println!("{}", chapter_markdown(&detail)); }
+                    });
+                return (json_out, result);
+            }
             let res = get_meeting(&library, &ident, true, live.as_ref(), true, meetings_only)
                 .and_then(|s| meeting_detail(&s, start.as_deref(), end.as_deref(), None))
                 .map(|detail| {
@@ -545,6 +594,11 @@ fn run_recordings(meetings_only: bool, global_json: bool, rest: &[String]) -> (b
         }
         _ => unreachable!(),
     }
+}
+
+fn parse_chapter_number(text: &str) -> Result<u64, CliError> {
+    text.parse::<u64>()
+        .map_err(|_| CliError::usage(format!("argument --chapter: invalid int value: '{text}'")))
 }
 
 fn run_annotations_read(global_json: bool, rest: &[String]) -> (bool, Result<(), CliError>) {

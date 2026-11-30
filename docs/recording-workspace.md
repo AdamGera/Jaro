@@ -31,6 +31,8 @@ When Nemotron assigns a mixed meeting a single speaker, Jaro can use the origina
 
 In a saved Session or Meeting, open **Timeline** and choose **Copy section** next to a chapter. The clipboard contains the chapter heading, its description, and the matching transcript with timestamps and speaker labels.
 
+Run `jardctl meetings chapters latest` to list saved chapters, then `jardctl meetings show latest --chapter 2` to print one as Markdown. Use `sessions` in place of `meetings` to include other recordings. Both commands accept `--json` and work with Jaro closed. MCP clients can call `get_chapters` and pass a returned chapter number to `get_transcript`. Chapter offsets are in seconds. A chapter with a null end continues to the end of the transcript.
+
 Jaro preserves external edits to managed Markdown. If an editor saves while a descriptive filename is changing, both filenames may remain so the edited copy stays available.
 
 Automatic meeting expiry moves the library recording to Trash and keeps exported transcripts and notes in their folders. Choosing **Move to Trash** on a finished meeting also moves its unchanged automatic exports.

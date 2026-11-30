@@ -6,6 +6,8 @@ import sys
 
 from saved_annotations import annotation_context, annotation_detail, inline_contact_sheet
 from saved_meetings import (
+    chapter_detail,
+    chapter_list,
     get_meeting,
     meeting_detail,
     meeting_search_report,
@@ -74,10 +76,14 @@ TOOLS = {
             "fuzzy": BOOLEAN,
             "limit": {**LIMIT, "maximum": 50},
         }, ("query",)),
-        tool("get_transcript", "Read live or saved turns for a meeting or session overlapping the requested time range.", {
+        tool("get_transcript", "Read turns for a meeting or session by time range or saved Timeline chapter.", {
             **MEETING, **SESSION, "start": OFFSET, "end": OFFSET, "from": OFFSET, "to": OFFSET, "speaker": TEXT,
+            "chapter": {**LIMIT, "description": "Saved chapter number from get_chapters. Omit time offsets when supplied."},
             "cursor": {"type": "integer", "minimum": 0},
             "max_chars": {"type": "integer", "minimum": 1000, "maximum": 60000},
+        }),
+        tool("get_chapters", "List saved Timeline chapters for a meeting or session, with start and end offsets in seconds.", {
+            **MEETING, **SESSION,
         }),
         tool("get_meeting_notes", "Read saved summary, overview, and personal notes for a meeting or session.", {
             **MEETING, **SESSION,
@@ -225,19 +231,23 @@ def call(library, name, args, live=None, history_reader=None):
             identifier=identifier, fuzzy=args.get("fuzzy", True), meetings_only=meetings_only, **filters,
         )
     identifier, meetings_only = _resolve_target(args, required=True)
+    if name == "get_chapters":
+        return chapter_list(get_meeting(library, identifier, turns=False, live=live, meetings_only=meetings_only))
     if name == "get_meeting_notes":
         record = get_meeting(library, identifier, turns=False, live=live, meetings_only=meetings_only)
         title = (record.get("meetingBrief") or {}).get("title")
         return {"id": record["id"], "title": record["name"], **({"summaryTitle": title} if title else {}), **notes(record)}
     if {"from", "start"} <= args.keys() or {"to", "end"} <= args.keys():
         raise ValueError("Use one name for each transcript offset.")
-    detail = meeting_detail(
-        get_meeting(library, identifier, live=live, meetings_only=meetings_only),
-        args.get("start", args.get("from")),
-        args.get("end", args.get("to")),
-        speaker=args.get("speaker"),
-    )
-    detail.pop("notes")
+    recording = get_meeting(library, identifier, live=live, meetings_only=meetings_only)
+    if "chapter" in args:
+        if {"from", "to", "start", "end"} & args.keys():
+            raise ValueError("Use either a chapter or transcript time offsets.")
+        detail = chapter_detail(recording, args["chapter"], speaker=args.get("speaker"))
+    else:
+        detail = meeting_detail(recording, args.get("start", args.get("from")), args.get("end", args.get("to")),
+                               speaker=args.get("speaker"))
+        detail.pop("notes")
     turns = detail["turns"]
     cursor = args.get("cursor", 0)
     if cursor > len(turns):
@@ -322,7 +332,7 @@ def reply(library, incoming, live_snapshot=lambda **_: None, history_reader=None
             args = params.get("arguments")
             if args is None:
                 args = {}
-            needs_live = name in ("list_meetings", "list_sessions", "search_transcripts", "get_transcript", "get_meeting_notes")
+            needs_live = name in ("list_meetings", "list_sessions", "search_transcripts", "get_transcript", "get_meeting_notes", "get_chapters")
             live = (
                 live_snapshot(turns=name in ("get_transcript", "search_transcripts"))
                 if needs_live and isinstance(args, dict) and args.get("include_in_progress", True) else None
