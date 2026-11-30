@@ -1,6 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellscalingapi.h>
+#include <uiautomationclient.h>
+#include <uiautomationcoreapi.h>
 #include <wchar.h>
 #include "dictation_meter.h"
 
@@ -13,8 +15,91 @@ static HMONITOR dock_monitor;
 static RECT anchor;
 static int work_bottom;
 static const WCHAR paste_message[] = L"Paste blocked. Dictation copied.";
+static const WCHAR *status_name, *announced_status;
+static HWND status_window;
+// The one provider lives for the lifetime of this helper process.
+static LONG status_references = 1;
 #define METER_FRAME (WM_APP + 1)
 enum { DRAW_TIMER = 1, DOCK_TIMER = 2 };
+enum { LIVE_REGION_START_DELAY_MS = 100 };
+
+static ULONG STDMETHODCALLTYPE status_add_ref(IRawElementProviderSimple *self) {
+    (void)self;
+    return InterlockedIncrement(&status_references);
+}
+
+static ULONG STDMETHODCALLTYPE status_release(IRawElementProviderSimple *self) {
+    (void)self;
+    return InterlockedDecrement(&status_references);
+}
+
+static HRESULT STDMETHODCALLTYPE status_query(IRawElementProviderSimple *self, REFIID iid, void **object) {
+    *object = NULL;
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &IID_IRawElementProviderSimple)) return E_NOINTERFACE;
+    *object = self;
+    status_add_ref(self);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE status_options(IRawElementProviderSimple *self, enum ProviderOptions *options) {
+    (void)self;
+    *options = ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE status_pattern(IRawElementProviderSimple *self, PATTERNID pattern, IUnknown **object) {
+    (void)self; (void)pattern;
+    *object = NULL;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE status_property(IRawElementProviderSimple *self, PROPERTYID property, VARIANT *value) {
+    (void)self;
+    VariantInit(value);
+    if (!status_window) return UIA_E_ELEMENTNOTAVAILABLE;
+    switch (property) {
+    case UIA_NamePropertyId:
+    case UIA_HelpTextPropertyId:
+        value->bstrVal = SysAllocString(property == UIA_NamePropertyId && status_name ? status_name : L"Dictation");
+        if (!value->bstrVal) return E_OUTOFMEMORY;
+        value->vt = VT_BSTR;
+        break;
+    case UIA_ControlTypePropertyId:
+        value->vt = VT_I4;
+        value->lVal = UIA_TextControlTypeId;
+        break;
+    case UIA_LiveSettingPropertyId:
+        value->vt = VT_I4;
+        value->lVal = Polite;
+        break;
+    case UIA_IsControlElementPropertyId:
+    case UIA_IsContentElementPropertyId:
+    case UIA_IsKeyboardFocusablePropertyId:
+        value->vt = VT_BOOL;
+        value->boolVal = property == UIA_IsKeyboardFocusablePropertyId ? VARIANT_FALSE : VARIANT_TRUE;
+        break;
+    }
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE status_host(IRawElementProviderSimple *self, IRawElementProviderSimple **host) {
+    (void)self;
+    *host = NULL;
+    return status_window ? UiaHostProviderFromHwnd(status_window, host) : UIA_E_ELEMENTNOTAVAILABLE;
+}
+
+static IRawElementProviderSimpleVtbl status_methods = {
+    status_query, status_add_ref, status_release, status_options, status_pattern, status_property, status_host,
+};
+static IRawElementProviderSimple status_provider = {&status_methods};
+
+static void announce_status(void) {
+    if (!status_window || status_name == announced_status) return;
+    // Let the nonactivating window enter the accessibility tree before its first event.
+    if (!announced_status && GetTickCount64() - started < LIVE_REGION_START_DELAY_MS) return;
+    announced_status = status_name;
+    UiaRaiseAutomationEvent(&status_provider, UIA_LiveRegionChangedEventId);
+}
 
 static int scaled(int value) {
     return MulDiv(value, dpi, 96);
@@ -101,8 +186,8 @@ static DWORD WINAPI receive(void *context) {
     DWORD length;
     Meter meter = {0};
     while (ReadFile(input, data, sizeof(data), &length, NULL) && length) {
-        meter_read(&meter, data, length);
-        PostMessageW(window, METER_FRAME, meter.processing, (LPARAM)(meter.level * 100 + .5));
+        if (meter_read(&meter, data, length))
+            PostMessageW(window, METER_FRAME, meter.processing, (LPARAM)(meter.level * 100 + .5));
     }
     PostMessageW(window, WM_CLOSE, 0, 0);
     return 0;
@@ -113,7 +198,15 @@ static LRESULT CALLBACK indicator(HWND window, UINT message, WPARAM w, LPARAM l)
     case WM_PAINT: paint(window); return 0;
     case WM_NCHITTEST: return HTTRANSPARENT;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
-    case METER_FRAME: processing = (int)w; level = l / 100.0; return 0;
+    case WM_GETOBJECT:
+        if (status_window && (LONG)l == UiaRootObjectId)
+            return UiaReturnRawElementProvider(window, w, l, &status_provider);
+        break;
+    case METER_FRAME:
+        processing = (int)w;
+        status_name = processing ? L"Transcribing" : L"Recording";
+        level = l / 100.0;
+        return 0;
     case WM_TIMER:
         if (w == DOCK_TIMER) {
             int y = clear_capture_cards();
@@ -122,11 +215,20 @@ static LRESULT CALLBACK indicator(HWND window, UINT message, WPARAM w, LPARAM l)
                 SetWindowPos(window, NULL, anchor.left, y, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
             }
         } else if (paste_copied) DestroyWindow(window);
-        else InvalidateRect(window, NULL, FALSE);
+        else {
+            announce_status();
+            InvalidateRect(window, NULL, FALSE);
+        }
         return 0;
-    case WM_DESTROY: PostQuitMessage(0); return 0;
-    default: return DefWindowProcW(window, message, w, l);
+    case WM_DESTROY:
+        if (status_window) {
+            status_window = NULL;
+            UiaReturnRawElementProvider(window, 0, 0, NULL);
+        }
+        PostQuitMessage(0);
+        return 0;
     }
+    return DefWindowProcW(window, message, w, l);
 }
 
 int wmain(int argc, wchar_t **argv) {
@@ -162,10 +264,16 @@ int wmain(int argc, wchar_t **argv) {
     HRGN outline = CreateRoundRectRgn(0, 0, width + 1, height + 1, height, height);
     if (outline && !SetWindowRgn(window, outline, FALSE)) DeleteObject(outline);
     if (!SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA)) return 3;
-    started = GetTickCount64();
     HANDLE control = paste_copied ? NULL : CreateThread(NULL, 0, receive, window, 0, NULL);
-    if ((!paste_copied && !control) || !SetTimer(window, DRAW_TIMER, paste_copied ? 3500 : 17, NULL) ||
-        !SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW)) return 3;
+    if ((!paste_copied && !control) || !SetTimer(window, DRAW_TIMER, paste_copied ? 3500 : 17, NULL)) return 3;
+    BOOL automation = !paste_copied && SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED));
+    if (automation) status_window = window;
+    if (!SetWindowPos(window, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW)) {
+        DestroyWindow(window);
+        if (automation) CoUninitialize();
+        return 3;
+    }
+    started = GetTickCount64();
     if (top) SetTimer(window, DOCK_TIMER, 125, NULL);
     MSG message;
     while (GetMessageW(&message, NULL, 0, 0) > 0) DispatchMessageW(&message);
@@ -173,5 +281,6 @@ int wmain(int argc, wchar_t **argv) {
         CancelSynchronousIo(control);
         CloseHandle(control);
     }
+    if (automation) CoUninitialize();
     return 0;
 }

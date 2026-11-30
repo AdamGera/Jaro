@@ -90,7 +90,8 @@ def build(target, output):
             subprocess.run([*flags, HERE / "windows_hotkeys.c", HERE / "windows_clipboard.c", HERE / "windows_paste_picker.c",
                             "-luser32", "-lgdi32", "-lole32", "-ladvapi32", "-o", output / "bin/jaro-dictation.exe"], check=True)
             subprocess.run([*flags, HERE / "windows_indicator.c", "-municode", "-Wl,--subsystem,windows",
-                            "-luser32", "-lgdi32", "-lshcore", "-o", output / "bin/jaro-indicator.exe"], check=True)
+                            "-luser32", "-lgdi32", "-lshcore", "-luiautomationcore", "-lole32", "-loleaut32",
+                            "-luuid", "-o", output / "bin/jaro-indicator.exe"], check=True)
             subprocess.run([*flags, HERE / "windows_call_surface.c", "-municode", "-Wl,--subsystem,windows",
                             "-luser32", "-lgdi32", "-lshcore", "-o", output / "bin/jaro-call-surface.exe"], check=True)
             subprocess.run([*flags, HERE / "windows_tray.c", "-municode", "-Wl,--subsystem,windows", "-luser32",

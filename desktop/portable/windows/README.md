@@ -103,6 +103,8 @@ Use **Settings → Dictation → Voice input** to choose a dictation microphone.
 
 Choose **Top**, **Bottom**, or **Off** under **Settings → Dictation → Feedback** to place the recording indicator. It stays above the focused app while Jaro listens or processes speech and lets clicks reach the window underneath.
 
+The visible indicator exposes **Recording** and **Transcribing** to screen readers and announces each phase without moving focus.
+
 Use the same section to mute dictation cues, choose a sound style, preview its start sound, or set cue volume. Jaro uses the default playback device.
 
 Under **While dictating**, choose whether to leave playback alone, mute or lower other apps already playing on the default output, or pause compatible media players. Jaro resumes the players it paused if they are still paused on the same item.
