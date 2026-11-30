@@ -29,6 +29,7 @@ static const NSTimeInterval callSwitchHold = 4;
 static const NSTimeInterval callSwitchObservationGap = 10;
 static const NSTimeInterval callStopGrace = 30;
 static const NSTimeInterval meetingOfferLifetime = 20;
+static const NSTimeInterval meetingCompletionLifetime = 15;
 static const NSTimeInterval offerStartingDelay = .18;
 static const NSUInteger recentSourceLimit = 64;
 
@@ -97,6 +98,8 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
 @property(nonatomic) double recordingRMS;
 @property(nonatomic) NSTimeInterval recordingLevelAt;
 @property(nonatomic, weak) NSTextField *completionBody;
+@property(nonatomic, weak) NSProgressIndicator *completionProgress;
+@property(nonatomic, strong) NSTimer *completionTimer;
 @property(nonatomic, weak) NSButton *incrementalTextButton, *fullTextButton;
 @property(nonatomic, weak) NSButton *agentPromptButton;
 @property(nonatomic, weak) NSButton *meetingWorkspaceButton;
@@ -131,7 +134,7 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
 @property(nonatomic) NSTimeInterval offeredAt, lastPresent, seconds, automaticUntil, autoStopAt, differentSince, nextLatestCheck;
 @property(nonatomic) NSTimeInterval differentLastSeen;
 @property(nonatomic) NSTimeInterval requestedAbsentSince;
-@property(nonatomic) NSTimeInterval completionDeadline;
+@property(nonatomic) NSTimeInterval completionDeadline, completionPausedAt;
 @property(nonatomic) NSUInteger liveCharacters, excerptGeneration, generation, excerptFeedbackGeneration;
 @property(nonatomic) NSUInteger completionGeneration;
 @end
@@ -374,7 +377,12 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
     self.completionSession = nil;
     self.completion = nil;
     self.completionDeadline = 0;
+    self.completionPausedAt = 0;
     self.checkingCompletion = NO;
+    [self.completionTimer invalidate];
+    self.completionTimer = nil;
+    [self.completionProgress removeFromSuperview];
+    self.completionProgress = nil;
 }
 
 - (void)dismissCompletion:(id)sender {
@@ -383,13 +391,29 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
     if (self.changed) self.changed([self status]);
 }
 
-- (void)updateCompletionAt:(NSTimeInterval)now pointer:(NSPoint)pointer {
-    if (self.closed || !self.completionSession) return;
-    if (self.completionDeadline && now >= self.completionDeadline &&
-        (!self.panel.visible || !NSPointInRect(pointer, self.panel.frame))) {
+- (void)advanceCompletionAt:(NSTimeInterval)now pointer:(NSPoint)pointer {
+    if (!self.completionDeadline) return;
+    BOOL held = self.panel.visible && (self.panel.dragging || NSPointInRect(pointer, self.panel.frame));
+    if (held && !self.completionPausedAt) {
+        self.completionPausedAt = MIN(now, self.completionDeadline);
+    } else if (!held && self.completionPausedAt) {
+        // Leave time to reach the card again when the pointer departs just before expiry.
+        self.completionDeadline = now + MAX(1, self.completionDeadline - self.completionPausedAt);
+        self.completionPausedAt = 0;
+    }
+    NSTimeInterval remaining = self.completionDeadline - (self.completionPausedAt ?: now);
+    if (!held && remaining <= 0) {
         [self dismissCompletion:nil];
         return;
     }
+    double value = self.panel.reduceMotion ? ceil(remaining) : remaining;
+    if (self.completionProgress.doubleValue != value) self.completionProgress.doubleValue = value;
+}
+
+- (void)updateCompletionAt:(NSTimeInterval)now pointer:(NSPoint)pointer {
+    if (self.closed || !self.completionSession) return;
+    [self advanceCompletionAt:now pointer:pointer];
+    if (!self.completionSession) return;
     if (self.checkingCompletion || (self.completionDeadline && ![self.completion[@"summaryStatus"] isEqual:@"queued"] &&
                                    ![self.completion[@"exportStatus"] isEqual:@"pending"])) return;
     self.checkingCompletion = YES;
@@ -423,7 +447,7 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
         if (![@[@"processing", @"complete", @"interrupted"] containsObject:status ?: @""]) return;
         owner.completion = result;
         if (!owner.completionDeadline && ![status isEqual:@"processing"]) {
-            owner.completionDeadline = NSProcessInfo.processInfo.systemUptime + 15;
+            owner.completionDeadline = NSProcessInfo.processInfo.systemUptime + meetingCompletionLifetime;
             NSString *announcement = [status isEqual:@"interrupted"] ? @"Meeting transcription was interrupted." :
                 [result[@"hasSpeech"] boolValue] ? @"Meeting transcript is ready." : @"Meeting saved. No speech was detected.";
             [owner announceMeetingStatus:JardLocalized(announcement)];
@@ -1992,6 +2016,29 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     [self.fullTextButton setAccessibilityLabel:@"Copy entire meeting transcript"];
 }
 
+- (void)showCompletionProgress {
+    NSView *surface = self.panel.contentView;
+    if (!self.completionDeadline || !surface) return;
+    if (self.completionProgress.superview != surface) {
+        NSProgressIndicator *progress = [[NSProgressIndicator alloc]
+            initWithFrame:NSMakeRect(14, 3, NSWidth(surface.bounds) - 28, 3)];
+        progress.indeterminate = NO;
+        progress.controlSize = NSControlSizeSmall;
+        progress.maxValue = meetingCompletionLifetime;
+        progress.accessibilityHidden = YES;
+        progress.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
+        [surface addSubview:progress];
+        self.completionProgress = progress;
+    }
+    [self advanceCompletionAt:NSProcessInfo.processInfo.systemUptime pointer:NSEvent.mouseLocation];
+    if (!self.completionDeadline || self.completionTimer) return;
+    __weak typeof(self) weak = self;
+    self.completionTimer = [NSTimer timerWithTimeInterval:.10 repeats:YES block:^(NSTimer *timer) {
+        [weak advanceCompletionAt:NSProcessInfo.processInfo.systemUptime pointer:NSEvent.mouseLocation];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:self.completionTimer forMode:NSRunLoopCommonModes];
+}
+
 - (void)updateCompletionContent {
     if (!self.completionSession || !self.completionBody) return;
     NSString *title = [self.completion[@"title"] isKindOfClass:NSString.class] ? self.completion[@"title"] :
@@ -2027,6 +2074,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
         if (self.panel.dragging) [self startRecordingPresentationTimer];
         else [self layoutRecordingResultAt:NSProcessInfo.processInfo.systemUptime];
     }
+    [self showCompletionProgress];
 }
 
 - (void)renderPanel {

@@ -4,12 +4,15 @@
 #import "../jard_interface_language.h"
 #import "../indicator/JardDictationMeter.h"
 #import <assert.h>
+#import <math.h>
 #import <objc/runtime.h>
 
 @interface JardMeetings (Fixture)
 @property(nonatomic, readonly) JardMeetingPanel *panel;
 @property(nonatomic, readonly) NSTextField *caption;
 @property(nonatomic, readonly) NSTextField *completionBody;
+@property(nonatomic, readonly) NSProgressIndicator *completionProgress;
+@property(nonatomic, readonly) NSTimer *completionTimer;
 @property(nonatomic, readonly) JardDictationMeter *recordingMeter;
 @property(nonatomic, readonly) NSTimeInterval recordingLevelAt;
 @property(nonatomic, readonly) NSTimeInterval completionDeadline;
@@ -473,6 +476,7 @@ static void testMeetingWindow(void) {
     assert(recoveries == 1 && [[meeting status][@"session"] isEqual:draft] && !meeting.busy);
     assert(meeting.panel.visible && meeting.keepsRunning && readCompletion && !meeting.recordingMeter);
     assert([meeting.completionBody.stringValue isEqual:@"Transcribing the saved meeting…"]);
+    assert(!meeting.completionProgress && !meeting.completionTimer);
     assert(button(meeting.panel, @"Open in Jaro") && !button(meeting.panel, @"Open in Jaro").enabled);
     assert(!button(meeting.panel, @"Copy New").enabled && !button(meeting.panel, @"Copy Agent Prompt").enabled);
     NSDictionary *ready = @{@"status": @"complete", @"duration": @125, @"title": @"Approved plan",
@@ -484,6 +488,9 @@ static void testMeetingWindow(void) {
     assert([meeting.completionBody.stringValue containsString:@"local Qwen"]);
     assert([meeting.panel.appearance.name isEqual:NSAppearanceNameDarkAqua]);
     assert(button(meeting.panel, @"Copy New").enabled && button(meeting.panel, @"Copy Agent Prompt").enabled);
+    NSProgressIndicator *progress = meeting.completionProgress;
+    assert(progress.superview == meeting.panel.contentView && progress.doubleValue > 14 && meeting.completionTimer.valid);
+    assert(NSMaxY(progress.frame) < NSMinY(button(meeting.panel, @"Copy New").frame));
     NSPasteboard *board = NSPasteboard.pasteboardWithUniqueName;
     [meeting copyCompletedMeeting:YES to:board];
     assert([[board stringForType:NSPasteboardTypeString] containsString:@"Approve the plan."]);
@@ -510,11 +517,19 @@ static void testMeetingWindow(void) {
     assert([[board stringForType:NSPasteboardTypeString] containsString:command]);
     [board releaseGlobally];
 
+    [meeting updateCompletionAt:NSProcessInfo.processInfo.systemUptime pointer:outside];
     NSTimeInterval deadline = meeting.completionDeadline;
-    assert(deadline > NSProcessInfo.processInfo.systemUptime + 13);
+    [meeting updateCompletionAt:deadline - 5.4 pointer:outside];
+    double value = progress.doubleValue;
+    assert(fabs(value - (meeting.panel.reduceMotion ? 6 : 5.4)) < .01);
     NSPoint inside = NSMakePoint(NSMidX(meeting.panel.frame), NSMidY(meeting.panel.frame));
+    [meeting updateCompletionAt:deadline - 5.4 pointer:inside];
     [meeting updateCompletionAt:deadline + 1 pointer:inside];
-    assert(meeting.panel.visible && readCompletion);
+    assert(meeting.panel.visible && progress.doubleValue == value && readCompletion);
+    [meeting updateCompletionAt:deadline + 2 pointer:outside];
+    assert(fabs(progress.doubleValue - value) < .01);
+    [meeting updateCompletionAt:deadline + 4 pointer:outside];
+    assert(fabs(progress.doubleValue - (value - 2)) < .01);
     reply = readCompletion;
     readCompletion = nil;
     NSMutableDictionary *lateSummary = ready.mutableCopy;
@@ -522,7 +537,7 @@ static void testMeetingWindow(void) {
     lateSummary[@"summaryStatus"] = @"ready";
     [button(meeting.panel, @"×") performClick:nil];
     reply(lateSummary, nil);
-    assert(!meeting.panel);
+    assert(!meeting.panel && !progress.superview && !meeting.completionTimer);
 
     [meeting finish:nil session:draft];
     reply = readCompletion;
@@ -537,8 +552,9 @@ static void testMeetingWindow(void) {
     };
     [button(meeting.panel, @"Open in Jaro") performClick:nil];
     assert([openedSession isEqual:draft] && meeting.panel.visible);
-    [meeting updateCompletionAt:meeting.completionDeadline + 1 pointer:NSMakePoint(-100000, -100000)];
-    assert(!meeting.panel);
+    [meeting updateCompletionAt:NSProcessInfo.processInfo.systemUptime pointer:outside];
+    [meeting updateCompletionAt:meeting.completionDeadline + 1 pointer:outside];
+    assert(!meeting.panel && !meeting.completionTimer);
     [meeting shutdown];
 }
 
@@ -737,10 +753,12 @@ static void testTitledMeeting(void) {
     assert(completion && meeting.panel == panel && panel.contentView == surface);
     completion(@{@"status": @"processing", @"title": title, @"duration": @6.5}, nil);
     assert(!copy.enabled && !open.enabled && meeting.recordingDisclosure.hidden);
+    assert(!meeting.completionProgress);
     [meeting updateCompletionAt:resultAt + .4 pointer:outside];
     completion(@{@"status": @"complete", @"duration": @6.5, @"title": title, @"hasSpeech": @YES, @"summaryStatus": @"queued"}, nil);
     assert([[meeting status][@"title"] isEqual:title] && [meeting.recordingResultTitle.stringValue isEqual:title]);
     assert([meeting.caption.stringValue isEqual:@"0:06"] && copy.enabled && !copy.hidden && meeting.recordingDisclosure.enabled);
+    assert(meeting.completionProgress.superview == surface && meeting.completionTimer.valid);
     assert(NSEqualRects(copyPosition, [panel convertRectToScreen:copy.frame]));
     [meeting updateCompletionAt:resultAt + .5 pointer:outside];
     NSString *summary = @"The team reviewed the launch timeline and agreed on a short follow-up meeting next week. The owner will share dates tomorrow.";
@@ -754,7 +772,7 @@ static void testTitledMeeting(void) {
     assert(!meeting.recordingMeter && !meeting.meterTimer);
     assert(open.enabled);
     [open performClick:nil];
-    assert(([opened isEqual:@[@YES, @NO]]) && !meeting.panel);
+    assert(([opened isEqual:@[@YES, @NO]]) && !meeting.panel && !meeting.completionTimer);
     [meeting shutdown];
 }
 
