@@ -33,6 +33,7 @@ CHANGED_STAGE_ERROR = "The prepared update changed. Check for new versions to do
 RATE_LIMIT_MESSAGE = "GitHub is limiting update checks. Jaro will check again when the limit resets."
 STARTUP_DELAY = 10
 CHECK_INTERVAL = 60 * 60
+RESTART_CHECK_TIMEOUT = 15
 # The engine has up to 60 seconds to complete its startup handshake.
 WINDOWS_STARTUP_WAIT = 75
 WINDOWS_STARTUP_TRIAL = "windows-startup-trial"
@@ -392,6 +393,7 @@ class PortableUpdater:
         self.ready = False
         self.release_retry_at = 0
         self.check_timeout: asyncio.Timeout | None = None
+        self.active_refresh: asyncio.Timeout | None = None
         self.operation = asyncio.Lock()
         self.check_requested = asyncio.Event()
         self.changed = asyncio.Event()
@@ -494,11 +496,13 @@ class PortableUpdater:
             self.publish(phase="checking", manualCheck=manual, message="", staged=staged,
                          restartError="" if manual else self.state.get("restartError", ""))
             try:
-                version, offer, manifest = await self.checked_release()
-                if self.state.get("restartInProgress"):
-                    self.publish(phase="ready", staged=True, message="")
-                else:
-                    await self.use_release(version, offer, manifest)
+                async with asyncio.timeout(None) as refresh:
+                    self.active_refresh = refresh
+                    version, offer, manifest = await self.checked_release()
+                    if self.state.get("restartInProgress"):
+                        self.publish(phase="ready", staged=True, message="")
+                    else:
+                        await self.use_release(version, offer, manifest)
             except asyncio.CancelledError:
                 staged = self.has_verified_stage()
                 self.publish(phase="ready" if staged else "idle", staged=staged)
@@ -513,6 +517,8 @@ class PortableUpdater:
                         message = RATE_LIMIT_MESSAGE if isinstance(error, ReleaseRateLimited) else "Could not check for updates."
                         self.publish(phase="error", staged=False, message=message)
                 return self.status()
+            finally:
+                self.active_refresh = None
         return self.status()
 
     async def use_release(self, version, offer, manifest):
@@ -678,16 +684,24 @@ class PortableUpdater:
             raise ValueError("Jaro is still checking for updates.")
         self.require_verified_stage()
         self.publish(restartInProgress=True, restartError="")
+        # Stop a refresh that could hold the lock while it downloads a newer
+        # installer. Its temporary files are cleaned before the lock is released.
+        if (refresh := self.active_refresh) is not None and not refresh.expired():
+            refresh.reschedule(asyncio.get_running_loop().time())
         try:
             async with self.operation:
                 try:
-                    async with asyncio.timeout(15):
-                        version, offer, manifest = await self.checked_release()
-                except RELEASE_FAILURES:
+                    async with asyncio.timeout(RESTART_CHECK_TIMEOUT):
+                        try:
+                            version, offer, manifest = await self.checked_release()
+                        except RELEASE_FAILURES:
+                            pass
+                        else:
+                            self.require_verified_stage()
+                            await self.use_release(version, offer, manifest)
+                except TimeoutError:
+                    # A stalled newer offer leaves the verified stage available.
                     pass
-                else:
-                    self.require_verified_stage()
-                    await self.use_release(version, offer, manifest)
                 self.require_verified_stage()
                 try:
                     await asyncio.to_thread(self.verify_staged_payload)

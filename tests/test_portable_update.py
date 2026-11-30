@@ -1523,8 +1523,7 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_restart_takes_priority_over_a_staged_background_refresh(self):
         offer = windows_fixture_offer()
-        newer = windows_fixture_offer("0.0.11", b"b" * 64)
-        refresh_started, release_refresh = asyncio.Event(), asyncio.Event()
+        refresh_started = asyncio.Event()
         confirm_started, release_confirm = asyncio.Event(), asyncio.Event()
         calls = 0
 
@@ -1533,8 +1532,7 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
             calls += 1
             if calls == 2:
                 refresh_started.set()
-                await release_refresh.wait()
-                return newer.version, newer
+                await asyncio.Future()
             if calls == 3:
                 confirm_started.set()
                 await release_confirm.wait()
@@ -1560,8 +1558,8 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(updater.status()["restartInProgress"])
                 with self.assertRaisesRegex(ValueError, "already preparing"):
                     await updater.confirm_restart()
-                release_refresh.set()
                 await asyncio.wait_for(confirm_started.wait(), 1)
+                await asyncio.wait_for(refresh, 1)
                 self.assertEqual(updater.status()["phase"], "ready")
                 self.assertEqual(updater.status()["version"], offer.version)
                 self.assertTrue(updater.status()["staged"])
@@ -1578,6 +1576,46 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                     if task is not None:
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
+
+    async def test_restart_uses_verified_installer_when_a_newer_download_stalls(self):
+        offer = windows_fixture_offer()
+        newer = windows_fixture_offer("0.0.11", b"b" * 64)
+        downloading = asyncio.Event()
+        aborted = asyncio.Event()
+
+        async def transfer(release, directory):
+            if release == offer:
+                await write_installer_fixture(release, directory)
+                return
+            downloading.set()
+            try:
+                await asyncio.Future()
+            finally:
+                aborted.set()
+
+        with (TemporaryDirectory() as directory,
+              patch("portable_update.RESTART_CHECK_TIMEOUT", 0.2),
+              patch("portable_update.windows_launcher", return_value=Path("launcher")),
+              patch("portable_update.verified_signer", return_value=b"publisher"),
+              patch("portable_update.stage_installer", side_effect=transfer),
+              patch("portable_update.latest_release", return_value=(offer.version, offer)) as feed):
+            staging = Path(directory)
+            updater = PortableUpdater("0.0.9", "windows", staging=staging)
+            await updater.check()
+            feed.return_value = newer.version, newer
+            restart = asyncio.create_task(updater.confirm_restart())
+            try:
+                await asyncio.wait_for(downloading.wait(), 1)
+                await asyncio.wait_for(asyncio.shield(restart), 1)
+            finally:
+                restart.cancel()
+                await asyncio.gather(restart, return_exceptions=True)
+            self.assertTrue(aborted.is_set())
+            self.assertEqual(updater.status()["phase"], "ready")
+            self.assertEqual(updater.status()["version"], offer.version)
+            updater.prepare_restart()
+            self.assertEqual((staging / "installer.exe").read_bytes(), b"a" * 64)
+            self.assertEqual(json.loads((staging / "restart.json").read_text())["digest"], offer.digest)
 
     async def test_restart_detects_an_installer_removed_during_confirmation(self):
         offer = windows_fixture_offer()
