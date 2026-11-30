@@ -18,8 +18,8 @@ COPY_ACTIONS = (b"copy", b"prompt")
 ACTIONS = {
     "offer": tuple(action.encode("ascii") for action in OFFER_ACTIONS),
     "offer-options": tuple(action.encode("ascii") for action in POLICY_ACTIONS),
-    "recording": (b"stop", *COPY_ACTIONS),
-    "automatic": (b"stop", *COPY_ACTIONS),
+    "recording": (b"stop", b"open", *COPY_ACTIONS),
+    "automatic": (b"stop", b"open", *COPY_ACTIONS),
     "ending": (b"stop", b"keep"),
     "switching": (b"stop", b"keep"),
     "saving": (),
@@ -107,6 +107,10 @@ async def present(watcher, executable, control, meeting_action=None):
                 line = (await asyncio.wait_for(child.stdout.readline(), timeout=0.25)).rstrip(b"\r\n")
             except TimeoutError:
                 continue
+            if line == b"open" and control.mode in LIVE_CARD_MODES:
+                await act(watcher, control, line, meeting_action)
+                line = b""
+                continue
             if line in COPY_ACTIONS and line in ACTIONS[control.mode]:
                 if control.mode == "finished":
                     await reply_to_copy(line)
@@ -155,7 +159,7 @@ async def watch_desktop_calls(watcher, meeting_action):
                 if control.mode == "finished":
                     await act(watcher, control, action, meeting_action)
                     continue
-                if control.mode in LIVE_CARD_MODES and action in (b"copy-once", b"prompt-once"):
+                if control.mode in LIVE_CARD_MODES and action in (b"open-once", b"copy-once", b"prompt-once"):
                     # A notification action can dismiss the card. Restore its Stop control.
                     action = action.removesuffix(b"-once")
                     shown = None

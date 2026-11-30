@@ -169,6 +169,10 @@ static gboolean annotation_key(GtkEventControllerKey *keys, guint key, guint cod
 }
 
 static void clicked(GtkButton *button, gpointer choice) {
+    if (meeting_live() && !strcmp(choice, "open")) {
+        announce("open");
+        return;
+    }
     if (copy_transcript && (!strcmp(choice, "copy") || !strcmp(choice, "prompt"))) {
         gtk_widget_set_sensitive(GTK_WIDGET(button), FALSE);
         gtk_button_set_label(button, "Copying…");
@@ -309,6 +313,7 @@ static void show_capsule(const char *name, gboolean x11, gboolean layer_shell) {
         gtk_widget_set_margin_top(GTK_WIDGET(copies), 8);
         add_copy_actions(copies);
         gtk_box_append(GTK_BOX(card), GTK_WIDGET(copies));
+        add_button(buttons, "Open in Jaro", "open", FALSE);
         add_button(buttons, "Stop & Save", "stop", FALSE);
         timer = TRUE;
     } else if (annotation_send()) {
@@ -365,7 +370,8 @@ static void invoked(GDBusConnection *connection, const gchar *sender, const gcha
         if (!strcmp(choice, "default") || !strcmp(choice, "open")) action = "open";
         else if (!strcmp(choice, "copy")) action = "copy";
         else if (!strcmp(choice, "prompt")) action = "prompt";
-    } else if (meeting_live() && !strcmp(choice, "copy")) action = "copy-once";
+    } else if (meeting_live() && (!strcmp(choice, "default") || !strcmp(choice, "open"))) action = "open-once";
+    else if (meeting_live() && !strcmp(choice, "copy")) action = "copy-once";
     else if (meeting_live() && !strcmp(choice, "prompt")) action = "prompt-once";
     else if (!strcmp(choice, "record")) action = "record";
     else if (!strcmp(choice, "dismiss")) action = "dismiss";
@@ -427,6 +433,8 @@ static gboolean show_notification(const char *name) {
         notification_button(&actions, "stop", "Stop & Save");
         if (ending) notification_button(&actions, "keep", "Keep recording");
         if (meeting_live()) {
+            notification_button(&actions, "default", "Open in Jaro");
+            notification_button(&actions, "open", "Open in Jaro");
             notification_button(&actions, "copy", "Copy transcript");
             notification_button(&actions, "prompt", "Copy agent prompt");
         }

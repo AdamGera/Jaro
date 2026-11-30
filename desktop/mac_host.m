@@ -2448,15 +2448,10 @@ int main(int argc, const char *argv[]) {
         }];
         app.meetings.sessionLockedOrAsleep = ^BOOL{ return [weakApp.systemDictation sessionLockedOrAsleep]; };
         app.meetings.showSystemAudioSettings = ^{ [weakApp.meetingAudioAccess showSettings]; };
-        app.meetings.openWorkspace = ^BOOL(NSString *session) {
+        app.meetings.openWorkspace = ^BOOL(NSString *session, BOOL live) {
             JardHost *owner = weakApp;
             if (!owner.window || owner.closing || owner.updating) return NO;
-            if (session) {
-                [owner navigateWorkspaceToPane:@"meeting-library" session:session];
-            } else {
-                [owner.window makeKeyAndOrderFront:nil];
-                [NSApp activateIgnoringOtherApps:YES];
-            }
+            [owner navigateWorkspaceToPane:live ? @"live-meeting" : @"meeting-library" session:session];
             return YES;
         };
         [app.systemDictation setMeetingPasteAction:^{

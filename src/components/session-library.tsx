@@ -1,5 +1,5 @@
 import { useInterfaceLanguage } from "@/interface-language"
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react"
 import { AlertDialog, Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import { ArrowLeft, ChevronDown, Ellipsis, FileAudio2, House, Mic, PanelLeft, Search, Settings, Trash2, UsersRound } from "lucide-react"
 import { canRevealPortableFile, type DesktopBridge, type WindowNavigation } from "@/desktop"
@@ -97,6 +97,8 @@ function AnnotationRowActions({ name, disabled, pending, native, onCopy, onRevea
 type Props = {
   busy: boolean
   currentId?: string
+  shownCaptureId?: string
+  onShowLiveMeeting: () => void
   onOpenVocabulary?: (addTerm: boolean) => void
   onHome: () => void
   onSelect: (session: SavedSession) => void
@@ -116,7 +118,7 @@ type Props = {
   children: ReactNode
 }
 
-export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSelect, onDelete, onSaveNotesBeforeArchive, settings, native, meetingOptions, portableMeeting, onImportMeeting, callBar, dictation, update, openUpdateSettings, onUpdateSettingsOpened, installedVersion, children }: Props) {
+export function SessionLibrary({ busy, currentId, shownCaptureId, onShowLiveMeeting, onOpenVocabulary, onHome, onSelect, onDelete, onSaveNotesBeforeArchive, settings, native, meetingOptions, portableMeeting, onImportMeeting, callBar, dictation, update, openUpdateSettings, onUpdateSettingsOpened, installedVersion, children }: Props) {
   const { t } = useInterfaceLanguage()
   const [compact, setCompact] = useState(() => matchMedia(compactWindow).matches)
   const [pinned, setPinned] = useState(() => readWorkspacePreference("jard.sidebar") !== "collapsed")
@@ -257,9 +259,23 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
       window.removeEventListener("native-sdk:jard-window-navigation", receive)
     }
   }, [native])
+  const liveTarget = windowNavigation?.pane === "live-meeting" ? windowNavigation.session : undefined
+  const activeCall = callBar?.calls.status?.active
+  const canJoinLive = !!liveTarget && !!callBar?.canView && activeCall?.id === liveTarget && !activeCall.saving
+  const openLiveMeeting = useEffectEvent((session?: string) => {
+    openPane()
+    const call = callBar?.calls.status?.active
+    if (session && session !== shownCaptureId && callBar && call?.id === session) {
+      callBar.onView(call)
+    } else if (shownCaptureId) {
+      onShowLiveMeeting()
+    }
+    requestAnimationFrame(() => document.querySelector<HTMLElement>("[data-live-transcript]")?.focus({ preventScroll: true }))
+  })
   useEffect(() => {
     if (!windowNavigation || (busy && !["live-meeting", "meeting-library", "vocabulary", "add-term"].includes(windowNavigation.pane)) || deleting ||
         handledNavigation.current === windowNavigation.id) return
+    if (liveTarget && shownCaptureId !== liveTarget && !canJoinLive) return
     // The native host can send navigation before the reopened WebView paints.
     const timer = window.setTimeout(() => {
       handledNavigation.current = windowNavigation.id
@@ -274,11 +290,10 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
       const { id, pane: destination, session } = windowNavigation
       if (destination === "vocabulary" || destination === "add-term") {
         onOpenVocabulary?.(destination === "add-term")
-      } else if (destination === "home" || destination === "live-meeting") {
+      } else if (destination === "live-meeting") {
+        openLiveMeeting(session)
+      } else if (destination === "home") {
         openPane()
-        if (destination === "live-meeting") requestAnimationFrame(() => {
-          document.querySelector<HTMLElement>("[data-live-transcript]")?.focus({ preventScroll: true })
-        })
       } else if (destination === "dictation" || destination === "history") {
         setDictationNavigationId(id)
         openPane("dictation")
@@ -300,7 +315,7 @@ export function SessionLibrary({ busy, currentId, onOpenVocabulary, onHome, onSe
       }
     }, 0)
     return () => window.clearTimeout(timer)
-  }, [windowNavigation, busy, deleting, openPane, onOpenVocabulary, native])
+  }, [windowNavigation, busy, deleting, openPane, onOpenVocabulary, native, liveTarget, shownCaptureId, canJoinLive])
   useEffect(() => {
     if (!pane) return
     paneTitle.current?.focus({ preventScroll: true })

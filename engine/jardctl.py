@@ -783,7 +783,7 @@ def build_parser():
     window_actions = window.add_subparsers(dest="action", required=True)
     show_window = window_actions.add_parser("show", parents=[json_parent])
     show_window.add_argument("pane", nargs="?", default="settings",
-                             choices=("settings", "general", "dictation", "history", "output", "meetings", "meeting-library", "annotate", "home"))
+                             choices=("settings", "general", "dictation", "history", "output", "meetings", "meeting-library", "live-meeting", "annotate", "home"))
     window_actions.add_parser("hide", parents=[json_parent])
 
     settings = actions.add_parser("settings", help="Read or atomically change supported desktop settings.")

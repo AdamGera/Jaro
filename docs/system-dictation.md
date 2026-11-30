@@ -145,7 +145,7 @@ When a meeting transcript finishes, Jaro’s local writing model creates a short
 
 During a meeting, Jaro gives the recording a provisional title once enough speech has been transcribed. It appears in the recording capsule and is saved with the meeting. On macOS, a connected calendar can match a recording even with reminders off. Jaro prefers calls with a matching invite link, then a single active or soon-to-start event. Ambiguous events are skipped. A title you enter takes precedence over the matched event and the provisional title.
 
-The recording capsule shows elapsed time and a waveform that responds to your microphone and Mac audio. Hover over it or use its disclosure button to reveal **Stop & Save**, **Copy New**, **Copy All**, and **Copy Agent Prompt**. The prompt includes local `jardctl` commands for reading the meeting and catching up as speech is transcribed. The capsule keeps the final duration on screen and brings back the copy actions as soon as the transcript is ready.
+The recording capsule shows elapsed time and a waveform that responds to your microphone and Mac audio. Hover over it or use its disclosure button to reveal **Open in Jaro**, **Stop & Save**, **Copy New**, **Copy All**, and **Copy Agent Prompt**. The prompt includes local `jardctl` commands for reading the meeting and catching up as speech is transcribed. The capsule keeps the final duration on screen and brings back the copy actions as soon as the transcript is ready.
 
 Choose **View live transcript** in **Settings → Meetings** while recording, or open Jaro from its meeting status menu. New turns stay in view while you’re at the bottom. Scroll up to read earlier turns, then return to the bottom to follow the meeting again.
 
@@ -330,7 +330,7 @@ With Jaro running, use `jardctl history clear --yes` to delete every retained di
 
 ## Show or hide the desktop workspace with jardctl
 
-On macOS, Windows, and Linux, use `jardctl window show [pane]` to open the workspace for a running Jaro instance. The default pane is General Settings. You can also choose `home`, `dictation`, `history`, `output`, `meetings`, `meeting-library`, or `annotate`. While the active session is busy, Jaro opens the requested pane when it can navigate. `jardctl window hide` hides the workspace and keeps the app and any active capture running.
+On macOS, Windows, and Linux, use `jardctl window show [pane]` to open the workspace for a running Jaro instance. The default pane is General Settings. You can also choose `home`, `dictation`, `history`, `output`, `meetings`, `meeting-library`, or `annotate`. During a meeting, choose `live-meeting` to open its live transcript. While the active session is busy, Jaro opens the requested pane when it can navigate. `jardctl window hide` hides the workspace and keeps the app and any active capture running.
 
 On Windows and Linux, `jardctl quit --force` and `jardctl restart --force` save workspace drafts and stop active captures. Jaro recovers Session and Meeting audio and resumes pending recording transcripts after launch. Captured screen video remains available through **Recover** on Home. An unfinished dictation is discarded. Close other Jaro windows and wait for any dictation already being delivered or other pending work before using these commands. **Restart to Update** still waits for active recordings and background work to finish.
 

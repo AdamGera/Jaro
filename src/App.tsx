@@ -757,6 +757,11 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     if (viewingSession && current) writeSessionRoute(current.id, tab)
   }
 
+  function showLiveTranscript() {
+    if (!live) toggleLive()
+    changeTab("transcript")
+  }
+
   function sessionMediaRemoved(id: string, audioRemovedAt: string) {
     setCurrent(item => item?.id === id && item.saved && item.saved.audioRemovedAt !== audioRemovedAt ? {
       ...item, audioUrl: null, saved: { ...item.saved, audioUrl: null, audioPath: null, recordingTracks: undefined, audioRemovedAt },
@@ -1133,7 +1138,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
     phase: meetingTake ? phase : "idle", elapsed, canStart, feedback: meetingFeedback,
     audioWarning: meetingTake && phase === "recording" ? captureWarning : "",
     start: () => void startRecording(true), stop: () => void stopRecording(),
-    showLive: () => { if (!live) toggleLive(); setActiveTab("transcript") },
+    showLive: showLiveTranscript,
   } : undefined
   const showScreenRecovery = recoveredAudio.some(draft => draft.screen)
   const recoveryPanel = !recording && recoveredAudio.length > 0 && <section
@@ -1167,6 +1172,8 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
       onUpdateSettingsOpened={desktopUpdate.acknowledgeSettings}
       installedVersion={desktopUpdate.update?.currentVersion}
       native={native}
+      shownCaptureId={recording && (liveMeeting || meetingTake) ? captureId ?? undefined : undefined}
+      onShowLiveMeeting={showLiveTranscript}
       meetingOptions={native ? { languages: selectedLanguages.map(language => language.code), elapsed, busy: updateBusy || status !== "ready" } : undefined}
       portableMeeting={meetingControls}
       onImportMeeting={native || portableDesktop ? file => chooseAudio({ importMeeting: true, file }) : undefined}

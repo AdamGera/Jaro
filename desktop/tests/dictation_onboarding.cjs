@@ -3664,6 +3664,12 @@ async function run() {
     await liveTranscript.getByText("Speaker B", { exact: true }).first().waitFor()
     await liveTranscript.getByText("Listening…", { exact: true }).waitFor()
     await page.waitForFunction(() => document.activeElement?.hasAttribute("data-live-transcript"))
+    await page.getByRole("tab", { name: "My Notes", exact: true }).click()
+    await page.evaluate(session => window.dispatchEvent(new CustomEvent("native-sdk:jard-window-navigation", {
+      detail: { id: "open-exact-live-meeting", pane: "live-meeting", session },
+    })), meetingId)
+    await liveTurn(26).waitFor()
+    await page.waitForFunction(() => document.activeElement?.hasAttribute("data-live-transcript"))
     await atLiveEnd()
     await publishLiveTurns(27)
     await liveTurn(27).waitFor()

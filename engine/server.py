@@ -4439,12 +4439,14 @@ class PortableWindowCommand(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["show", "hide"]
-    pane: Literal["settings", "general", "dictation", "history", "output", "meetings", "meeting-library", "annotate", "home"] | None = None
+    pane: Literal["settings", "general", "dictation", "history", "output", "meetings", "meeting-library",
+                  "live-meeting", "annotate", "home"] | None = None
 
 
 def run_portable_window_command(state, command, *, session=None):
     from desktop_owner import replace_private
     from linux_direct import WINDOW_REQUEST
+    from portable_calls import meeting_capture_phase
 
     tray = os.environ.get("JARO_DESKTOP_TRAY")
     if not getattr(state, "portable_workspace", False) or not tray or not Path(tray).is_absolute():
@@ -4453,6 +4455,12 @@ def run_portable_window_command(state, command, *, session=None):
         raise HTTPException(409, "Jaro is preparing to close.")
     if command.action == "hide" and command.pane is not None:
         raise HTTPException(422, "Choose a pane with window show.")
+    if command.pane == "live-meeting":
+        phase, capture = meeting_capture_phase(state)
+        if (phase != "recording" or capture.worker.done() or not getattr(capture, "meeting_metadata", None)
+                or (session is not None and str(capture.key) != session)):
+            raise HTTPException(409, "This meeting is no longer recording.")
+        session = str(capture.key)
     try:
         replace_private(Path(tray) / WINDOW_REQUEST, command.action.encode("ascii"))
     except OSError as error:
@@ -4805,7 +4813,8 @@ async def meeting_card_action(state, control, action):
             if meeting["status"] != "complete" or not meeting["hasSpeech"]:
                 raise MissingSession(key)
         if action == b"open":
-            run_portable_window_command(state, PortableWindowCommand(action="show", pane="meeting-library"), session=key)
+            pane = "live-meeting" if live else "meeting-library"
+            run_portable_window_command(state, PortableWindowCommand(action="show", pane=pane), session=key)
         elif action == b"prompt":
             cli = portable_cli_path()
             command = "& '" + cli.replace("'", "''") + "'" if os.name == "nt" and cli != "jardctl" else shlex.quote(cli)
@@ -5555,6 +5564,9 @@ async def stopped_portable_recording(state, key):
             finally:
                 state.portable_recording = None
                 _pop_live_speakers(state, key)
+                navigation = getattr(state, "portable_window_navigation", None)
+                if navigation and navigation["pane"] == "live-meeting" and navigation.get("session") == str(key):
+                    state.portable_window_navigation = None
 
             if preview := getattr(capture, "preview_task", None):
                 await finish_live_preview(preview, 0.35, logger, key)

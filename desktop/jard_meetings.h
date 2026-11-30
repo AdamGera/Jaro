@@ -8,8 +8,7 @@ typedef void (^JardMeetingStart)(NSDictionary *options, BOOL requestPermissions,
 @interface JardMeetings : NSObject
 @property(nonatomic, readonly, getter=isManaged) BOOL managed;
 @property(nonatomic, copy) void (^showSystemAudioSettings)(void);
-// A saved session opens its workspace. A nil session just brings Jaro forward.
-@property(nonatomic, copy) BOOL (^openWorkspace)(NSString *session);
+@property(nonatomic, copy) BOOL (^openWorkspace)(NSString *session, BOOL live);
 @property(nonatomic, copy) BOOL (^sessionLockedOrAsleep)(void);
 - (instancetype)initWithManaged:(BOOL)managed start:(JardMeetingStart)start send:(JardDictationSend)send
                         changed:(void (^)(NSDictionary *))changed;

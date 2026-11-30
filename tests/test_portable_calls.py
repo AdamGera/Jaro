@@ -32,7 +32,7 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
 
     async def capture(self, _languages, _provider):
         key = uuid4()
-        self.state.portable_recording = SimpleNamespace(key=key, worker=SimpleNamespace(done=lambda: False))
+        self.state.portable_recording = SimpleNamespace(key=key, meeting=True, worker=SimpleNamespace(done=lambda: False))
         return key
 
     async def saved(self, _key):
@@ -116,11 +116,12 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await asyncio.wait_for(present(self.watch, executable, control, finished), 5), b"open")
         self.assertEqual([call.args for call in finished.await_args_list], [(control, b"copy"), (control, b"prompt")])
 
-    async def test_live_card_copies_the_active_meeting_without_falling_back_to_history(self):
+    async def test_live_card_opens_and_copies_the_active_meeting(self):
         from meeting_rolling import RATE, append_rolling
         from server import SAMPLE_RATE, meeting_card_action
 
         self.state.draining = False
+        self.state.portable_workspace = True
         self.settings(zoom="auto")
         await self.observe({"zoom"}, 3)
         control = current_control(self.watch)
@@ -138,8 +139,15 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
         self.state.library.append(saved, {"text": "Earlier words", "segments": [], "words": []}, 4)
         self.state.library.finish(saved)
         action = lambda card, choice: meeting_card_action(self.state, card, choice)
-        with (patch("desktop_clipboard.copy_text", new_callable=AsyncMock) as clipboard,
+        tray = self.state.library.root / "tray"
+        tray.mkdir(mode=0o700)
+        with (patch.dict(os.environ, JARO_DESKTOP_TRAY=str(tray)),
+              patch("desktop_clipboard.copy_text", new_callable=AsyncMock) as clipboard,
               patch("server.portable_cli_path", return_value="jardctl")):
+            self.assertTrue(await act(self.watch, control, b"open", action))
+            navigation = self.state.portable_window_navigation
+            self.assertEqual((navigation["pane"], navigation["session"]), ("live-meeting", str(capture.key)))
+            self.assertIs(self.state.portable_recording, capture)
             self.assertFalse(await act(self.watch, control, b"copy", action))
             clipboard.assert_not_awaited()
             self.assertTrue(await act(self.watch, control, b"prompt", action))
@@ -152,24 +160,31 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Current words", clipboard.await_args.args[0])
             self.assertNotIn("Earlier words", clipboard.await_args.args[0])
             await self.watch.stop(capture.key)
+            self.assertFalse(await act(self.watch, control, b"open", action))
             self.assertFalse(await act(self.watch, control, b"prompt", action))
             self.assertEqual(clipboard.await_count, 2)
 
     @unittest.skipIf(os.name == "nt", "Uses a POSIX fixture executable")
-    async def test_live_card_stop_does_not_wait_for_copy(self):
+    async def test_live_card_stays_active_after_open_and_stop_does_not_wait_for_copy(self):
         self.settings(zoom="auto")
         await self.observe({"zoom"}, 3)
         control = current_control(self.watch)
         executable = self.state.library.root / "fixture-helper"
         started = executable.with_name("copy-started")
+        opened = False
         cancelled = asyncio.Event()
         executable.write_text("#!/bin/sh\n"
-                              "printf 'copy\\n'\n"
+                              "printf 'open\\ncopy\\n'\n"
                               "while test ! -f \"${0%/*}/copy-started\"; do sleep .01; done\n"
                               "printf 'stop\\n'\n")
         executable.chmod(0o700)
 
         async def slow_copy(card, operation):
+            nonlocal opened
+            if operation == b"open":
+                self.assertEqual(card, control)
+                opened = True
+                return
             self.assertEqual((card, operation), (control, b"copy"))
             started.touch()
             try:
@@ -178,12 +193,13 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
                 cancelled.set()
 
         self.assertEqual(await asyncio.wait_for(present(self.watch, executable, control, slow_copy), 2), b"stop")
+        self.assertTrue(opened)
         self.assertTrue(cancelled.is_set())
         self.assertTrue(await act(self.watch, control, b"stop"))
         self.finish.assert_awaited_once_with(control.key)
 
     @unittest.skipIf(os.name == "nt", "Uses a POSIX notification fixture")
-    async def test_copy_notification_keeps_stop_available(self):
+    async def test_live_notification_keeps_stop_available_after_open_and_copy(self):
         self.settings(zoom="auto")
         await self.observe({"zoom"}, 3)
         control = current_control(self.watch)
@@ -191,7 +207,8 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
         executable.write_text("#!/bin/sh\n"
                               "marker=\"${0%/*}/copy-requested\"\n"
                               "if test -f \"$marker\"; then printf 'stop\\n'; "
-                              "else touch \"$marker\"; printf 'prompt-once\\n'; fi\n")
+                              "elif test -f \"$marker-open\"; then touch \"$marker\"; printf 'prompt-once\\n'; "
+                              "else touch \"$marker-open\"; printf 'open-once\\n'; fi\n")
         executable.chmod(0o700)
         copied, stopped = AsyncMock(), asyncio.Event()
 
@@ -204,7 +221,7 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
             task = asyncio.create_task(watch_desktop_calls(self.watch, copied))
             try:
                 await asyncio.wait_for(stopped.wait(), 2)
-                copied.assert_awaited_once_with(control, b"prompt")
+                self.assertEqual([item.args for item in copied.await_args_list], [(control, b"open"), (control, b"prompt")])
                 self.finish.assert_awaited_once_with(control.key)
             finally:
                 task.cancel()

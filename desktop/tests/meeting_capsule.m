@@ -530,7 +530,11 @@ static void testMeetingWindow(void) {
     reply(lateSummary, nil);
     assert([meeting.completionBody.stringValue isEqual:@"The group approved the plan."]);
     __block NSString *openedSession = nil;
-    meeting.openWorkspace = ^BOOL(NSString *session) { openedSession = session; return NO; };
+    meeting.openWorkspace = ^BOOL(NSString *session, BOOL live) {
+        assert(!live);
+        openedSession = session;
+        return NO;
+    };
     [button(meeting.panel, @"Open in Jaro") performClick:nil];
     assert([openedSession isEqual:draft] && meeting.panel.visible);
     [meeting updateCompletionAt:meeting.completionDeadline + 1 pointer:NSMakePoint(-100000, -100000)];
@@ -685,14 +689,15 @@ static void testTitledMeeting(void) {
     JardMeetingPanel *panel = meeting.panel;
     NSView *surface = panel.contentView;
     NSMutableArray *opened = NSMutableArray.array;
-    meeting.openWorkspace = ^BOOL(NSString *identifier) {
-        [opened addObject:identifier ?: NSNull.null];
+    meeting.openWorkspace = ^BOOL(NSString *identifier, BOOL live) {
+        assert([identifier isEqual:session]);
+        [opened addObject:@(live)];
         return YES;
     };
     NSButton *open = button(panel, @"Open in Jaro");
     assert(open.enabled);
     [open performClick:nil];
-    assert([opened isEqual:@[NSNull.null]] && panel.visible);
+    assert([opened isEqual:@[@YES]] && panel.visible);
     [meeting handleCapture:@{@"meeting": take, @"event": @"levels", @"seconds": @6.3, @"meetingRms": @.45}];
     for (NSUInteger i = 0; i < 30; i++)
         [meeting.recordingMeter advanceAt:clock + i / 30.0 rms:.45];
@@ -749,7 +754,7 @@ static void testTitledMeeting(void) {
     assert(!meeting.recordingMeter && !meeting.meterTimer);
     assert(open.enabled);
     [open performClick:nil];
-    assert(([opened isEqual:@[NSNull.null, session]]) && !meeting.panel);
+    assert(([opened isEqual:@[@YES, @NO]]) && !meeting.panel);
     [meeting shutdown];
 }
 

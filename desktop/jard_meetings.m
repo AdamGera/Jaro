@@ -1797,8 +1797,9 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     if (self.closed || !self.openWorkspace || sender != self.meetingWorkspaceButton ||
         [sender superview] != self.panel.contentView) return;
     if (self.recording) {
-        self.openWorkspace(nil);
-    } else if (self.completionDeadline && self.completionSession && self.openWorkspace(self.completionSession)) {
+        NSString *session = [self.textMeetingID isEqual:self.recordingID] ? nil : self.textMeetingID;
+        self.openWorkspace(session, YES);
+    } else if (self.completionDeadline && self.completionSession && self.openWorkspace(self.completionSession, NO)) {
         [self dismissCompletion:nil];
     }
 }

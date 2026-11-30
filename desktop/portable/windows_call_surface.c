@@ -196,6 +196,7 @@ static LRESULT CALLBACK panel(HWND window, UINT message, WPARAM w, LPARAM l) {
                 if (!announce(LOWORD(w) == 2 ? "copy\n" : "prompt\n")) DestroyWindow(window);
             } else if (LOWORD(w) == 1) result = mode == FINISHED ? "open" : "stop";
             else if (mode == FINISHED && LOWORD(w) == 4) result = "dismiss";
+            else if (meeting_live() && LOWORD(w) == 4 && !announce("open\n")) DestroyWindow(window);
         } else if (LOWORD(w) == 1) {
             result = countdown() ? "keep" : "stop";
         } else if (LOWORD(w) == 2) result = "stop";
@@ -236,7 +237,7 @@ static DWORD WINAPI watch_parent(void *window) {
 
 static BOOL button(HWND window, HINSTANCE instance, const wchar_t *label, int id, int x, int width) {
     BOOL close = mode == FINISHED && id == 4;
-    int y = close ? 8 : meeting_live() && id == 1 ? 103 : 64;
+    int y = close ? 8 : meeting_live() && (id == 1 || id == 4) ? 103 : 64;
     return CreateWindowExW(0, L"BUTTON", label, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW,
         scale(x), scale(y), scale(width), scale(close ? 25 : 29),
         window, (HMENU)(INT_PTR)id, instance, NULL) != NULL;
@@ -326,6 +327,7 @@ int wmain(int argc, wchar_t **argv) {
     case RECORDING:
     case AUTOMATIC: controls = button(window, instance, L"Copy transcript", 2, 78, 107) &&
                                button(window, instance, L"Copy agent prompt", 3, 192, 121) &&
+                               button(window, instance, L"Open in Jaro", 4, 91, 106) &&
                                button(window, instance, L"Stop & Save", 1, 204, 109); break;
     case SCREEN: controls = button(window, instance, L"Stop & Save", 1, 204, 109) &&
                             (!allow_pen || button(window, instance, L"Toggle pen", 2, 96, 100)); break;
