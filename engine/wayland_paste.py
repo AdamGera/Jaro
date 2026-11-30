@@ -19,6 +19,7 @@ PERSIST_UNTIL_REVOKED = 2
 CONTROL_L = 0xffe3
 SHIFT_L = 0xffe1
 LATIN_V = ord("v")
+EVDEV_V = 47
 CLIPBOARD_LIMIT = 32 * 1024 * 1024
 CLIPBOARD_READ_TIMEOUT = 1.2
 CLIPBOARD_FORMAT_TIMEOUT = .35
@@ -364,13 +365,19 @@ class WaylandPaste(DesktopPortal):
         if self.wtype:
             if not allowed():
                 return False
-            args = [self.wtype, "-M", "ctrl"]
+            args = [self.wtype]
+            # wtype assigns keycodes in first-use order. Use release-only slots so
+            # compositor bindings that read physical keycodes see V, not Escape.
+            for slot in range(EVDEV_V - 1):
+                args.extend(("-p", f"U{0x2460 + slot:04X}"))
+            args.extend(("-M", "ctrl"))
             if terminal:
                 args.extend(["-M", "shift"])
             args.extend(["-k", "v"])
             if terminal:
                 args.extend(["-m", "shift"])
-            args.extend(["-m", "ctrl"])
+            # GTK 3's reverse lookup can omit the last keycode in the map.
+            args.extend(("-m", "ctrl", "-p", "VoidSymbol"))
             return await run_tool(*args) is not None
         method, keys = await self.portal_chord(terminal)
         if not keys:

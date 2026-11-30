@@ -572,10 +572,18 @@ class WaylandPasteTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.paste.paste("Dictated text", True, lambda: True), PASTE_SENT)
             start.assert_awaited_once_with(Path("/fixture/clipboard"))
             lease.offer.assert_awaited_once_with(b"Dictated text")
-            tools.assert_awaited_once_with("/fixture/wtype", "-M", "ctrl", "-M", "shift", "-k", "v",
-                                           "-m", "shift", "-m", "ctrl")
+            tools.assert_awaited_once()
+            command = tools.await_args.args
+            chord_start = 1 + 2 * (KEY_V - 1)
+            self.assertEqual(command[0], "/fixture/wtype")
+            self.assertEqual(command[1:chord_start:2], ("-p",) * (KEY_V - 1))
+            self.assertEqual(len(set(command[2:chord_start:2])), KEY_V - 1)
+            self.assertEqual(command[chord_start:], ("-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift",
+                                                      "-m", "ctrl", "-p", "VoidSymbol"))
             tools.return_value = None
             self.assertEqual(await self.paste.paste("Dictated text", False, lambda: True), PASTE_FALLBACK)
+            self.assertEqual(tools.await_args.args[chord_start:], ("-M", "ctrl", "-k", "v", "-m", "ctrl",
+                                                                   "-p", "VoidSymbol"))
             tools.reset_mock()
             confirm = AsyncMock(return_value=False)
             self.assertEqual(await self.paste.paste("Dictated text", False, lambda: True, confirm=confirm), PASTE_FALLBACK)
