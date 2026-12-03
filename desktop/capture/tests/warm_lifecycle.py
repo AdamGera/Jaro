@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import wave
 from uuid import uuid4
@@ -522,6 +523,56 @@ def exercise_failed_open(binary):
                     helper.kill()
 
 
+def exercise_startup_without_audio(binary, *, on_demand):
+    with tempfile.TemporaryDirectory(prefix="jaro-warm-no-audio-") as folder:
+        root = Path(folder).resolve()
+        gate = root / "audio-available"
+        missing = root / "missing.wav"
+        recovered = root / "recovered.wav"
+        env = {**os.environ, "JARD_TEST_WARM_NO_AUDIO_GATE": str(gate)}
+        args = [binary, "warm", *(["--on-demand"] if on_demand else [])]
+        with subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as helper:
+            deadline = threading.Timer(10, helper.kill)
+            deadline.start()
+
+            def read_until(kind):
+                for line in helper.stdout:
+                    event = json.loads(line)
+                    if event["event"] == kind:
+                        return event
+                    assert event["event"] != "started", event
+                raise AssertionError(f"Missing {kind} after the input failed to deliver audio.")
+
+            def send(value):
+                helper.stdin.write(value + "\n")
+                helper.stdin.flush()
+
+            try:
+                read_until("warmReady")
+                send(json.dumps({"start": str(missing)}))
+                error = read_until("error")
+                assert "did not deliver audio" in error["message"], error
+                read_until("takeEnded")
+                assert not missing.exists()
+
+                gate.touch()
+                send(json.dumps({"start": str(recovered)}))
+                read_until("started")
+                read_until("levels")
+                time.sleep(.32)
+                send("stop")
+                assert read_until("finished")["seconds"] >= .3
+                read_until("takeEnded")
+                helper.stdin.close()
+                assert helper.wait(timeout=5) == 0
+                with wave.open(str(recovered), "rb") as take:
+                    assert any(take.readframes(take.getnframes()))
+            finally:
+                deadline.cancel()
+                if helper.poll() is None:
+                    helper.kill()
+
+
 def exercise_saved_input_fallback(binary):
     with tempfile.TemporaryDirectory(prefix="jaro-warm-fallback-") as folder:
         root = Path(folder)
@@ -791,6 +842,9 @@ exercise_shared_session(sys.argv[1])
 exercise_standalone_meeting(sys.argv[1])
 exercise_zero_prefix(sys.argv[1])
 exercise_failed_open(sys.argv[1])
+exercise_startup_without_audio(sys.argv[1], on_demand=True)
+exercise_startup_without_audio(sys.argv[1], on_demand=False)
+print("An open without audio reported a microphone error before Listening in both modes, and the next take recovered.")
 exercise_saved_input_fallback(sys.argv[1])
 exercise_lid_transition(sys.argv[1])
 exercise_slow_opens(sys.argv[1])

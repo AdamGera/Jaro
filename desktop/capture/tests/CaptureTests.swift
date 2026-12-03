@@ -632,6 +632,23 @@ private func checkConverter() throws {
     }
 }
 
+private func checkMicrophoneBufferFormat() throws {
+    for (rate, channels): (Double, UInt32) in [(24_000, 1), (48_000, 2), (48_000, 6)] {
+        var native = AudioStreamBasicDescription()
+        native.mSampleRate = rate
+        native.mChannelsPerFrame = channels
+        guard let format = microphoneBufferFormat(native) else {
+            throw CaptureError("Expected a microphone client format for \(rate) Hz, \(channels) channels.")
+        }
+        try check(format.sampleRate == rate && format.channelCount == channels &&
+                  format.commonFormat == .pcmFormatFloat32 && !format.isInterleaved,
+                  "the capture unit keeps the input device’s negotiated rate and channels")
+    }
+    var unavailable = AudioStreamBasicDescription()
+    unavailable.mChannelsPerFrame = 1
+    try check(microphoneBufferFormat(unavailable) == nil, "a disconnected microphone cannot publish a zero-rate format")
+}
+
 private func checkDiscreteTapDownmix() throws {
     let channels: UInt32 = 6
     let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | channels)!
@@ -840,6 +857,26 @@ private func checkColdMicrophoneOpen() async throws {
     )
     try check(stoppedDuringOpen == .abandoned, "a late successful open is abandoned after cancellation")
     attempts.removeAll()
+    let fallbackAfterTimeout = try await openColdMicrophone(
+        selected: { preferred }, systemDefault: { fallback }, stopped: { false },
+        open: { device in
+            attempts.append(device)
+            if device == preferred { throw MicrophoneStartupTimeout(device) }
+        },
+        pause: { _ in throw CaptureError("A no-audio timeout should move directly to a distinct fallback.") }
+    )
+    try check(fallbackAfterTimeout == .systemDefault && attempts == [preferred, fallback], "a silent open tries one distinct route")
+    attempts.removeAll()
+    do {
+        _ = try await openColdMicrophone(
+            selected: { preferred }, systemDefault: { preferred }, stopped: { false },
+            open: { device in attempts.append(device); throw MicrophoneStartupTimeout(device) }
+        )
+        throw CaptureError("The original no-audio timeout must reach the caller.")
+    } catch is MicrophoneStartupTimeout {
+        try check(attempts == [preferred], "do not reopen an identical route after a no-audio timeout")
+    }
+    attempts.removeAll()
     do {
         _ = try await openColdMicrophone(
             selected: { preferred }, systemDefault: { fallback }, stopped: { false },
@@ -1012,6 +1049,7 @@ private func checkWarmMicrophoneRetry() throws {
         try await checkDictationInputRoute()
         try checkClockDrift()
         try checkConverter()
+        try checkMicrophoneBufferFormat()
         try checkDiscreteTapDownmix()
         try checkMicContinuity()
         try checkInputGap()

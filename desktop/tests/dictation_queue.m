@@ -1874,7 +1874,8 @@ static void testMicrophoneRecovery(void) {
 }
 
 static void testColdReopenDuringHold(void) {
-    for (NSString *ending in @[@"resume", @"before-ready", @"short-hold", @"cancel", @"failed", @"permission", @"warm"]) {
+    for (NSString *ending in @[@"resume", @"before-ready", @"abandoned", @"failed-after-release",
+                               @"short-hold", @"cancel", @"failed", @"permission", @"warm"]) {
         NSMutableArray<NSDictionary *> *starts = NSMutableArray.array;
         NSMutableArray<JardDictationReply> *startReplies = NSMutableArray.array;
         NSMutableArray<NSString *> *discarded = NSMutableArray.array;
@@ -1918,6 +1919,7 @@ static void testColdReopenDuringHold(void) {
         if (streamWasReady) {
             assert(([fixture handleCapture:@{@"event": @"started", @"dictation": first, @"openedAt": @(press + .18),
                 @"microphone": @"Mac microphone", @"usingDefaultMicrophone": @YES}]));
+            assert(([fixture handleCapture:@{@"event": @"levels", @"dictation": first, @"hasMicSamples": @YES}]));
             assert([fixture.message containsString:@"Mac microphone"]);
             [failure addEntriesFromDictionary:@{@"id": @"first-stage", @"capturedThrough": @(press + .20), @"hasLiveAudio": @YES}];
         }
@@ -1973,6 +1975,18 @@ static void testColdReopenDuringHold(void) {
         assert(!stops.count);
         startReplies[1](@{}, nil);
         assert(stops.count == 1 && [stops[0][@"releaseAt"] doubleValue] == release && [stops[0][@"releaseTail"] boolValue]);
+        assert([fixture.phase isEqual:@"starting"]);
+        if ([ending isEqual:@"abandoned"] || [ending isEqual:@"failed-after-release"]) {
+            BOOL abandoned = [ending isEqual:@"abandoned"];
+            NSDictionary *event = abandoned ? @{@"event": @"error", @"dictation": second, @"openingAbandoned": @YES,
+                @"noSpeech": @YES} : @{@"event": @"error", @"dictation": second, @"interruption": @"microphone",
+                @"message": @"The microphone opened but did not deliver audio."};
+            assert([fixture handleCapture:event]);
+            NSString *message = abandoned ? @"still opening" : @"did not deliver audio";
+            assert([fixture.phase isEqual:@"error"] && [fixture.status[@"lastFailure"] containsString:message]);
+            assert(!fixture.captureID && !environment.active && !transcribed);
+            continue;
+        }
         assert(([fixture handleCapture:@{@"event": @"started", @"dictation": second, @"openedAt": @(release + (streamWasReady ? -.09 : .01))}]));
         assert(([fixture handleCapture:@{@"event": @"dictationReady", @"dictation": second, @"id": @"reopened-stage"}]));
         assert(!fixture.captureID && !environment.active);
@@ -3449,8 +3463,13 @@ static void testStartCueGestures(void) {
         if (cue) assert(fabs(cue.deadline - press - .04) < 1e-6);
         [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.015]];
         assert(starts == 1 && !environment.active && !dictation.startCues);
-        NSDictionary *opened = @{@"event": @"started", @"dictation": dictation.captureID, @"openedAt": @(press + .02)};
-        if (![scenario isEqual:@"cold-late"]) assert([dictation handleCapture:opened]);
+        NSDictionary *opened = @{@"event": @"started", @"dictation": dictation.captureID,
+            @"openedAt": @(press + .02), @"warm": @(keep)};
+        NSDictionary *samples = @{@"event": @"levels", @"dictation": dictation.captureID, @"hasMicSamples": @YES};
+        if (![scenario isEqual:@"cold-late"]) {
+            assert([dictation handleCapture:opened]);
+            if (!keep) assert([dictation handleCapture:samples]);
+        }
         assert(!environment.active && !dictation.startCues);
         if ([scenario isEqual:@"chord"] || [scenario isEqual:@"tap"] || [scenario isEqual:@"gap"]) {
             if ([scenario isEqual:@"gap"]) [dictation interruptShortcutInput:kCGEventTapDisabledByUserInput];
@@ -3475,6 +3494,8 @@ static void testStartCueGestures(void) {
             if ([scenario isEqual:@"cold-late"]) {
                 assert(!dictation.provisional.count && !environment.mode);
                 assert([dictation handleCapture:opened]);
+                assert(!dictation.provisional.count && !environment.mode);
+                assert([dictation handleCapture:samples]);
             }
             assert(dictation.startCues == 0);
             assert(dictation.provisional.count == (silent ? 0 : 1));

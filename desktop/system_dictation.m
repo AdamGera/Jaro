@@ -3132,7 +3132,8 @@ static void reapplyHUDWindowBehavior(NSPanel *panel, BOOL reorder) {
     [self pinCaptureOutputContext];
     BOOL wasStopping = self.stopping;
     self.stopping = YES;
-    if (!self.cancelled && !wasStopping) [self update:@"processing" message:@"Transcribing on this Mac…" hud:@"Transcribing…"];
+    if (!self.cancelled && !wasStopping && [self.phase isEqual:@"listening"])
+        [self update:@"processing" message:@"Transcribing on this Mac…" hud:@"Transcribing…"];
     if (!self.started) return;
     NSString *capture = self.captureID;
     BOOL releaseTail = !self.cancelled && !self.secureTakeInterrupted && self.shortcutReleasedAt > 0;
@@ -4482,8 +4483,14 @@ static NSTimeInterval microphoneFailureAt(NSDictionary *event) {
     BOOL error = [kind isEqual:@"error"];
     if ((ready || error) && !self.cancelled) {
         if ([self retryColdCaptureForFailure:event]) return YES;
-        if (([event[@"openingAbandoned"] isEqual:@YES] || [self releasedBeforeColdMicrophoneOpened]) && !event[@"permission"]) {
+        BOOL abandoned = [event[@"openingAbandoned"] isEqual:@YES];
+        BOOL startupFailed = error && event[@"interruption"] != nil;
+        if (!startupFailed && (abandoned || [self releasedBeforeColdMicrophoneOpened]) && !event[@"permission"]) {
             if (ready) self.send(@"jard.dictation", @{@"action": @"discard", @"id": event[@"id"]}, nil);
+            if (abandoned && self.captureIntentAt > 0 && self.shortcutReleasedAt >= self.captureIntentAt) {
+                [self fail:@"The microphone was still opening. Hold the shortcut until Listening appears, then speak."];
+                return YES;
+            }
             [self.printRequest finish:@{@"status": @"no-speech"} error:nil];
             [self resetCapture];
             if (!self.captureID) {

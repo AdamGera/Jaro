@@ -82,18 +82,9 @@ private struct MeetingInputOpen {
 }
 
 private final class WarmInputStream {
-    private(set) var engine: AVAudioEngine?
+    let microphone: MicrophoneStream?
 
-    init(_ engine: AVAudioEngine?) { self.engine = engine }
-
-    func close() {
-        guard let engine else { return }
-        self.engine = nil
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-    }
-
-    deinit { close() }
+    init(_ microphone: MicrophoneStream?) { self.microphone = microphone }
 }
 
 private struct WarmInputStatus: Equatable {
@@ -139,6 +130,7 @@ private final class WarmMicrophone {
     private var sharedMeeting: Recorder?
     #if JARD_CAPTURE_FIXTURE
     private var fixtureOpenFailures = ProcessInfo.processInfo.environment["JARD_TEST_WARM_OPEN_FAILURES"].flatMap(Int.init)
+    private let fixtureNoAudioGate = ProcessInfo.processInfo.environment["JARD_TEST_WARM_NO_AUDIO_GATE"]
     private let fixtureSavedInputGate = ProcessInfo.processInfo.environment["JARD_TEST_WARM_SAVED_INPUT_GATE"]
     private let fixtureTracksLid = ProcessInfo.processInfo.environment["JARD_TEST_MICROPHONE_LID_GATE"] != nil
     private let fixtureOpenGate = ProcessInfo.processInfo.environment["JARD_TEST_WARM_OPEN_GATE"]
@@ -192,7 +184,7 @@ private final class WarmMicrophone {
         #if JARD_CAPTURE_FIXTURE
         let running = true
         #else
-        let running = stream?.engine?.isRunning == true
+        let running = stream?.microphone?.isRunning == true
         #endif
         let changedRoute = previousRoute != route
         if previousRoute?.saved != route.saved {
@@ -263,7 +255,7 @@ private final class WarmMicrophone {
 
     private func usableInput() -> Bool {
         #if !JARD_CAPTURE_FIXTURE
-        guard stream?.engine?.isRunning == true else { return false }
+        guard stream?.microphone?.isRunning == true else { return false }
         #endif
         guard let connected = connectedInput(), !(connected.isInternalMicrophone && MicrophoneLid.closed) else { return false }
         return locked { delivery.map { !$0.stalled(at: hostSeconds()) } ?? false }
@@ -372,6 +364,7 @@ private final class WarmMicrophone {
             recent.removeAll()
             sharedMeeting?.sharedMeetingInput(selected, generation: generation)
         }
+        replacement.microphone?.activate()
         retire(previous)
         clockResetUID = nil
     }
@@ -421,6 +414,12 @@ private final class WarmMicrophone {
             }
             if request.onDemand {
                 guard request.preferred else { throw MicrophoneOpenError(error.localizedDescription) }
+                if error is MicrophoneStartupTimeout {
+                    guard request.route.hasFallback else { throw MicrophoneOpenError(error.localizedDescription) }
+                    initialOpenAttempts = 3
+                    initialOpenRetryAt = now
+                    return
+                }
                 initialOpenRetryAt = initialOpenAttempts < 3 ? now + 0.1 : now
                 if initialOpenAttempts < 3 {
                     opener.asyncAfter(deadline: .now() + .milliseconds(100)) { [events] in
@@ -464,8 +463,11 @@ private final class WarmMicrophone {
         #endif
     }
 
-    private func openInput(_ selected: InputDevice, generation: Int) throws -> AVAudioEngine? {
+    private func openInput(_ selected: InputDevice, generation: Int) throws -> MicrophoneStream? {
         #if JARD_CAPTURE_FIXTURE
+        if let fixtureNoAudioGate, !FileManager.default.fileExists(atPath: fixtureNoAudioGate) {
+            throw MicrophoneStartupTimeout(selected)
+        }
         if let failures = fixtureOpenFailures {
             emit(["event": "fixtureWarmOpen", "failing": failures > 0, "time": hostSeconds()])
             if failures > 0 {
@@ -493,21 +495,25 @@ private final class WarmMicrophone {
             throw RecordingPermissionError(source: .mic)
         }
         let converter = MonoConverter()
-        return try openMicrophone(selected, pinDevice: true) { [weak self] buffer, time in
+        return try MicrophoneStream(selected, receive: { [weak self] buffer, timestamp in
             guard let self else { return }
-            let timestamp = time.isHostTimeValid ? AVAudioTime.seconds(forHostTime: time.hostTime)
-                : hostSeconds() - Double(buffer.frameLength) / buffer.format.sampleRate
             do {
                 try converter.append(buffer, at: timestamp) { self.receive($0, time: $1, generation: generation) }
             } catch {
-                self.locked {
-                    guard self.streamGeneration == generation else { return }
-                    self.delivery?.failed = true
-                    self.take?.microphoneFailed(error.localizedDescription)
-                }
+                self.inputFailed(error.localizedDescription, generation: generation)
             }
-        }
+        }, interrupted: { [weak self] message in
+            self?.inputFailed(message, generation: generation)
+        })
         #endif
+    }
+
+    private func inputFailed(_ message: String, generation: Int) {
+        locked {
+            guard streamGeneration == generation else { return }
+            delivery?.failed = true
+            take?.microphoneFailed(message)
+        }
     }
 
     private func receive(_ samples: [Float], time: Double, generation: Int) {
@@ -744,8 +750,8 @@ private final class WarmMicrophone {
     }
 
     private func retire(_ retired: WarmInputStream?) {
-        guard let retired else { return }
-        opener.async { retired.close() }
+        guard let microphone = retired?.microphone else { return }
+        opener.async { microphone.close() }
     }
 
     deinit { closeEngine() }

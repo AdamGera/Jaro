@@ -243,6 +243,13 @@ func openColdMicrophone(selected: (() -> InputDevice)?, systemDefault: () throws
                 return stopped() ? .abandoned : .selected
             } catch let permission as RecordingPermissionError {
                 throw permission
+            } catch let timeout as MicrophoneStartupTimeout {
+                guard !stopped() else { return .abandoned }
+                let fallback = try systemDefault()
+                guard fallback.id != device.id else { throw timeout }
+                guard !stopped() else { return .abandoned }
+                try open(fallback)
+                return stopped() ? .abandoned : .systemDefault
             } catch {
                 guard !stopped() else { return .abandoned }
                 if attempt < 2 { try await pause(.milliseconds(100)) }
@@ -383,32 +390,6 @@ final class MonoConverter {
     }
 }
 
-func openMicrophone(_ selected: InputDevice, pinDevice: Bool = false,
-                    receive: @escaping (AVAudioPCMBuffer, AVAudioTime) -> Void) throws -> AVAudioEngine {
-    guard selected.id != 0 else { throw CaptureError("The selected microphone is unavailable.") }
-    let instance = AVAudioEngine()
-    let node = instance.inputNode
-    if pinDevice || selected.id != InputDevice.current().id {
-        guard let unit = node.audioUnit else { throw CaptureError("The selected microphone could not be opened.") }
-        var id = selected.id
-        let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global,
-                                          0, &id, UInt32(MemoryLayout.size(ofValue: id)))
-        guard status == noErr else { throw CaptureError("The selected microphone could not be opened.") }
-    }
-    let format = node.outputFormat(forBus: 0)
-    guard format.channelCount > 0, format.sampleRate > 0 else { throw CaptureError("The microphone is unavailable.") }
-    node.installTap(onBus: 0, bufferSize: 1024, format: nil, block: receive)
-    do {
-        instance.prepare()
-        try instance.start()
-        return instance
-    } catch {
-        node.removeTap(onBus: 0)
-        instance.stop()
-        throw error
-    }
-}
-
 func alternateMicrophoneRate(from current: Double, supported ranges: [AudioValueRange]) -> Double? {
     let preferred: [Double] = current == 48_000 ? [44_100, 48_000] : [48_000, 44_100]
     let candidates = preferred + ranges.flatMap { [$0.mMinimum, $0.mMaximum] }
@@ -490,9 +471,8 @@ func resetMicrophoneClock(_ device: InputDevice, allowActiveDevice: Bool = false
         return false
     }, prime: {
         do {
-            let temporary = try openMicrophone(device) { _, _ in }
-            temporary.inputNode.removeTap(onBus: 0)
-            temporary.stop()
+            let temporary = try MicrophoneStream(device, receive: { _, _ in })
+            temporary.close()
             return true
         } catch {
             return false
@@ -769,7 +749,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private let detailedMeter: Bool
     private let recoverColdOpen: Bool
     private var micConverter: MonoConverter?
-    private var engine: AVAudioEngine?
+    private var microphone: MicrophoneStream?
     private var systemStream: SCStream?
     private var meetingSystemTask: Task<Void, Never>?
     private var meetingSystemStopped: DispatchSemaphore?
@@ -777,9 +757,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private let meetingOutputSettings: String?
     private let meetingInputsChanged: (([String]) -> Void)?
     private let hostPID: pid_t?
-    private var observer: NSObjectProtocol?
-    // Accessed on micControl only. Retiring an old observer before installing its
-    // replacement avoids notifications from a detached device restarting the new tap.
+    // Accessed on micControl only. Each callback belongs to one microphone generation.
     private var micEnabled = true
     private var generation = 0
     private var retryAfter = 0.0
@@ -917,6 +895,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         try beginWriting(input: microphoneAllowed ? sharedInput : .unavailable,
                          microphonePermissionDenied: !microphoneAllowed)
+        micControl.sync { microphone?.activate() }
         startSupervisedSystemAudio()
     }
 
@@ -1006,11 +985,9 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         guard selected.id != 0 else { throw CaptureError("Choose an input in System Settings → Sound.") }
         let converter = MonoConverter()
         let installed = generation + 1
-        let instance = try openMicrophone(selected, pinDevice: reconnectsSources || isDictationMicrophone || selected.uid == inputUID) { [weak self] buffer, time in
+        let stream = try MicrophoneStream(selected, receive: { [weak self] buffer, timestamp in
             guard let self else { return }
             do {
-                let timestamp = time.isHostTimeValid ? AVAudioTime.seconds(forHostTime: time.hostTime)
-                    : hostSeconds() - Double(buffer.frameLength) / buffer.format.sampleRate
                 if self.callApplication != nil { self.observeMeetingMicrophone(buffer, at: timestamp, generation: installed) }
                 try converter.append(buffer, at: timestamp) {
                     self.enqueue($0, at: $1, from: .mic, microphoneGeneration: self.reconnectsSources ? installed : nil)
@@ -1019,12 +996,14 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
                 if self.reconnectsSources { self.requestMicRestart(generation: installed, stalled: true) }
                 else { self.microphoneFailed(error.localizedDescription) }
             }
-        }
-        // Other routes can fail to open. Leave the old tap attached until the new one starts.
-        if engine != nil { detachMic() }
+        }, interrupted: { [weak self] message in
+            self?.requestMicRestart(generation: installed, stalled: true, failure: message)
+        })
+        // Keep the current capture until the replacement has actually delivered audio.
+        detachMic()
         micConverter = converter
-        engine = instance
-        queue.sync {
+        microphone = stream
+        let recording = queue.sync {
             if input.id != selected.id || input.uid != selected.uid {
                 meetingSilence.changeDevice()
                 nextCallInputPoll = 0
@@ -1033,27 +1012,22 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             micObservationGeneration = installed
             if reconnectsSources && accepting { meetingHandoffFrame = max(timeline.micEnd, timeline.cursor) }
             lastMicCallback = hostSeconds()
+            return accepting
         }
         generation = installed
-        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
-            object: instance, queue: nil) { [weak self] _ in
-            self?.requestMicRestart(generation: installed)
-        }
+        if recording { stream.activate() }
     }
 
     private func detachMic() {
+        guard let microphone else { return }
+        self.microphone = nil
+        microphone.close()
         queue.sync {
             micObservationGeneration = nil
             meetingSilence.breakStream()
         }
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-        observer = nil
-        guard let engine else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
         finishConverter(micConverter, from: .mic, recoverable: reconnectsSources)
         micConverter = nil
-        self.engine = nil
     }
 
     private func observeMeetingMicrophone(_ buffer: AVAudioPCMBuffer, at start: Double, generation: Int) {
@@ -1140,14 +1114,14 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
                                                      system: InputDevice.current())
             .filter { !(lidClosed && $0.isInternalMicrophone) }
         let previous = queue.sync { input }
-        if engine != nil && (reopenCurrent || (lidClosed && previous.isInternalMicrophone)) { detachMic() }
-        guard meetingInputRoute.canOpen(candidates, at: now, needsInput: engine == nil) else {
-            if engine == nil { throw CaptureError("Waiting for the meeting microphone.") }
+        if microphone != nil && (reopenCurrent || (lidClosed && previous.isInternalMicrophone)) { detachMic() }
+        guard meetingInputRoute.canOpen(candidates, at: now, needsInput: microphone == nil) else {
+            if microphone == nil { throw CaptureError("Waiting for the meeting microphone.") }
             return
         }
         var failure: Error?
         for candidate in candidates {
-            if candidate.id == previous.id && candidate.uid == previous.uid && engine != nil { break }
+            if candidate.id == previous.id && candidate.uid == previous.uid && microphone != nil { break }
             do {
                 try startMic(candidate)
                 if failure != nil { meetingInputRoute.retry(after: now, hasWorkingInput: true) }
@@ -1158,9 +1132,9 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
                 failure = error
             }
         }
-        if failure != nil || engine == nil { meetingInputRoute.retry(after: now, hasWorkingInput: engine != nil) }
+        if failure != nil || microphone == nil { meetingInputRoute.retry(after: now, hasWorkingInput: microphone != nil) }
         else { meetingInputRoute.resetRetry() }
-        if engine == nil { throw failure ?? CaptureError("Choose an input in System Settings → Sound.") }
+        if microphone == nil { throw failure ?? CaptureError("Choose an input in System Settings → Sound.") }
     }
 
     private func refreshMeetingMicrophone(reopenCurrent: Bool = false) {
@@ -1264,14 +1238,14 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func requestMicRestart(generation expected: Int? = nil, stalled: Bool = false) {
+    private func requestMicRestart(generation expected: Int? = nil, stalled: Bool = false, failure: String? = nil) {
         micControl.async {
             guard self.micEnabled, expected == nil || expected == self.generation else { return }
             if self.reconnectsSources {
                 let now = hostSeconds()
                 guard now >= self.retryAfter else { return }
                 self.retryAfter = now + 0.75
-                self.refreshMeetingMicrophone(reopenCurrent: stalled || self.engine?.isRunning != true)
+                self.refreshMeetingMicrophone(reopenCurrent: stalled || self.microphone?.isRunning != true)
                 return
             }
             let (active, previous) = self.queue.sync { (self.accepting && !self.stopRequested, self.input) }
@@ -1282,13 +1256,13 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
                     self.microphoneFailed(MicrophoneLid.unavailableMessage)
                 } else if connected == nil {
                     self.microphoneFailed("The microphone disconnected during dictation.")
-                } else if self.engine?.isRunning != true {
-                    self.microphoneFailed("The microphone stopped during dictation.")
+                } else if self.microphone?.isRunning != true {
+                    self.microphoneFailed(failure ?? "The microphone stopped during dictation.")
                 }
                 return
             }
             let route = self.microphoneRoute()
-            let keep = expected == nil && !stalled && self.engine?.isRunning == true ? previous : nil
+            let keep = expected == nil && !stalled && self.microphone?.isRunning == true ? previous : nil
             guard keep != route.primary else { return }
             let now = hostSeconds()
             guard now >= self.retryAfter else { return }

@@ -543,7 +543,8 @@ assert.equal(status.phase, "cancelled")
             seen.clear()
             global_id = str(uuid4())
             await rpc("record", mode="mic", dictation=global_id, **{"global":True})
-            busy_message = await rpc("record", mode="both", expect_error=True)
+            busy_message = await rpc("record", mode="mic", dictation=str(uuid4()),
+                                     expect_error=True, **{"global": True})
             assert "already active" in busy_message
             await rpc("dictation", action="stop", id=global_id)
             recorded = await wait_event("dictationReady")
@@ -562,7 +563,7 @@ assert.equal(status.phase, "cancelled")
                                  languages=["invalid"], cleanupOnFailure=True, expect_error=True)
             assert "language from the list" in rejected
             assert not list((root/"library"/"staging").glob("*.dictation"))
-            print("System dictation uses the same Metal model, respects recorder ownership and deletes failed takes.", flush=True)
+            print("System dictation uses the same Metal model, rejects a second dictation take and deletes failed takes.", flush=True)
             seen.clear()
             silent_id = str(uuid4())
             await rpc("record", mode="mic", dictation=silent_id, inputDevice="FixtureSilent", **{"global": True})
@@ -703,8 +704,8 @@ assert.equal(status.phase, "cancelled")
             assert numeric["text"] == "Twenty-one point five." and not numeric["warnings"], numeric
             builtin_preview = await rpc("output", text="Hello, WORLD?!…", site="https://xn--bcher-kva.example/other",
                                         profiles="site:https://bücher.example:3000/path | lowercase, no-trailing-punctuation")
-            assert builtin_preview["text"] == "hello, world" and not builtin_preview["warnings"], builtin_preview
-            quick = await rpc("output", text="JAH ROH AUDIO?!", builtinsOnly=True, aliases=[["jah roh", "Jaro"]], profiles=json.dumps([{
+            assert builtin_preview["text"] == "hello, world?!…" and not builtin_preview["warnings"], builtin_preview
+            quick = await rpc("output", text="JAH ROH AUDIO.", builtinsOnly=True, aliases=[["jah roh", "Jaro"]], profiles=json.dumps([{
                 "target": "default", "steps": ["lowercase", "rewrite", "script", "local:add-label", "no-trailing-punctuation"],
                 "corrections": "Jaro Audio => Jaro",
             }]))

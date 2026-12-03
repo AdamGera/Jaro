@@ -379,7 +379,8 @@ def assemble(app, updates, transforms, speech, cli):
     shutil.copy2(helpers / "jard-engine", helpers / "jard-ui")
     swift = ["xcrun", "swiftc", "-O", "-parse-as-library", "-swift-version", "5", "-target", "arm64-apple-macos26.0"]
     capture = DESKTOP / "capture"
-    run(*swift, *(capture / n for n in ("CLI.swift", "Capture.swift", "Recording.swift", "WarmMicrophone.swift", "MeetingSystemAudio.swift")), "-o", helpers / "jard-capture")
+    run(*swift, *(capture / n for n in ("CLI.swift", "Capture.swift", "Recording.swift", "WarmMicrophone.swift",
+                                       "MicrophoneStream.swift", "MeetingSystemAudio.swift")), "-o", helpers / "jard-capture")
     run(*swift, capture / "JardDialogs.swift", "-o", helpers / "jard-dialog")
     for name in ("ffmpeg", "ffprobe"):
         shutil.copy2(CACHE / "ffmpeg-7.1.1" / name, helpers)
