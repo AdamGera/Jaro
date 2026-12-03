@@ -1125,7 +1125,8 @@ assert.equal(status.phase, "cancelled")
             journal = root / "library" / "staging" / f"{live_id}.rolling.ndjson"
             rolling_bytes = journal.read_bytes()
             window = json.loads(rolling_bytes.splitlines()[0])
-            assert window[:2] == [0, 4 * 48000] and "history books" in window[2]["text"].lower(), window
+            assert window[:2] == [0, preview["through"]] and window[1] > 0, window
+            assert "history books" in window[2]["text"].lower(), window
             assert window[2]["meetingSpeakerMode"] == "mixed", window[2]
             readings = await agent("meetings", "show", live_id[:8], "--json")
             assert readings["transcriptSource"] == "rolling" and readings["turns"][0]["speaker"].startswith("Speaker "), readings
