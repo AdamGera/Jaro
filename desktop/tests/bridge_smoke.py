@@ -170,13 +170,22 @@ elif sys.argv[1]=="warm":
 
                 recovery_id = "79640d31-cbcd-4202-beda-49a3a94cbdcf"
                 if "start" in request:
+                    if request["mode"] == "mic" and Path(__file__).with_name("deny-recording-permissions").exists():
+                        meeting_event("error", permission="mic", message="macOS declined capture")
+                        meeting_event("takeEnded")
+                        continue
                     meeting_stage = request["start"]
                     meeting_app = request.get("callApplication")
                     answered_copy = False
-                    for suffix, fixture in (("", "MIX"), (".mic.wav", "MIC"), (".system.wav", "SYSTEM")):
-                        shutil.copyfile(os.environ["MEETING_"+fixture], meeting_stage+suffix)
-                    meeting_event("started", microphone="Shared fixture microphone", microphoneAvailable=True)
-                    print(json.dumps({"event":"warmAvailability","phase":"ready","microphone":"Shared fixture microphone","message":""}), flush=True)
+                    retain = request["retainSources"]
+                    if retain or request.get("saveSourceTracks"):
+                        for suffix, fixture in (("", "MIX"), (".mic.wav", "MIC"), (".system.wav", "SYSTEM")):
+                            shutil.copyfile(os.environ["MEETING_"+fixture], meeting_stage+suffix)
+                    else:
+                        write_dictation(meeting_stage)
+                    name = "Shared fixture microphone" if retain else request.get("inputDevice", "Shared fixture microphone")
+                    meeting_event("started", microphone=name, microphoneAvailable=True)
+                    print(json.dumps({"event":"warmAvailability","phase":"ready","microphone":name,"message":""}), flush=True)
                     if meeting_app:
                         meeting_event("meetingMicRecoveryRequest", id=recovery_id)
                     if meeting_app == "us.zoom.xos":
@@ -185,7 +194,8 @@ elif sys.argv[1]=="warm":
                         meeting_event("meetingMicWarning", active=True)
                         meeting_event("sourceChanged", microphone="Shared fixture microphone", microphoneAvailable=False,
                                       message="Reconnecting the microphone")
-                    meeting_event("levels", seconds=4.5, mic=.2, system=.3, microphone="Shared fixture microphone", meetingRms=.15)
+                    meeting_event("levels", seconds=4.5, mic=.2, system=.3, microphone=name,
+                                  **({"meetingRms": .15} if retain else {}))
                     if meeting_app == "us.zoom.xos":
                         meeting_event("meetingMicWarning", active=False)
                         meeting_event("sourceChanged", microphone="Shared fixture microphone", microphoneAvailable=True,
@@ -1061,7 +1071,7 @@ assert.equal(status.phase, "cancelled")
             detail=await wait_event("accepted")
             call=await completed(detail["id"])
             assert call["recording"] and call["transcript"]["text"]
-            assert "recordingTracks" not in call
+            assert set(call["recordingTracks"]) == {"mic", "system"}
             seen.clear()
             meeting = str(uuid4())
             assert (await rpc("warm", keep=True))["warm"]
