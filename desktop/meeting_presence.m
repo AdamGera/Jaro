@@ -6,6 +6,7 @@
 #import <libproc.h>
 
 static NSString *const googleMeet = @"site:meet.google.com";
+static NSString *const whatsApp = @"app:whatsapp";
 static const NSTimeInterval switchedCallLifetime = 120;
 static const NSTimeInterval switchedCallAbsence = 3;
 static const NSTimeInterval observationGrace = 2.5;
@@ -267,6 +268,11 @@ static OSStatus audioProperty(AudioObjectID object, AudioObjectPropertySelector 
     return AudioObjectGetPropertyData(object, &address, 0, NULL, bytes, value);
 }
 
+static BOOL audioRunning(AudioObjectID object, AudioObjectPropertySelector selector) {
+    UInt32 running = 0, size = sizeof running;
+    return audioProperty(object, selector, &size, &running) == noErr && running;
+}
+
 static pid_t parentOf(pid_t pid) {
     struct proc_bsdinfo info;
     if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) != sizeof info) return 0;
@@ -329,15 +335,11 @@ static NSArray<JardCall *> *activeCalls(NSString *outputApplication, BOOL readPa
     NSMutableDictionary<NSNumber *, JardCall *> *browserCalls = NSMutableDictionary.dictionary;
     NSArray<NSRunningApplication *> *runningApplications = nil;
     for (UInt32 i = 0; i < bytes / sizeof *ids; ++i) {
-        UInt32 running = 0, size = sizeof running;
-        BOOL input = audioProperty(ids[i], kAudioProcessPropertyIsRunningInput, &size, &running) == noErr && running;
-        if (!input) {
-            running = 0;
-            size = sizeof running;
-            if (!outputApplication || audioProperty(ids[i], kAudioProcessPropertyIsRunningOutput, &size, &running) != noErr || !running) continue;
-        }
+        BOOL input = audioRunning(ids[i], kAudioProcessPropertyIsRunningInput);
+        BOOL output = audioRunning(ids[i], kAudioProcessPropertyIsRunningOutput);
+        if (!input && !output) continue;
         pid_t pid = 0;
-        size = sizeof pid;
+        UInt32 size = sizeof pid;
         if (audioProperty(ids[i], kAudioProcessPropertyPID, &size, &pid) != noErr || pid <= 1 || pid == getpid()) continue;
         CFStringRef idValue = NULL;
         size = sizeof idValue;
@@ -378,8 +380,11 @@ static NSArray<JardCall *> *activeCalls(NSString *outputApplication, BOOL readPa
             }] != NSNotFound;
             if (!faceTimeRunning) continue;
         }
-        if (call && (input || [call.application isEqual:outputApplication])) {
-            call.inputActive = input || found[call.identity].inputActive;
+        if (call && (input || [call.application isEqual:outputApplication] || [call.application isEqual:whatsApp])) {
+            JardCall *previous = found[call.identity];
+            if (!input && previous.inputActive) call = previous;
+            call.inputActive = input || previous.inputActive;
+            call.outputActive = output || previous.outputActive;
             found[call.identity] = call;
         }
     }
@@ -402,6 +407,7 @@ NSArray<JardCall *> *JardCallAudioActivity(NSString *outputApplication) {
 @property(nonatomic, strong) JardCall *switchedFrom, *switchedTo;
 @property(nonatomic) NSTimeInterval switchExpires, switchLastSeen;
 @property(nonatomic) NSTimeInterval lastPoll;
+@property(nonatomic) NSTimeInterval whatsAppDuplexSince;
 @end
 
 @implementation JardMeetingPresence
@@ -416,6 +422,7 @@ NSArray<JardCall *> *JardCallAudioActivity(NSString *outputApplication) {
 - (void)resetObservations {
     [self.start removeAllObjects];
     self.lastPoll = 0;
+    self.whatsAppDuplexSince = 0;
 }
 - (void)rememberSwitchFrom:(JardCall *)previous to:(JardCall *)next confirmedAt:(NSTimeInterval)confirmed lastSeen:(NSTimeInterval)lastSeen {
     self.switchedFrom = previous;
@@ -469,9 +476,18 @@ NSArray<JardCall *> *JardCallAudioActivity(NSString *outputApplication) {
 }
 - (JardCall *)offerFromCalls:(NSArray<JardCall *> *)calls now:(NSTimeInterval)now {
     if (self.lastPoll && now - self.lastPoll > 10) [self.start removeAllObjects];
+    if (now - self.lastPoll >= observationGrace) self.whatsAppDuplexSince = 0;
     self.lastPoll = now;
     NSMutableSet<NSString *> *microphoneApps = NSMutableSet.set;
-    for (JardCall *call in calls) if (call.inputActive) [microphoneApps addObject:call.application];
+    BOOL whatsAppDuplex = NO;
+    for (JardCall *call in calls) {
+        if (!call.inputActive) continue;
+        [microphoneApps addObject:call.application];
+        if (call.outputActive && [call.application isEqual:whatsApp]) whatsAppDuplex = YES;
+    }
+    // A voice note holds the microphone. A call also sustains playback.
+    if (!whatsAppDuplex) self.whatsAppDuplexSince = 0;
+    else if (!self.whatsAppDuplexSince) self.whatsAppDuplexSince = now;
     for (NSString *key in self.lastSeen.allKeys) {
         NSNumber *absence = self.absence[key];
         BOOL unanswered = absence && absence.doubleValue == 0;
@@ -507,7 +523,9 @@ NSArray<JardCall *> *JardCallAudioActivity(NSString *outputApplication) {
             self.start[key] = start ?: @(now);
             if (start) [self.start removeObjectForKey:unresolved];
         }
-        if (!offer && now - self.start[key].doubleValue >= (call.slow ? 20 : 2)) offer = call;
+        BOOL confirmedDuplex = [call.application isEqual:whatsApp] && self.whatsAppDuplexSince > 0 &&
+            now - MAX(self.whatsAppDuplexSince, self.start[key].doubleValue) >= 2;
+        if (!offer && (confirmedDuplex || now - self.start[key].doubleValue >= (call.slow ? 20 : 2))) offer = call;
     }
     return offer;
 }

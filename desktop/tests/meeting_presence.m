@@ -259,8 +259,9 @@ static void exerciseAutoStop(BOOL manualStop) {
     [meeting observeCalls:@[named] now:now + 4 date:date];
     assert([[meeting status][@"phase"] isEqual:@"recording"]);
     original.inputActive = NO;
-    [meeting observeCalls:@[original] now:now + 6 date:date];
+    [meeting observeCalls:@[original] now:now + 5 date:date];
     assert([[meeting status][@"phase"] isEqual:@"recording"]);
+    [meeting observeCalls:@[] now:now + 6 date:date];
     [meeting observeCalls:@[] now:now + 9 date:date];
     assert([[meeting status][@"phase"] isEqual:@"callEnded"]);
     [meeting observeCalls:@[original] now:now + 10 date:date];
@@ -343,19 +344,99 @@ static void exerciseLockedCallEnd(BOOL browser) {
     assert([[meeting status][@"phase"] isEqual:@"recording"]);
     call.inputActive = NO;
     [meeting observeCalls:@[call] now:now + 8 date:date];
+    [meeting observeCalls:@[call] now:now + 11 date:date];
     assert([[meeting status][@"phase"] isEqual:browser ? @"callEnded" : @"recording"]);
     locked = NO;
-    [meeting observeCalls:@[call] now:now + 9 date:date];
+    [meeting observeCalls:@[call] now:now + 12 date:date];
     assert([[meeting status][@"phase"] isEqual:@"recording"] && stops == 0);
 
     locked = YES;
-    [meeting observeCalls:@[call] now:now + 12 date:date];
-    [meeting observeCalls:@[call] now:now + 41 date:date];
+    [meeting observeCalls:@[call] now:now + 15 date:date];
+    [meeting observeCalls:@[call] now:now + 18 date:date];
+    [meeting observeCalls:@[call] now:now + 47 date:date];
     assert(stops == 0);
-    [meeting observeCalls:@[call] now:now + 42 date:date];
+    [meeting observeCalls:@[call] now:now + 48 date:date];
     assert(stops == (browser ? 1 : 0));
     assert([[meeting status][@"phase"] isEqual:browser ? @"stopping" : @"recording"]);
     [meeting shutdown];
+}
+
+static void exerciseWhatsAppAutomaticStop(BOOL retryPermission) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *recentKey = @"JardMeetingRecentCallSources", *sessionKey = @"JardLastMeetingSession";
+    id recent = [defaults objectForKey:recentKey], previous = [defaults objectForKey:sessionKey];
+    JardCall *call = JardMeetingDirectCall(@"net.whatsapp.WhatsApp");
+    JardCall *playback = JardMeetingDirectCall(@"net.whatsapp.WhatsApp.audiohelper");
+    playback.inputActive = NO;
+    __block NSString *take;
+    __block NSUInteger starts = 0, stops = 0;
+    TestMeetings *meeting = [[TestMeetings alloc] initWithManaged:NO start:^(NSDictionary *options, BOOL prompt, JardDictationReply reply) {
+        assert([options[@"meetingLabel"] isEqual:@"WhatsApp"] && [options[@"meetingApplication"] isEqual:@"net.whatsapp.whatsapp"]);
+        assert([options[@"mode"] isEqual:@"both"] && [options[@"live"] boolValue]);
+        assert(prompt == (starts > 0));
+        take = options[@"meeting"];
+        if (++starts == 1 && retryPermission) reply(@{@"permission": @"system"}, @"Fixture permission denial.");
+        else reply(@{}, nil);
+    } send:^(NSString *command, NSDictionary *options, JardDictationReply reply) {
+        if ([command isEqual:@"jard.meetingCompletion"]) { reply(@{@"status": @"processing"}, nil); return; }
+        assert([command isEqual:@"jard.stopMeeting"] && [options[@"meeting"] isEqual:take]);
+        stops++;
+        reply(nil, nil);
+    } changed:nil];
+    [meeting.policies removeAllObjects];
+    meeting.policies[call.provider] = @{@"label": call.label, @"policy": @"auto"};
+    meeting.autoStop = YES;
+    meeting.stopRequestedCalls = NO;
+    NSDate *date = NSDate.date;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    for (NSUInteger second = 0; second < 8; second++) [meeting observeCalls:@[call] now:now + second date:date];
+    for (NSUInteger second = 8; second < 12; second++) [meeting observeCalls:@[] now:now + second date:date];
+    [meeting observeCalls:@[call] now:now + 12 date:date];
+    call.outputActive = YES;
+    [meeting observeCalls:@[call] now:now + 13 date:date];
+    call.outputActive = NO;
+    [meeting observeCalls:@[call] now:now + 14 date:date];
+    call.outputActive = YES;
+    [meeting observeCalls:@[call] now:now + 15 date:date];
+    [meeting observeCalls:@[call] now:now + 16 date:date];
+    assert(starts == 0);
+    [meeting observeCalls:@[call] now:now + 17 date:date];
+    assert(starts == 1);
+    if (retryPermission) {
+        assert([[meeting status][@"phase"] isEqual:@"permission"]);
+        [meeting request:@{@"action": @"retryPermission"} reply:^(id result, NSString *error) { assert(result && !error); }];
+        assert(starts == 2);
+    }
+    [meeting handleCapture:@{@"meeting": take, @"event": @"started"}];
+    assert(meeting.recording);
+    [meeting observeCalls:@[playback] now:now + 36 date:date];
+    assert([[meeting status][@"phase"] isEqual:@"recording"]);
+    [meeting observeCalls:@[] now:now + 42 date:date];
+    assert([[meeting status][@"phase"] isEqual:@"recording"]);
+    [meeting observeCalls:@[] now:now + 45 date:date];
+    assert([[meeting status][@"phase"] isEqual:@"callEnded"]);
+    [meeting observeCalls:nil now:now + 74 date:date];
+    assert([[meeting status][@"phase"] isEqual:@"recording"]);
+    [meeting observeCalls:@[] now:now + 75 date:date];
+    [meeting observeCalls:@[] now:now + 78 date:date];
+    assert(stops == 0 && [[meeting status][@"phase"] isEqual:@"callEnded"]);
+    [meeting observeCalls:@[call] now:now + 79 date:date];
+    assert([[meeting status][@"phase"] isEqual:@"recording"]);
+    [meeting observeCalls:@[] now:now + 80 date:date];
+    [meeting observeCalls:@[] now:now + 83 date:date];
+    [meeting observeCalls:@[] now:now + 113 date:date];
+    [meeting observeCalls:nil now:now + 114 date:date];
+    [meeting observeCalls:@[] now:now + 115 date:date];
+    assert(stops == 1 && [[meeting status][@"phase"] isEqual:@"stopping"]);
+    [meeting handleCapture:@{@"meeting": take, @"event": @"finished"}];
+    NSString *session = NSUUID.UUID.UUIDString.lowercaseString;
+    [meeting handleCapture:@{@"meeting": take, @"event": @"accepted", @"id": session}];
+    assert([[meeting status][@"phase"] isEqual:@"finished"] && [[meeting status][@"session"] isEqual:session]);
+    [meeting shutdown];
+    [defaults setObject:recent forKey:recentKey];
+    [defaults setObject:previous forKey:sessionKey];
+    puts(retryPermission ? "Automatic WhatsApp recording retained call-end stop through permission retry." :
+        "WhatsApp voice notes stayed idle; sustained two-way call audio started a meeting that saved once at hang-up.");
 }
 
 static void exerciseRequestedStop(void) {
@@ -730,6 +811,8 @@ int main(void) {
         exerciseAutoStop(YES);
         exerciseLockedCallEnd(YES);
         exerciseLockedCallEnd(NO);
+        exerciseWhatsAppAutomaticStop(YES);
+        exerciseWhatsAppAutomaticStop(NO);
         exerciseRequestedStop();
         exerciseProviderSettings();
         JardCall *zoom = JardMeetingDirectCall(@"us.zoom.CptHost");
@@ -846,8 +929,8 @@ int main(void) {
         complete = NO;
         [meeting copyNew:NO to:pasteboard reply:^(id result, NSString *error) { assert([result[@"copyPartial"] boolValue] && !error); }];
         assert([[pasteboard stringForType:NSPasteboardTypeString] isEqual:@"Speaker 2: First phrase. Second phrase."]);
-        meeting.lastPresent = now - 4;
-        [meeting observed:@[]];
+        [meeting observeCalls:@[] now:now + 6 date:NSDate.date];
+        [meeting observeCalls:@[] now:now + 9 date:NSDate.date];
         assert([[meeting status][@"phase"] isEqual:@"callEnded"]);
         [meeting observed:@[zoom]];
         assert([[meeting status][@"phase"] isEqual:@"recording"]);

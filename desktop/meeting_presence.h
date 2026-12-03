@@ -15,6 +15,7 @@ BOOL JardMeetingIsBrowser(NSString * _Nullable bundle);
 @property(nonatomic) BOOL unnamedBrowser;
 @property(nonatomic) BOOL unverifiedPage;
 @property(nonatomic) BOOL inputActive;
+@property(nonatomic) BOOL outputActive;
 - (BOOL)matchesObservation:(JardCall *)call;
 - (BOOL)matchesOfferObservation:(JardCall *)call;
 @end

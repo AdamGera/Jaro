@@ -24,6 +24,7 @@
 @property(nonatomic) NSTimeInterval offeredAt;
 @property(nonatomic, readonly) NSTimeInterval offerDepartureAt;
 @property(nonatomic) BOOL showIndicator;
+@property(nonatomic) BOOL autoStop;
 @property(nonatomic, copy) NSString *panelCorner;
 @property(nonatomic) BOOL recordingHoverHeld;
 - (NSDictionary *)status;
@@ -114,12 +115,19 @@ static void testOfferChoices(void) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSString *policyKey = @"JardMeetingProviderPolicies";
     id savedPolicies = [defaults objectForKey:policyKey];
-    __block NSUInteger starts = 0;
+    __block NSUInteger starts = 0, stops = 0;
+    __block NSString *take;
     JardMeetings *meeting = [[JardMeetings alloc] initWithManaged:NO start:^(NSDictionary *options, BOOL prompt, JardDictationReply reply) {
         assert(prompt && [options[@"meetingLabel"] isEqual:@"Google Meet"]);
         starts++;
+        take = options[@"meeting"];
         reply(@{}, nil);
-    } send:nil changed:nil];
+    } send:^(NSString *command, NSDictionary *options, JardDictationReply reply) {
+        assert([command isEqual:@"jard.stopMeeting"] && [options[@"meeting"] isEqual:take]);
+        stops++;
+        reply(nil, nil);
+    } changed:nil];
+    meeting.autoStop = YES;
     [meeting.policies removeAllObjects];
     NSString *chrome = @"com.google.chrome";
     JardCall *first = JardMeetingBrowserCall([NSURL URLWithString:@"https://meet.google.com/abc-defg-hij"], chrome);
@@ -180,6 +188,12 @@ static void testOfferChoices(void) {
     [button(meeting.panel, JardLocalized(@"Always record")) performClick:nil];
     assert(starts == 1 && [meeting.policies[second.provider][@"policy"] isEqual:@"auto"]);
     assert([[[defaults dictionaryForKey:policyKey] objectForKey:second.provider][@"policy"] isEqual:@"auto"]);
+    [meeting handleCapture:@{@"meeting": take, @"event": @"started"}];
+    [meeting observeCalls:@[] now:renewed + 28 date:date];
+    [meeting observeCalls:@[] now:renewed + 31 date:date];
+    assert([[meeting status][@"phase"] isEqual:@"callEnded"]);
+    [meeting observeCalls:@[] now:renewed + 61 date:date];
+    assert(stops == 1 && [[meeting status][@"phase"] isEqual:@"stopping"]);
     [meeting shutdown];
 
     meeting = [[JardMeetings alloc] initWithManaged:NO start:^(NSDictionary *options, BOOL prompt, JardDictationReply reply) {
