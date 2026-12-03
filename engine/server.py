@@ -3589,7 +3589,7 @@ async def resample_capture(data, rate=MEETING_RATE):
     return pcm
 
 
-async def decode_meeting(state, tracks, start, frames, languages, *, vocabulary, live=False):
+async def decode_meeting(state, tracks, start, frames, languages, *, vocabulary, live=False, screen_nonspeech=False):
     window = await run_in_threadpool(read_window, tracks, start, frames)
     if window is None:
         raise HTTPException(409, "The requested audio has not been written yet.")
@@ -3603,7 +3603,8 @@ async def decode_meeting(state, tracks, start, frames, languages, *, vocabulary,
         for name, data in clips.items():
             pcm = await resample_capture(data)
             recognized[name] = await decode_pcm(state, pcm, languages, offset=start * SAMPLE_RATE // MEETING_RATE,
-                                                live=live, timed_output=True, vocabulary=vocabulary)
+                                                live=live, timed_output=True, vocabulary=vocabulary,
+                                                screen_nonspeech=screen_nonspeech)
         result = await run_in_threadpool(merge_sources, recognized, echo, start_time, end_time)
     result["meetingCoverage"] = {str(speaker): [[start_time, end_time]] for speaker in (1, 2)}
     return result
@@ -5785,12 +5786,32 @@ async def process_mixed_audio(state, key, source, options, duration, *, checkpoi
     resume_at = checkpoint // conversion
     voice = (options.get("meetingVoiceInput") or {}) if meeting else {}
     checkpointed = options["recording"] or meeting
+    mic_path, system_path = source.with_name("mic.wav"), source.with_name("system.wav")
+    retained_tracks = {"mic": mic_path, "system": system_path}
+    echo_rate = None
+    if options.get("mixedEchoReduction") and mic_path.is_file() and system_path.is_file():
+        with suppress(OSError, EOFError, wave.Error):
+            with wave.open(str(source), "rb") as wav:
+                echo_rate = wav.getframerate()
 
     async def transcript(pcm, offset, fallback):
         result = await decode_pcm(state, pcm, languages, speakers, offset, vocabulary=vocabulary)
         if fallback is not None and not result["text"].strip():
             result = await decode_pcm(state, fallback, languages, speakers, offset, vocabulary=vocabulary)
         end = offset + len(pcm) // 4
+        if meeting and echo_rate == MEETING_RATE and result.get("activity") and not result["text"].strip():
+            # A loud remote track can mask quiet local speech in the saved mix.
+            with suppress(HTTPException, OSError, EOFError, ValueError, RuntimeError, wave.Error):
+                start_frame = offset * conversion
+                available_frames = min((path.stat().st_size - 44) // 2 for path in retained_tracks.values())
+                end_frame = min(end * conversion, available_frames)
+                if end_frame > start_frame:
+                    separate = await decode_meeting(state, retained_tracks, start_frame, end_frame - start_frame,
+                        languages, vocabulary=vocabulary, screen_nonspeech=True)
+                    if separate["text"].strip():
+                        result = {**result, "text": separate["text"], "language": separate["language"],
+                                  **{field: [{**row, "speaker": None} for row in separate[field]]
+                                     for field in ("segments", "words")}}
         seconds = end / SAMPLE_RATE
         ensure_meeting_turn(result, offset / SAMPLE_RATE, seconds)
         await run_in_threadpool(state.library.append, key, result, seconds, next_frame=end * conversion if checkpointed else None)
@@ -5805,12 +5826,6 @@ async def process_mixed_audio(state, key, source, options, duration, *, checkpoi
         # Checkpoints from earlier mixed meetings refer to the original fixed-window
         # decoder (including its multilingual pause split).
         pause_aware = not meeting or options.get("audioChunking") == PAUSE_AWARE_CHUNKING
-        mic_path, system_path = source.with_name("mic.wav"), source.with_name("system.wav")
-        echo_rate = None
-        if options.get("mixedEchoReduction") and mic_path.is_file() and system_path.is_file():
-            with suppress(OSError, EOFError, wave.Error):
-                with wave.open(str(source), "rb") as wav:
-                    echo_rate = wav.getframerate()
         async with AsyncExitStack() as streams:
             blocks = await streams.enter_async_context(
                 aclosing(audio_blocks(source, multilingual=len(languages) > 1, pause_aware=pause_aware))
@@ -5830,7 +5845,7 @@ async def process_mixed_audio(state, key, source, options, duration, *, checkpoi
                 echo_mic = None
                 if echo_rate and (speakers or samples > resume_at):
                     pcm, echo_mic = await run_in_threadpool(
-                        reduce_mixed_echo, pcm, {"mic": mic_path, "system": system_path},
+                        reduce_mixed_echo, pcm, retained_tracks,
                         offset * echo_rate // SAMPLE_RATE, echo_rate,
                     )
                 if microphone_stream is not None:

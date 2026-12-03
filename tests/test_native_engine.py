@@ -423,6 +423,43 @@ class NativeEngineTests(unittest.TestCase):
         with app.state.library.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM meeting_rolling WHERE session_id=?", (stage["id"],)).fetchone()[0], 0)
 
+    def test_meeting_retries_empty_mix_from_retained_source_tracks(self):
+        source = self.root / "source.wav"
+        for path in (source, source.with_name("mic.wav"), source.with_name("system.wav")):
+            with wave.open(str(path), "wb") as wav:
+                wav.setparams((1, 2, 48_000, 0, "NONE", ""))
+                wav.writeframes(struct.pack("<h", 4096) * 48_000)
+        audio = struct.pack("<f", .1) * 16_000
+
+        async def blocks(*_args, **_kwargs):
+            yield audio
+
+        empty = {"text": "", "segments": [], "words": [], "activity": [{"speaker": 1, "start": .1, "end": .9}]}
+        turn = {"speaker": 1, "start": .1, "end": .9, "text": "Quiet local voice"}
+        separate = {"text": turn["text"], "language": "English", "segments": [turn], "words": []}
+        for source_result in (separate, RuntimeError("The local model is unavailable.")):
+            with self.subTest(source_result=source_result):
+                state = SimpleNamespace(library=Mock())
+                with (patch("server.audio_blocks", blocks),
+                      patch("server.decode_pcm", AsyncMock(return_value=empty.copy())),
+                      patch("server.decode_meeting", AsyncMock(side_effect=[source_result])) as retry):
+                    asyncio.run(process_mixed_audio(
+                        state, "fixture", source, {"languageHints": [], "meeting": True, "recording": True,
+                            "diarization": False, "mixedEchoReduction": True}, 1,
+                        checkpoint=0, progress_only=True, emit=lambda **_: None, vocabulary=(),
+                    ))
+                retry.assert_awaited_once_with(state,
+                    {name: source.with_name(f"{name}.wav") for name in ("mic", "system")},
+                    0, 48_000, [], vocabulary=(), screen_nonspeech=True)
+                saved = state.library.append.call_args.args[1]
+                if isinstance(source_result, RuntimeError):
+                    self.assertEqual(saved["text"], "")
+                    self.assertEqual(state.library.append.call_args.kwargs["next_frame"], 48_000)
+                else:
+                    self.assertEqual(saved["text"], "Quiet local voice")
+                    self.assertEqual(saved["segments"], [{**turn, "speaker": None}])
+                self.assertEqual(saved["activity"], empty["activity"])
+
     def test_live_recording_notes_auto_attach_and_survive_non_discard_abandon(self):
         ep, key = self.new_stage()
         doc = lambda text: {"type": "doc", "content": [{"type": "paragraph", "content": [{"type": "text", "text": text}]}]}

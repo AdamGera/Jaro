@@ -979,6 +979,23 @@ class SessionStoreTests(unittest.TestCase):
         with self.store.connection() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM meeting_rolling WHERE session_id=?", (key,)).fetchone()[0], 0)
 
+    def test_empty_mixed_finalization_keeps_recognized_live_turns(self):
+        audio = self.root / "mixed.wav"
+        audio.write_bytes(b"audio")
+        turn = {"speaker": 1, "start": 0.5, "end": 1.5, "text": "Visible during the meeting."}
+        live = {"text": turn["text"], "segments": [turn], "words": [], "activity": []}
+        empty = {"text": "", "segments": [], "words": [], "activity": []}
+        options = {"recording": True, "diarization": True, "meeting": True, "meetingSpeakerMode": "mixed"}
+        key, saved = self.store.create(audio, "Mixed", "audio/wav", options, 3, rolling=[(0, RATE * 2, live)])
+        self.store.append(key, empty, 3)
+        self.assertEqual(self.store.get(key)["transcript"]["text"], turn["text"])
+        self.store.finish(key)
+        final = get_meeting(SessionStore(self.store.root, read_only=True), key)
+        self.assertEqual(final["meetingTurns"], [turn])
+        self.assertEqual(final["transcript"]["text"], turn["text"])
+        self.assertEqual(final["transcript"]["transcriptSource"], "rolling")
+        self.assertEqual(self.store.media(key)[0], saved)
+
     def test_recovery_from_mix_preserves_attributed_words_and_adds_uncovered_speech(self):
         audio = self.root / "mixed.wav"
         audio.write_bytes(b"audio")

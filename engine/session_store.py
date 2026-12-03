@@ -400,10 +400,16 @@ class SessionStore:
         # Offline consumers may open an older library before it has been migrated.
         rolling = db.execute("SELECT end_frame,payload FROM meeting_rolling WHERE session_id=? ORDER BY start_frame", (key,)).fetchall() if (
             db.execute("SELECT 1 FROM sqlite_master WHERE name='meeting_rolling'").fetchone()) else []
+        using_live_text = False
         if rolling:
             provisional = [json.loads(draft["payload"]) for draft in rolling]
-            chunks = (mixed_speaker_timeline(chunks, provisional, row["processed"]) if mixed_speakers else
-                      timeline_chunks(chunks, provisional, mixed=not source_turns))
+            using_live_text = is_meeting and mixed_speakers and not any(chunk["text"].strip() for chunk in chunks) and any(
+                chunk["text"].strip() for chunk in provisional)
+            if using_live_text:
+                chunks = provisional
+            else:
+                chunks = (mixed_speaker_timeline(chunks, provisional, row["processed"]) if mixed_speakers else
+                          timeline_chunks(chunks, provisional, mixed=not source_turns))
         seconds = (row["duration"] or row["processed"]) if (is_meeting or rolling) else row["processed"]
         if rolling:
             seconds = max(seconds, rolling[-1]["end_frame"] / RECORDING_RATE)
@@ -412,7 +418,7 @@ class SessionStore:
             meeting=source_turns or bool(rolling and not mixed_speakers),
             reconcile=bool(rolling))
         if (is_meeting or rolling) and not cached:
-            result["transcriptSource"] = ("final" if row["status"] == "complete" else
+            result["transcriptSource"] = ("final" if row["status"] == "complete" and not using_live_text else
                                           "rolling" if rolling or row["status"] == "processing" else "draft")
         turns = [turn for chunk in chunks for turn in chunk["segments"]] if include_turns else []
         return result, sorted(turns, key=lambda turn: turn["start"] or 0) if rolling else turns
@@ -446,7 +452,9 @@ class SessionStore:
             row = db.execute("SELECT * FROM sessions WHERE id=?", (key,)).fetchone()
             options = json.loads(row["options"])
             can_archive = archive_silent and not row["search_text"].strip() and self._can_archive_silent_meeting(db, key, options)
-            if not error and (not options.get("meeting") or options.get("sourceSpeakerTurns") or options.get("meetingSpeakerMode") == MIXED_SPEAKERS):
+            clear_rolling = (not options.get("meeting") or options.get("sourceSpeakerTurns") or
+                             (options.get("meetingSpeakerMode") == MIXED_SPEAKERS and row["search_text"].strip()))
+            if not error and clear_rolling:
                 db.execute("DELETE FROM meeting_rolling WHERE session_id=?", (key,))
             if not closing:
                 db.execute("DELETE FROM meeting_finalization WHERE session_id=?", (key,))
