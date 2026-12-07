@@ -135,7 +135,7 @@ class InsightsTests(unittest.IsolatedAsyncioTestCase):
                     for field, item in summary.items() if field != "lead"]
         self.assertEqual(paragraphs, expected)
 
-        # Shape and content guards must reject a title-length response or recycled sections.
+        # Shape and content guards still reject incomplete sections or unsupported decisions.
         with self.assertRaises(ValueError):
             check_structure({"lead": "Only three words."}, writer.args[2])
         validate = writer.kwargs["validate"]
@@ -143,10 +143,8 @@ class InsightsTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "no explicit acceptance"):
             validate({**summary, "anchor1": unsupported})
 
-        for field, value in [("detail", "Very short."), ("detail", summary["anchor2"]["detail"]),
-                             ("heading", summary["anchor2"]["heading"])]:
-            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
-                validate({**summary, "anchor1": {**summary["anchor1"], field: value}})
+        with self.assertRaisesRegex(ValueError, "complete substantive sentence"):
+            validate({**summary, "anchor1": {**summary["anchor1"], "detail": "Very short."}})
 
     async def test_detailed_meeting_overview_keeps_cited_followups_and_open_questions(self):
         with self.store.connection() as db:
@@ -190,6 +188,54 @@ class InsightsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("## Release date\n\n" + outcomes[0][1] + " ⟦12⟧", note["markdown"])
         self.assertIn("## Support coverage\n\n" + outcomes[1][1] + " ⟦48⟧", note["markdown"])
         self.assertIn("## Cost estimate\n\n" + outcomes[2][1] + " ⟦84⟧", note["markdown"])
+
+    async def test_repeated_overview_headings_and_sentences_still_publish_both_tabs(self):
+        lead = "The group reviewed the library's move to a temporary location."
+        sections = [
+            ("Library move", lead + " The moving crew can use the side entrance after ten."),
+            ("Library Move", "The librarian will hold the key until the crew arrives."),
+            ("Book returns", "The returns slot stays open throughout the move."),
+        ]
+        discussion = [
+            "The driver will approach from the south, where the crew can park without blocking the bus stop. The rear door is too narrow for the book carts.",
+            "The spare key will stay at the front desk until the staff close the library. The librarian can meet the driver by the entrance after the morning shift.",
+            "The staff will empty the returns slot every evening. Any books returned over the weekend will be scanned on Monday before they go back on the shelves.",
+        ]
+        rows = [{"id": i, "start": start, "text": detail + " " + context}
+                for i, ((_, detail), context, start) in enumerate(zip(sections, discussion, (0, 100, 200)), 1)]
+        topics = [{"id": 1, "start": 0, "label": "Moving day", "detail": "The crew can use the side entrance."}]
+
+        def respond(instruction, source, schema, limit, **kwargs):
+            fields = schema["properties"]
+            if "writerPrompt" in fields:
+                return {field: "Summarize the plans for moving day." if field == "writerPrompt" else spec["enum"][0]
+                        for field, spec in fields.items()}
+            if "title" in fields:
+                return {"title": "Library move"}
+            value = {"lead": lead}
+            for i, (heading, detail) in enumerate(sections, 1):
+                field = f"anchor{i}"
+                evidence = fields[field]["properties"]["evidence"]["enum"][0]
+                value[field] = {"heading": heading, "detail": detail, "evidence": evidence}
+            check_structure(value, schema)
+            kwargs["validate"](value)
+            return value
+
+        self.insights.model.structured.side_effect = respond
+        self.insights.model.lock = asyncio.Lock()
+        self.insights.timeline = AsyncMock(return_value=topics)
+        with patch("insights.passages", return_value=rows):
+            await self.insights.overview(self.key, "en", "en", (*self.expected, "en", 0))
+
+        overview = self.store.get(self.key)["overview"]
+        self.assertEqual(overview["status"], "ready")
+        version = overview["version"]
+        self.assertEqual(version["summary"], lead)
+        self.assertEqual(version["markdown"], "## Library move\n\n"
+                         "The moving crew can use the side entrance after ten. ⟦0⟧\n\n"
+                         "The librarian will hold the key until the crew arrives. ⟦100⟧\n\n"
+                         "## Book returns\n\nThe returns slot stays open throughout the move. ⟦200⟧")
+        self.assertEqual(version["topics"], topics)
 
     async def test_mixed_language_overview_streams_and_checkpoints_raw_writer(self):
         import note_stream
@@ -646,3 +692,162 @@ class InsightsTests(unittest.IsolatedAsyncioTestCase):
             target = selection(db, self.key)["version"]
             self.assertEqual(target, {**generated, "language": "es", "title": "Apertura", "topics": []})
             self.assertEqual(selection(db, self.key, "en")["version"], original)
+
+    async def test_language_switch_stops_looping_stream_preserves_saved_version_and_recovers_on_retry(self):
+        import note_stream
+        import writing_cache
+        from local_qwen import RepeatingOutput
+
+        source = self.store.audio.parent / "meeting.wav"
+        source.write_bytes(b"fixture")
+        key, _ = self.store.create(source, "CTO Perspective", "audio/wav",
+                                   {"diarization": True, "meeting": True, "recording": False}, 90)
+        self.store.append(key, {"text": "The co-founder CTO discussed how startups chase a shiny yellow brick road toward the Emerald City, explaining why high valuations can feel inviting even when the path is crowded with fast competitors and accelerating rivals.",
+                                "language": "Arabic", "segments": [], "words": []}, 30)
+        self.store.append(key, {"text": "Competitors barrel down that same shiny road like a fleet of tanks while huge long-term opportunities sit outside the obvious trend, and founders make mistakes on both sides when they ignore the broader landscape.",
+                                "language": "Arabic", "segments": [], "words": []}, 60)
+        self.store.append(key, {"text": "The final remark switched scripts mid-sentence during a brief pause in the conversation, leaving an unclear phonetic fragment that should not cause the local writer to loop or invent unsupported claims.",
+                                "language": "Arabic", "segments": [], "words": []}, 90)
+        self.store.finish(key)
+
+        arabic_saved = {
+            "language": "ar",
+            "title": "استراتيجية النمو السريع",
+            "summary": "يناقش المتحدث استراتيجيات النمو للشركات الناشئة.",
+            "markdown": "## الطريق الزجاجي\n\nيقارن المتحدث بين النمو السريع والمنافسة. ⟦0⟧",
+            "topics": [{"id": 1, "start": 0.0, "label": "مقدمة", "detail": "مقدمة حول النمو السريع."}],
+        }
+        with self.store.connection() as db:
+            # Mark any unrelated setup session's overview ready so the worker only picks this session.
+            db.execute("UPDATE overviews SET status='ready' WHERE id=?", (self.key,))
+            db.execute("DELETE FROM meeting_briefs")
+            publish(db, key, "ar", arabic_saved)
+            state = selection(db, key, "en")
+        self.assertEqual(state["status"], "queued")
+        self.assertEqual(state["version"], arabic_saved)
+
+        model = object.__new__(LocalQwen)
+        model.lock = asyncio.Lock()
+        model.ready = AsyncMock()
+        model.fit_prompt = AsyncMock()
+        model.tokens = AsyncMock(return_value=42)
+
+        writer_calls = 0
+        closed_streams = []
+        fail_writer = True
+        previews = []
+
+        async def fake_generate(messages, *, schema=None, limit=600, sampling=None):
+            nonlocal writer_calls
+            props = schema["properties"]
+            if "writerPrompt" in props:
+                yield json.dumps({f: ("Summarize the talk." if f == "writerPrompt" else spec["enum"][0])
+                                  for f, spec in props.items()})
+                return
+            if "translatedTitle" in props:
+                yield json.dumps({"translatedTitle": "Rapid Growth Strategy"})
+                return
+            if "chapter1" in props:
+                yield json.dumps({"chapter1": {"label": "Introduction", "detail": "Overview of rapid growth."}})
+                return
+            writer_calls += 1
+            attempt_id = writer_calls
+            try:
+                if fail_writer:
+                    ev = props["anchor1"]["properties"]["evidence"]["enum"][0]
+                    yield '{"lead":"The CTO discussed startup strategy.","anchor1":' + json.dumps({
+                        "evidence": ev, "heading": "Yellow brick road",
+                        "detail": "The speaker compared startup valuations to a shiny road with fast competitors.",
+                    })[:-1] + '},"anchor2":{"evidence":' + json.dumps(props["anchor2"]["properties"]["evidence"]["enum"][0])
+                    yield ',"heading":"Outside opportunities","detail":"The speaker repeated, '
+                    for _ in range(3):
+                        yield 'like Kool-Aid, '
+                    self.fail("The looping English overview stream was not stopped early.")
+                value = {"lead": "The co-founder CTO contrasted crowded startup trends with broader opportunities."}
+                for f, spec in props.items():
+                    if f.startswith("anchor"):
+                        ev = spec["properties"]["evidence"]["enum"][0]
+                        value[f] = {
+                            "evidence": ev,
+                            "heading": f"Topic {f[-1]}",
+                            "detail": f"The speaker explained point {f[-1]} with clear grounded context from the talk.",
+                        }
+                yield json.dumps(value)
+            finally:
+                closed_streams.append(attempt_id)
+
+        model.generate = fake_generate
+        self.insights.model = model
+        self.insights.previews = note_stream.Previews()
+        self.insights.active_job = None
+
+        orig_patch = note_stream.patch
+
+        def spy_patch(**fields):
+            previews.append(dict(fields))
+            orig_patch(**fields)
+
+        async def drain_worker():
+            worker = asyncio.create_task(self.insights.run())
+            self.insights.wake.set()
+            try:
+                async with asyncio.timeout(2):
+                    while True:
+                        await asyncio.sleep(0.01)
+                        with self.store.connection() as db:
+                            row = db.execute("SELECT status FROM overviews WHERE id=? AND lang='en'", (key,)).fetchone()
+                        if row and row["status"] != "queued" and self.insights.active_job is None:
+                            return
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
+        with patch("insights.note_stream.patch", side_effect=spy_patch):
+            await drain_worker()
+
+        # Stream stopped early on both bounded attempts; looping text never reached previews, cache, or DB.
+        self.assertEqual(writer_calls, 2)
+        self.assertEqual(closed_streams, [1, 2])
+        self.assertFalse(any("Kool-Aid" in str(p) for p in previews))
+
+        with self.store.connection() as db:
+            en_row = db.execute("SELECT status, error, body FROM overviews WHERE id=? AND lang='en'", (key,)).fetchone()
+            ar_row = db.execute("SELECT status, body FROM overviews WHERE id=? AND lang='ar'", (key,)).fetchone()
+            cached = db.execute("SELECT count(*) FROM writing_results WHERE result LIKE '%Kool-Aid%'").fetchone()[0]
+            current = selection(db, key)
+
+        self.assertEqual(en_row["status"], "error")
+        self.assertIn("repeating", en_row["error"])
+        self.assertIsNone(en_row["body"])
+        self.assertEqual(ar_row["status"], "ready")
+        self.assertEqual(json.loads(ar_row["body"]), arabic_saved)
+        self.assertEqual(cached, 0)
+        self.assertEqual(current["version"], arabic_saved)
+
+        # Retry succeeds cleanly, saves both English tabs, and keeps Arabic available when switching back.
+        fail_writer = False
+        with self.store.connection() as db:
+            selection(db, key, "en", retry=True)
+        await drain_worker()
+
+        with self.store.connection() as db:
+            en_state = selection(db, key)
+            ar_state = selection(db, key, "ar")
+        self.assertEqual(en_state["status"], "ready")
+        self.assertEqual(en_state["version"]["language"], "en")
+        self.assertEqual(en_state["version"]["title"], "Rapid Growth Strategy")
+        self.assertTrue(en_state["version"]["markdown"])
+        self.assertEqual(en_state["version"]["topics"][0]["label"], "Introduction")
+        self.assertEqual(ar_state["status"], "ready")
+        self.assertEqual(ar_state["version"], arabic_saved)
+
+    def test_validate_translation_allows_related_varieties_but_rejects_untranslated_distinct_languages(self):
+        shared_chinese = "主持人介绍了公司的发展战略和未来的主要机会，并讨论了市场竞争。"
+        validate_translation([shared_chinese], [shared_chinese], "zh-Hant", source="zh-Hans")
+        shared_bcs = "Tim je pregledao plan projekta i potvrdio raspored za narednu sedmicu."
+        validate_translation([shared_bcs], [shared_bcs], "hr", source="bs")
+        english = "The team reviewed the project plan and confirmed next week's schedule."
+        with self.assertRaisesRegex(ValueError, "instead of copying"):
+            validate_translation([english], [english], "es", source="en")
+        with self.assertRaisesRegex(ValueError, "using its own script"):
+            validate_translation([english], [english], "ar", source="en")

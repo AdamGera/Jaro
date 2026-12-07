@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react"
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { Activity, Clipboard, Keyboard, Languages, Mic, Play, Sparkles, Terminal, Volume2 } from "lucide-react"
 import { useInterfaceLanguage } from "@/interface-language"
 import { changePortableOnboarding, hasPortableOnboarding } from "@/portable-onboarding"
@@ -9,7 +9,7 @@ import type { Language } from "./language-picker"
 import { RuleEditor, SettingDisclosure, SettingGroup, SettingRow } from "./settings-rows"
 import { DictationVocabulary, type SaveDictationVocabulary } from "./dictation-vocabulary"
 import { OutputProfileEditor } from "./dictation-output-profiles"
-import { DictationHistoryBrowser, DictationHistoryHeader, HistoryRetention } from "./system-dictation"
+import { DictationHistoryBrowser, DictationWorkspaceShell, HistoryRetention } from "./system-dictation"
 
 export const hasPortableDictation = document.documentElement.hasAttribute("data-jaro-portable-dictation")
 
@@ -708,7 +708,11 @@ export function PortableDictationSettings({ visible, disabled, languages, output
   </div>
 }
 
-export function PortableDictationWorkspace({ onSettings }: { onSettings: () => void }) {
+export function PortableDictationWorkspace({ settingsContent, tab, onTabChange }: {
+  settingsContent?: (visible: boolean) => ReactNode
+  tab?: "history" | "settings"
+  onTabChange?: (tab: "history" | "settings") => void
+}) {
   const { t } = useInterfaceLanguage()
   const { status, pending, feedback, setFeedback, configure } = usePortableDictation(true)
   const [playingID, setPlayingID] = useState<string>()
@@ -769,11 +773,10 @@ export function PortableDictationWorkspace({ onSettings }: { onSettings: () => v
     }
   }
 
-  return <>
-    <DictationHistoryHeader onSettings={onSettings}>
-      {status && <HistoryRetention value={status.retention} pending={pending || !status.historyAvailable}
-        onChange={retention => void configure("/history", { action: "retention", retention })} />}
-    </DictationHistoryHeader>
+  return <DictationWorkspaceShell tab={tab} onTabChange={onTabChange}
+    settingsContent={settingsContent}
+    headerActions={status && <HistoryRetention value={status.retention} pending={pending || !status.historyAvailable}
+      onChange={retention => void configure("/history", { action: "retention", retention })} />}>
     <section className="dictation-history-tab" aria-label={t("Dictation history")}>
       {status?.retention === 0 && <p className="update-settings-feedback">{t("History is off. New dictations will not be saved.")}</p>}
       <DictationHistoryBrowser loadHistory={loadHistory} copyHistory={copyHistory} pending={pending}
@@ -782,5 +785,5 @@ export function PortableDictationWorkspace({ onSettings }: { onSettings: () => v
         historyRevision={String(status?.historyRevision)} />
       {feedback && <p className="dictation-error" role="alert">{t(feedback)}</p>}
     </section>
-  </>
+  </DictationWorkspaceShell>
 }

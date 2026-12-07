@@ -5,15 +5,15 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
-# Pin anomalyco/transcribe.cpp (0.4.1 + Metal idle residency heartbeat,
-# Parakeet vocabulary bias/sounds-like, Nemotron/Fluid pre-block & padding fixes,
-# and Qwen3-ASR / Rumble-2-Flash + Silero VAD support).
+# Pin the same transcribe.cpp 0.6.0 fork as Hex for Cohere v2, Metal idle
+# residency and the Linux/Windows Vulkan configuration.
 # Note: `desktop/build-tools/package.py` applies `patches/transcribe-rumble.patch`
 # (Reson8 `<digits><nofiller><verbatim>` control tokens + unclosed envelope guard)
 # and builds via `TRANSCRIBE_DIR`.
 [patch.crates-io]
-transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "60bed89dab84f7c1fddc3a17ad7fa8a27ddfba19" }
-transcribe-cpp-sys = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "60bed89dab84f7c1fddc3a17ad7fa8a27ddfba19" }
+transcribe-cpp = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "5c01a045f55ba0068b61f1a82a2628aa7bf8919f" }
+transcribe-cpp-sys = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "5c01a045f55ba0068b61f1a82a2628aa7bf8919f" }
+transcribe-cpp-types = { git = "https://github.com/anomalyco/transcribe.cpp", rev = "5c01a045f55ba0068b61f1a82a2628aa7bf8919f" }
 
 [dependencies]
 anyhow = "1"
@@ -29,13 +29,13 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 tokio-stream = { version = "0.1", features = ["sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-transcribe-cpp = "=0.4.1"
+transcribe-cpp = "=0.6.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-transcribe-cpp = { version = "=0.4.1", features = ["vulkan"] }
+transcribe-cpp = { version = "=0.6.0", features = ["vulkan"] }
 
 [target.'cfg(all(target_os = "windows", target_arch = "x86_64"))'.dependencies]
-transcribe-cpp = { version = "=0.4.1", features = ["vulkan"] }
+transcribe-cpp = { version = "=0.6.0", features = ["vulkan"] }
 
 [profile.release]
 strip = true

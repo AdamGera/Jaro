@@ -76,6 +76,7 @@ static int64_t caretPasteKeyGapForBundle(NSString *bundleID) {
 static const int64_t remoteTypingLeadIn = 50 * NSEC_PER_MSEC;
 static const int64_t pasteSettle = 100 * NSEC_PER_MSEC;
 static const int64_t pasteRestoreDelay = 500 * NSEC_PER_MSEC;
+static const int64_t pasteReadTimeout = 2 * NSEC_PER_SEC;
 static const PasteboardFlavorFlags writableClipboardFlags = kPasteboardFlavorSenderOnly | kPasteboardFlavorSenderTranslated |
     kPasteboardFlavorNotSaved | kPasteboardFlavorRequestOnly;
 
@@ -143,6 +144,36 @@ static NSDictionary *JardSoundPreviewSchedule(void) {
 @end
 
 typedef NSArray<NSArray<JardClipboardFlavor *> *> JardClipboardSnapshot;
+
+@interface JardPasteText : NSObject <NSPasteboardItemDataProvider>
+- (instancetype)initWithText:(NSString *)text didRead:(dispatch_block_t)didRead;
+@property(nonatomic, readonly) BOOL supplied;
+@end
+
+@implementation JardPasteText {
+    NSString *_text;
+    dispatch_block_t _didRead;
+    _Atomic bool _supplied;
+}
+
+- (instancetype)initWithText:(NSString *)text didRead:(dispatch_block_t)didRead {
+    self = [super init];
+    if (self) {
+        _text = [text copy];
+        _didRead = [didRead copy];
+        atomic_init(&_supplied, false);
+    }
+    return self;
+}
+
+- (void)pasteboard:(NSPasteboard *)pasteboard item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
+    if ([item setString:_text forType:type] && !atomic_exchange(&_supplied, true)) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, pasteSettle), dispatch_get_main_queue(), _didRead);
+    }
+}
+
+- (BOOL)supplied { return atomic_load(&_supplied); }
+@end
 
 static uint16_t physicalModifierBit(uint32_t usage) {
     if (usage == kHIDUsage_KeyboardCapsLock) return 1;
@@ -754,6 +785,7 @@ static BOOL JardMaintainEventTap(JardEventTap *tap, CGEventTapLocation location,
 @property(nonatomic, strong) NSDictionary *warmRequest;
 @property(nonatomic, copy) NSString *warmRequestID;
 @property(nonatomic, copy) NSDictionary *warmInput;
+@property(nonatomic, strong) NSNumber *warmInputBluetooth;
 @property(nonatomic) BOOL systemAsleep, displayAsleep, screenLocked, inactiveSession, updatePaused;
 @property(nonatomic) BOOL sdkRecording;
 @property(nonatomic) BOOL workspace, started, stopping, cancelled, transcribing, practice;
@@ -769,6 +801,7 @@ static BOOL JardMaintainEventTap(JardEventTap *tap, CGEventTapLocation location,
 @property(nonatomic) NSTimeInterval captureOpenedAt;
 @property(nonatomic) NSTimeInterval captureStopRequestedAt;
 @property(nonatomic) BOOL retriedColdCapture, captureStartAnnounced, captureIntentional, captureMicReady, captureFromCommand;
+@property(nonatomic) NSTimeInterval bluetoothCueDeadline;
 @property(nonatomic) BOOL keyDown, suppressedKey, suppressedPaste, choosingShortcut, closed;
 @property(nonatomic) CGEventFlags lastModifierFlags;
 @property(nonatomic) CGEventFlags lastRemappedSides;
@@ -780,8 +813,11 @@ static BOOL JardMaintainEventTap(JardEventTap *tap, CGEventTapLocation location,
 @property(nonatomic, copy) NSString *shortcutTarget;
 @property(nonatomic) double inputRMS;
 @property(nonatomic, strong) JardClipboardSnapshot *clipboard;
+@property(nonatomic, strong) JardPasteText *clipboardText;
+@property(nonatomic, strong) JardDictationJob *clipboardInsertion;
 @property(nonatomic) NSInteger clipboardCount;
 @property(nonatomic) NSUInteger clipboardGeneration;
+@property(nonatomic) BOOL clipboardRead, clipboardReadSettled, clipboardRestoreDue;
 @property(nonatomic) BOOL clipboardPending, pasteSettling, reportedActivity;
 @property(nonatomic, copy) void (^releaseCaretPasteKeys)(void);
 @property(nonatomic) BOOL caretPasteSent;
@@ -1850,6 +1886,7 @@ static NSString *annotationTerminalDirectory(AXUIElementRef element) {
     if ([request isEqual:self.warmRequest] || (!self.warmRequest && !keep)) return;
     self.warmRequest = request;
     self.warmRequestID = keep ? NSUUID.UUID.UUIDString : nil;
+    self.warmInputBluetooth = nil;
     [self setWarmInputAndNotify:nil];
     NSMutableDictionary *payload = [request mutableCopy];
     payload[@"request"] = self.warmRequestID;
@@ -1865,6 +1902,8 @@ static NSString *annotationTerminalDirectory(AXUIElementRef element) {
 - (void)updateWarmInputStatus:(NSDictionary *)event {
     if (!self.warmRequestID || ![self.warmRequestID isEqual:event[@"request"]]) return;
     NSString *phase = event[@"phase"];
+    NSNumber *bluetooth = event[@"bluetoothMicrophone"];
+    self.warmInputBluetooth = [phase isEqual:@"ready"] || ([phase isEqual:@"fallback"] && [bluetooth isEqual:@YES]) ? bluetooth : nil;
     NSString *microphone = [event[@"microphone"] isKindOfClass:NSString.class] ? event[@"microphone"] : @"";
     NSString *message = [event[@"message"] isKindOfClass:NSString.class] ? event[@"message"] : @"";
     if ([phase isEqual:@"fallback"] && microphone.length) {
@@ -2766,6 +2805,12 @@ static void reapplyHUDWindowBehavior(NSPanel *panel, BOOL reorder) {
     NSDictionary *preferences = self.tailPress.preferences ?: self.settings;
     if (![preferences[@"keepMicrophoneReady"] boolValue] || ![preferences[@"sound"] boolValue] ||
         [preferences[@"soundVolume"] floatValue] <= 0) return;
+    // An explicit input can override Bluetooth avoidance. An already-warm wired route can cue immediately.
+    BOOL sameWarmInput = [preferences[@"inputDevice"] isEqual:self.warmRequest[@"inputDevice"]] &&
+        [preferences[@"avoidBluetooth"] isEqual:self.warmRequest[@"avoidBluetooth"]];
+    if (sameWarmInput && [self.warmInputBluetooth isEqual:@YES]) return;
+    BOOL sameReadyWiredInput = sameWarmInput && [self.warmInputBluetooth isEqual:@NO];
+    if (!sameReadyWiredInput && (![preferences[@"avoidBluetooth"] boolValue] || [preferences[@"inputDevice"] length])) return;
     [self withdrawShortcutStartCue];
     self.shortcutStartCue = [self newShortcutStartCueAt:time + .040 preferences:preferences];
     if (self.shortcutStartCue) self.shortcutStartCueAt = time;
@@ -2780,7 +2825,7 @@ static void reapplyHUDWindowBehavior(NSPanel *panel, BOOL reorder) {
 
 - (void)announceCaptureStartIfReady {
     if (!self.captureIntentional || !self.captureMicReady || self.captureStartAnnounced ||
-        self.cancelled || self.stopping) return;
+        self.bluetoothCueDeadline || self.cancelled || self.stopping) return;
     self.captureStartAnnounced = YES;
     if (![self captureWaitsForStartCue]) {
         if (!self.captureStartCue) [self playSound:@"start"];
@@ -3105,6 +3150,7 @@ static void reapplyHUDWindowBehavior(NSPanel *panel, BOOL reorder) {
     NSString *capture = NSUUID.UUID.UUIDString.lowercaseString;
     self.captureID = capture;
     self.captureOpenedAt = 0;
+    self.bluetoothCueDeadline = 0;
     self.started = self.captureMicReady = NO;
     self.captureUsesSharedMicrophone = NO;
     NSDictionary *preferences = self.capturePreferences;
@@ -3203,6 +3249,7 @@ static void reapplyHUDWindowBehavior(NSPanel *panel, BOOL reorder) {
     self.captureUsesSharedMicrophone = NO;
     self.captureIntentAt = 0;
     self.captureOpenedAt = 0;
+    self.bluetoothCueDeadline = 0;
     self.captureStopRequestedAt = 0;
     if (self.shortcutStartCue == self.captureStartCue) {
         self.shortcutStartCue = nil;
@@ -3439,18 +3486,55 @@ static NSPasteboardItem *transientPasteboardItem(void) {
     restoreClipboardItems([self pasteboard], self.clipboardCount, self.clipboard);
     self.clipboardPending = NO;
     self.clipboard = nil;
+    self.clipboardText = nil;
+    self.clipboardInsertion = nil;
     [self reportActivity];
 }
 
 - (BOOL)copyText:(NSString *)text {
+    BOOL resumeOutput = self.clipboardText && self.pendingJobs.count;
     self.lastInsertion = nil;
     self.clipboardGeneration++;
     self.clipboardPending = NO;
     self.clipboard = nil;
+    self.clipboardText = nil;
+    self.clipboardInsertion = nil;
     [self reportActivity];
     NSPasteboard *board = [self pasteboard];
     [board clearContents];
-    return [board setString:text forType:NSPasteboardTypeString];
+    BOOL written = [board setString:text forType:NSPasteboardTypeString];
+    if (resumeOutput) dispatch_async(dispatch_get_main_queue(), ^{ [self drainOutput]; });
+    return written;
+}
+
+- (BOOL)pasteIsSettling {
+    return self.pasteSettling || (self.clipboardText && !self.clipboardReadSettled &&
+        [self pasteboard].changeCount == self.clipboardCount);
+}
+
+- (NSValue *)clipboardCaretForElement:(AXUIElementRef)element {
+    AXUIElementSetMessagingTimeout(element, .05);
+    return selectedRange(element);
+}
+
+- (void)checkClipboardInsertion:(NSUInteger)generation {
+    JardDictationJob *insertion = self.clipboardInsertion;
+    // The clipboard read could come from a clipboard manager. Require a matching caret move before
+    // letting queued output replace this payload early. Editors without an observable caret get the timeout.
+    if (!self.clipboardRead || self.clipboardReadSettled || !insertion.selection ||
+        insertion.inputRevision != self.inputRevision) return;
+    NSRange expected = NSMakeRange(insertion.selection.rangeValue.location + insertion.raw.length, 0);
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (![[weakSelf clipboardCaretForElement:insertion.focus] isEqual:[NSValue valueWithRange:expected]]) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            JardSystemDictation *owner = weakSelf;
+            if (!owner || owner.clipboardGeneration != generation || owner.inputRevision != insertion.inputRevision) return;
+            owner.clipboardReadSettled = YES;
+            if (owner.clipboardRestoreDue) [owner restoreClipboard];
+            [owner drainOutput];
+        });
+    });
 }
 
 static NSNumber *JardTotalMilliseconds(JardDictationJob *job) {
@@ -4006,7 +4090,23 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
     JardClipboardSnapshot *items = self.clipboardPending && self.clipboardCount == initialCount
         ? self.clipboard : snapshotClipboard(board, initialCount);
     self.activeOutput.clipboardSnapshotMs = JardElapsedMilliseconds(snapshotStarted, NSProcessInfo.processInfo.systemUptime);
-    if (!items || board.changeCount != initialCount) {
+    NSPasteboardItem *item = transientPasteboardItem();
+    NSUInteger generation = self.clipboardGeneration + 1;
+    JardPasteText *clipboardText = nil;
+    NSString *runMode = NSRunLoop.mainRunLoop.currentMode;
+    if (items && (!runMode || [runMode isEqual:NSDefaultRunLoopMode])) {
+        __weak typeof(self) weakSelf = self;
+        JardPasteText *provider = [[JardPasteText alloc] initWithText:text didRead:^{
+            JardSystemDictation *owner = weakSelf;
+            if (!owner || owner.clipboardGeneration != generation) return;
+            owner.clipboardRead = YES;
+            [owner checkClipboardInsertion:generation];
+        }];
+        if ([item setDataProvider:provider forTypes:@[NSPasteboardTypeString]]) clipboardText = provider;
+    }
+    // Menus and modal loops can prevent AppKit from serving promised data.
+    BOOL prepared = items && (clipboardText || [item setString:text forType:NSPasteboardTypeString]);
+    if (!prepared || board.changeCount != initialCount) {
         BOOL meeting = self.activeMeetingPaste != nil;
         NSString *message = @"Jard preserved your clipboard. Use Paste Last or copy the saved dictation.";
         [self recordOutcomeForTake:self.takeSequence failure:message];
@@ -4015,9 +4115,10 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
             hud:@"Saved in Jard"];
         return;
     }
-    NSPasteboardItem *item = transientPasteboardItem();
-    [item setString:text forType:NSPasteboardTypeString];
-    NSUInteger generation = ++self.clipboardGeneration;
+    self.clipboardGeneration = generation;
+    self.clipboardRead = self.clipboardReadSettled = self.clipboardRestoreDue = NO;
+    self.clipboardText = clipboardText;
+    self.clipboardInsertion = nil;
     [board clearContents];
     self.clipboard = items;
     self.clipboardPending = YES;
@@ -4053,6 +4154,7 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
 
 - (void)finishClipboardPaste:(BOOL)sent text:(NSString *)text warning:(NSString *)warning
                   generation:(NSUInteger)generation usesCurrentCaret:(BOOL)usesCurrentCaret {
+    BOOL isDictation = !self.activeMeetingPaste;
     if (sent) {
         self.activeOutput.deliveryFinishedAt = NSProcessInfo.processInfo.systemUptime;
         [self playCompletionCueAt:NSProcessInfo.processInfo.systemUptime];
@@ -4065,7 +4167,21 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
             [self drainOutput];
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, pasteRestoreDelay), dispatch_get_main_queue(), ^{
-            if (self.clipboardGeneration == generation) [self restoreClipboard];
+            if (self.clipboardGeneration != generation) return;
+            self.clipboardRestoreDue = YES;
+            if (![self pasteIsSettling]) {
+                [self restoreClipboard];
+                [self drainOutput];
+            } else [self checkClipboardInsertion:generation];
+        });
+        if (self.clipboardText) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, pasteReadTimeout), dispatch_get_main_queue(), ^{
+            if (self.clipboardGeneration != generation) return;
+            BOOL unread = !self.clipboardText.supplied && [self pasteboard].changeCount == self.clipboardCount;
+            if (unread && self.lastInsertion == self.clipboardInsertion) self.lastInsertion = nil;
+            [self restoreClipboard];
+            if (unread && isDictation && !self.closed && !self.captureID && !self.transcribing && [self.phase isEqual:@"inserted"])
+                [self update:@"saved" message:@"The app did not read the paste. Use Paste Last to recover the text." hud:@"Saved · Paste Last"];
+            [self drainOutput];
         });
     } else if (self.clipboardGeneration == generation) {
         [self restoreClipboard];
@@ -4074,9 +4190,10 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
     void (^meetingCompletion)(BOOL) = self.activeMeetingPaste;
     self.activeMeetingPaste = nil;
     if (sent) {
-        if (!meetingCompletion && (!usesCurrentCaret || [self targetStillFocusedCheckingSelection:NO]))
+        if (!meetingCompletion && (!usesCurrentCaret || [self targetStillFocusedCheckingSelection:NO])) {
             [self rememberInsertion:text];
-        else self.lastInsertion = nil;
+            if (self.clipboardText && self.clipboardGeneration == generation) self.clipboardInsertion = self.lastInsertion;
+        } else self.lastInsertion = nil;
     }
     BOOL permissionMissing = !sent && JardNeedsPastePermission();
     NSString *blocked = permissionMissing ? JardPastePermissionMessage :
@@ -4144,7 +4261,7 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
 }
 
 - (void)drainOutput {
-    if (self.closed || self.captureID || self.transcribing || self.pasteSettling || self.annotationPasteReply ||
+    if (self.closed || self.captureID || self.transcribing || [self pasteIsSettling] || self.annotationPasteReply ||
         self.dispatchingOutput || _shortcut.phase != JardIdle) return;
     while (self.pendingJobs.firstObject.ready) {
         JardDictationJob *job = self.pendingJobs.firstObject;
@@ -4503,7 +4620,15 @@ static NSTimeInterval microphoneFailureAt(NSDictionary *event) {
     if ([kind isEqual:@"started"]) {
         self.captureOpenedAt = captureClock(event[@"openedAt"]);
         self.captureUsesSharedMicrophone = [event[@"warm"] isEqual:@YES];
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        BOOL bluetooth = [event[@"bluetoothMicrophone"] isEqual:@YES];
+        self.bluetoothCueDeadline = bluetooth ? (self.captureOpenedAt ?: now) + 2.5 : 0;
         self.captureMicReady = self.captureUsesSharedMicrophone;
+        if (bluetooth && self.captureStartCue) {
+            if (self.shortcutStartCue == self.captureStartCue) [self withdrawShortcutStartCue];
+            else [self.captureStartCue withdraw];
+            self.captureStartCue = nil;
+        }
         if (!self.stopping && !self.cancelled) {
             NSString *message = [event[@"usingDefaultMicrophone"] isEqual:@YES] && [event[@"microphone"] isKindOfClass:NSString.class]
                 ? [NSString stringWithFormat:@"Listening with %@ as the fallback microphone.", event[@"microphone"]]
@@ -4514,8 +4639,11 @@ static NSTimeInterval microphoneFailureAt(NSDictionary *event) {
         }
     } else if ([kind isEqual:@"levels"]) {
         self.inputRMS = [event[@"micRms"] doubleValue];
-        if (!self.captureMicReady && [event[@"hasMicSamples"] isEqual:@YES]) {
+        // Near-digital silence during a profile switch still arrives as valid PCM.
+        if ([event[@"hasMicSamples"] isEqual:@YES]) {
             self.captureMicReady = YES;
+            if (NSProcessInfo.processInfo.systemUptime >= self.bluetoothCueDeadline || self.inputRMS >= 0.00032)
+                self.bluetoothCueDeadline = 0;
             [self announceCaptureStartIfReady];
         }
     } else if ([kind isEqual:@"sourceChanged"] && !self.stopping && !self.cancelled) {
@@ -5540,10 +5668,11 @@ static BOOL JardShortcutBindingsOverlap(JardShortcutBinding binding, JardShortcu
 
 - (void)pasteLast {
     if (self.captureID || self.transcribing || !self.lastText.length || self.closed) return;
-    if (self.pasteSettling && self.pendingJobs.count >= 8) return;
+    BOOL mustQueue = self.pendingJobs.count || [self pasteIsSettling];
+    if (mustQueue && self.pendingJobs.count >= 8) return;
     if (![self textRecoveryAvailable]) return;
     [self rememberDestination];
-    if (!self.pasteSettling) {
+    if (!mustQueue) {
         self.takeInputRevision = self.inputRevision;
         _shortcut.phase = JardFinishing;
         [self deliver:self.lastText mode:@"paste" warning:nil];

@@ -229,11 +229,16 @@ def validate_checkpoint(part, value):
 
 
 SCRIPT_GROUPS = [
-    ({"ar","ars","apc","arz","ary","acm","acq","aeb","afb","arq","apd","ayl","fa","ur","prs"}, r"[؀-ۿ]"),
-    ({"he","ydd"}, r"[֐-׿]"), ({"ja","zh-Hans","zh-Hant","yue"}, r"[぀-ヿ㐀-鿿]"),
-    ({"ko"}, r"[가-힯]"), ({"ru","uk","bg","be","mk"}, r"[Ѐ-ԯ]"),
-    ({"hi","mr","ne"}, r"[ऀ-ॿ]"), ({"th"}, r"[฀-๿]"), ({"en"}, r"[A-Za-z]"),
+    ({"ar", "fa", "ur"}, r"[؀-ۿ]"),
+    ({"he"}, r"[֐-׿]"), ({"ja", "zh-Hans", "zh-Hant", "yue"}, r"[぀-ヿ㐀-鿿]"),
+    ({"ko"}, r"[가-힯]"), ({"ru", "uk", "bg", "mk"}, r"[Ѐ-ԯ]"),
+    ({"hi", "mr"}, r"[ऀ-ॿ]"), ({"th"}, r"[฀-๿]"), ({"en"}, r"[A-Za-z]"),
 ]
+RELATED_LANGUAGES = (
+    {"zh-Hans", "zh-Hant", "yue"},
+    {"bs", "hr", "sr"},
+    {"id", "ms"},
+)
 
 
 def validate_language(fields, target):
@@ -247,10 +252,13 @@ def validate_language(fields, target):
                                  f"The JSON property names are English, but the text values must be {language}.")
 
 
-def validate_translation(fields, result, target):
+def validate_translation(fields, result, target, source=None):
     validate_language(result, target)
-    for source, translated in zip(fields, result, strict=True):
-        if len(source) >= 30 and source.casefold() == translated.casefold():
+    source = session_notes.canonical_language(source) if source else None
+    if source and (source == target or any(source in group and target in group for group in RELATED_LANGUAGES)):
+        return
+    for source_text, translated in zip(fields, result, strict=True):
+        if len(source_text) >= 30 and source_text.casefold() == translated.casefold():
             raise ValueError(f"Translate the entire passage into {LANGUAGES[target]} instead of copying it.")
 
 
@@ -398,7 +406,8 @@ class Insights:
                         LOG.exception("Could not persist the meeting summary.")
                         break
                     LOG.warning("Overview generation failed for %s (%s)", job[0], type(exc).__name__)
-                    reason = str(exc) if isinstance(exc, RuntimeError) else "Overview generation failed. Try again."
+                    reason = (str(exc) if isinstance(exc, (RuntimeError, local_qwen.RepeatingOutput))
+                              else "Overview generation failed. Try again.")
                     with self.store.connection() as db:
                         db.execute("BEGIN IMMEDIATE")
                         try:
@@ -700,19 +709,34 @@ class Insights:
                 return {"lead": lead, "markdown": "\n\n".join(line for _, line in sorted(entries))}
             if short:
                 return {"lead": value.get("lead", ""), "markdown": ""}
-            sections = []
-            for field, item in exchanges.items():
-                if value.get(field):
-                    sections.append(f"- {value[field].strip()} ⟦{item['start']:g}⟧")
+
+            seen = set()
+
+            def distinct(text):
+                sentences = []
+                for sentence in re.split(r"(?<=[.!?؟。！？])\s+", text.strip()):
+                    normalized = " ".join(re.findall(r"[^\W_]+", sentence.casefold()))
+                    if len(normalized) > 15 and normalized in seen:
+                        continue
+                    seen.add(normalized)
+                    sentences.append(sentence)
+                return " ".join(sentences)
+
+            lead = distinct(value.get("lead", ""))
+            marked = [f"- {value[field].strip()} ⟦{item['start']:g}⟧"
+                      for field, item in exchanges.items() if value.get(field)]
+            sections = {}
             for field in fields:
                 item = value.get(field) or {}
-                if item.get("heading"):
-                    sections.append("## " + item["heading"].strip())
-                if item.get("detail"):
-                    source = proofs[field].get(item.get("evidence"))
-                    detail = item["detail"].strip()
-                    sections.append(detail + (f" ⟦{source['start']:g}⟧" if source else ""))
-            return {"lead": value.get("lead", ""), "markdown": "\n\n".join(sections)}
+                detail = distinct(item.get("detail", ""))
+                if not detail:
+                    continue
+                heading = item.get("heading", "").strip()
+                section = sections.setdefault(heading.casefold(), [f"## {heading}"] if heading else [])
+                source = proofs[field].get(item.get("evidence"))
+                section.append(detail + (f" ⟦{source['start']:g}⟧" if source else ""))
+            markdown = "\n\n".join([*marked, *("\n\n".join(section) for section in sections.values())])
+            return {"lead": lead, "markdown": markdown}
 
         def check_note(value):
             rendered = render(value)
@@ -737,22 +761,10 @@ class Insights:
                 return
             bodies = [value[f]["detail"] for f in fields]
             validate_language(bodies + [value[f]["heading"] for f in fields], locale)
-            seen = []
-            sentences = set()
-            for body in [rendered["lead"], *bodies]:
-                for sentence in re.split(r"(?<=[.!?؟。！？])\s+", body.strip()):
-                    normalized = " ".join(re.findall(r"[^\W_]+", sentence.casefold()))
-                    if len(normalized) > 15 and normalized in sentences:
-                        raise ValueError("A sentence repeats verbatim. Give each supported point once.")
-                    sentences.add(normalized)
             for body in bodies:
                 words = re.findall(r"[^\W_]+", body.casefold())
                 if len("".join(words)) < 20 or body.rstrip()[-1:] in (",", "،", ":", "-", "(", "{"):
                     raise ValueError("Finish every section with a complete substantive sentence.")
-                grams = set(zip(words, words[1:]))
-                if grams and any(len(grams & prior) / len(grams | prior) > .65 for prior in seen):
-                    raise ValueError("Two sections repeat the same point. Cover a different supported subject.")
-                seen.append(grams)
             for field in fields:
                 item = value[field]
                 if base_language == locale and DECISION_CLAIM.search(item["detail"]):
@@ -761,8 +773,6 @@ class Insights:
                     if not ACCEPTANCE.search(exchange) and DECISION_CLAIM.search(exchange) is None:
                         raise ValueError("The selected exchange contains no explicit acceptance. "
                                          "Describe the proposal as tentative, or cite its actual confirmation.")
-            if len({clean(value[f]["heading"]).casefold() for f in fields}) != len(fields):
-                raise ValueError("Use a distinct concrete heading for each subject.")
 
         async def draft():
             evidence = {field: excerpts(group) for field, group in sources.items()}
@@ -1025,7 +1035,8 @@ class Insights:
         return chapters
 
     async def localize_metadata(self, original, language, *, topics_only=False):
-        source_language = LANGUAGES.get(original.get("language"), "the source language")
+        source_code = original.get("language")
+        source_language = LANGUAGES.get(session_notes.canonical_language(source_code), "the source language")
         words = f"Translate the provided writing from {source_language} into {language}. Use fluent {language} for all output. "
         locale = next(code for code, name in LANGUAGES.items() if name == language)
         version = {"topics": []}
@@ -1034,7 +1045,7 @@ class Insights:
             title = await self.model.structured(
                 words + "Translate only this session title. Keep it specific and short, one to four words, five at most.",
                 original["title"], obj(translatedTitle=STRING), 65,
-                validate=lambda v: validate_translation([original["title"]], [v["translatedTitle"]], locale),
+                validate=lambda v: validate_translation([original["title"]], [v["translatedTitle"]], locale, source_code),
                 on_partial=lambda v: note_stream.patch(title=v.get("translatedTitle", "")))
             version["title"] = await self.short_title(clean(title["translatedTitle"]), language)
             note_stream.patch(title=version["title"])
@@ -1046,7 +1057,7 @@ class Insights:
             schema = obj(**{k: obj(label=STRING, detail=STRING) for k in strings})
             def check_chapters(result):
                 validate_translation([strings[k][field] for k in strings for field in ("label", "detail")],
-                                     [result[k][field] for k in strings for field in ("label", "detail")], locale)
+                                     [result[k][field] for k in strings for field in ("label", "detail")], locale, source_code)
 
             result = await self.model.structured(words + "Keep each label short. Translate each complete description, preserving its specific details, conditions and outcome.",
                                                   strings, schema, 1000, validate=check_chapters,
@@ -1060,6 +1071,7 @@ class Insights:
         return version
 
     async def overview(self, key, target, base, expected, scope=None):
+        code = session_notes.canonical_language(target)
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             note_identity(db, key, expected)
@@ -1071,13 +1083,12 @@ class Insights:
                 if not row or not row[0]:
                     raise ValueError("A saved language version is required to regenerate one tab.")
                 saved = json.loads(row[0])
-            rows = None if scope == "timeline" and target != base else passages(db, key)
+            rows = None if scope == "timeline" and target != base and code in LANGUAGES else passages(db, key)
             if rows == []:
                 raise ValueError("No transcript passages available.")
             parent = db.execute("SELECT body FROM overviews WHERE id=? AND lang=?", (key, base)).fetchone()
         async with self.background_model():
-            code = target
-            if target == "und":
+            if code not in LANGUAGES:
                 sample = [rows[i] for i in sorted({int((len(rows)-1)*j/5) for j in range(6)})]
                 detected = await self.model.structured(
                     "Identify the predominant language in the recording excerpts. Select its code from the catalog.",

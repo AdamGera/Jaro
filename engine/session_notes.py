@@ -11,9 +11,18 @@ from writing_cache import memo_key
 SOURCE_FORMAT_REVISION = "timed-sentences-v2-weighted-language-v1"
 DOTTED_ABBREVIATION = re.compile(r"(?:^|\W)(?:[^\W\d_]\.){2,}$")
 LANGUAGES = json.loads(Path(__file__).with_name("overview_languages.json").read_text())
+LEGACY_LANGUAGES = {
+    **{code: "ar" for code in ("ars", "apc", "arz", "ary", "acm", "acq", "aeb", "afb", "arq", "apd", "ayl")},
+    "nn": "nb", "prs": "fa", "sq": "als", "zh": "zh-Hans", "fil": "tl",
+}
 CODES = {name.casefold(): code for code, name in LANGUAGES.items()}
 CODES.update({code.lower(): code for code in LANGUAGES})
-CODES.update(arabic="ar", chinese="zh-Hans", filipino="tl", norwegian="nb", albanian="als", tibetan="bo")
+CODES.update({code.lower(): target for code, target in LEGACY_LANGUAGES.items()})
+CODES.update({"standard arabic": "ar", "chinese": "zh-Hans", "filipino": "tl", "norwegian bokmål": "nb"})
+
+
+def canonical_language(code):
+    return LEGACY_LANGUAGES.get(code, code)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS notes (
@@ -207,6 +216,7 @@ def selection(db, key, lang=None, retry=False, *, regenerate=False, update_perso
     if not row:
         return None
     if lang is not None:
+        lang = canonical_language(lang)
         target = row["base"] if lang == "auto" else lang
         db.execute("UPDATE notes SET preference=? WHERE id=?", (lang, key))
         if db.execute("SELECT 1 FROM overviews WHERE id=?", (key,)).fetchone():
@@ -250,14 +260,23 @@ def selection(db, key, lang=None, retry=False, *, regenerate=False, update_perso
             (target, key, key, target),
         )
     row = db.execute("SELECT * FROM notes WHERE id=?", (key,)).fetchone()
-    target = row["base"] if row["preference"] == "auto" else row["preference"]
-    item = db.execute("SELECT status,error,scope,published_personal,queued_personal FROM overviews WHERE id=? AND lang=?", (key, target)).fetchone()
+    preference = canonical_language(row["preference"])
+    if preference != "auto" and preference not in LANGUAGES:
+        has_saved = db.execute("SELECT 1 FROM overviews WHERE id=? AND lang=? AND body IS NOT NULL",
+                               (key, preference)).fetchone()
+        if not has_saved:
+            preference = "auto"
+    base = canonical_language(row["base"])
+    # Auto always refers to the stored base job, including bases from older catalogs.
+    target = row["base"] if preference == "auto" else preference
+    item = db.execute("SELECT status,error,scope,published_personal,queued_personal,body FROM overviews WHERE id=? AND lang=?", (key, target)).fetchone()
+    display_lang = target if preference != row["preference"] and item and item["body"] else row["displayed"]
     display = db.execute(
-        "SELECT body,generation FROM overviews WHERE id=? AND lang=?", (key, row["displayed"])
+        "SELECT body,generation FROM overviews WHERE id=? AND lang=?", (key, display_lang)
     ).fetchone()
     return {
-        "preference": row["preference"],
-        "autoLanguage": row["base"],
+        "preference": preference,
+        "autoLanguage": base,
         "target": target,
         "status": item["status"] if item else "empty",
         "error": item["error"] if item else None,
@@ -314,7 +333,11 @@ def publish(db, key, target, version):
         version = saved
     context = progress["queued_personal"] if progress else ""
     fingerprint = progress["published_personal"] if scope == "timeline" else personal_notes.fingerprint(context)
-    actual = version["language"]
+    # Only language detection may redirect publication to a different storage key.
+    # A legacy job still owns its row even if the writer uses a newer language label.
+    actual = version["language"] if target == "und" else target
+    if version["language"] != actual:
+        version = {**version, "language": actual}
     if target == "und" and actual != target:
         db.execute("UPDATE notes SET base=? WHERE id=? AND base='und'", (actual, key))
         db.execute("DELETE FROM overviews WHERE id=? AND lang='und'", (key,))

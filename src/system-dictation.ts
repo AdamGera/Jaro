@@ -189,7 +189,10 @@ export function useSystemDictation(native: DesktopBridge | undefined) {
   const [status, setStatus] = useState<DictationStatus>()
   const [error, setError] = useState("")
   const [pending, setPending] = useState(false)
-  const [settingsVisible, setSettingsVisible] = useState(false)
+  const [visibleCount, setVisibleCount] = useState(0)
+  const setSettingsVisible = useCallback((visible: boolean) => {
+    setVisibleCount(count => Math.max(0, count + (visible ? 1 : -1)))
+  }, [])
 
   const acceptStatus = useCallback((next: DictationStatus) => {
     setStatus(previous => {
@@ -228,7 +231,7 @@ export function useSystemDictation(native: DesktopBridge | undefined) {
   }, [native, acceptStatus])
 
   const step = status?.onboarding
-  const polling = step === "access" || step === "practice" || step === "ready" || settingsVisible
+  const polling = step === "access" || step === "practice" || step === "ready" || visibleCount > 0
   useEffect(() => {
     if (!native) return
     let active = true

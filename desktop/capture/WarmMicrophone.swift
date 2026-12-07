@@ -91,6 +91,7 @@ private struct WarmInputStatus: Equatable {
     let phase: String
     let microphone: String
     let message: String
+    let bluetooth: Bool?
 }
 
 /// Own the mic while idle and keep a short in-memory window for capture handoffs.
@@ -440,17 +441,19 @@ private final class WarmMicrophone {
 
     private func publishInput(for route: DictationInputRoute) {
         let fallback = uid.map { $0 != device.uid } ?? (device != route.system)
-        publishAvailability(fallback ? "fallback" : "ready", microphone: device.name)
+        publishAvailability(fallback ? "fallback" : "ready", microphone: device.name, bluetooth: device.isBluetooth)
     }
 
-    private func publishAvailability(_ phase: String, microphone: String = "", message: String = "") {
-        let status = WarmInputStatus(phase: phase, microphone: microphone, message: message)
+    private func publishAvailability(_ phase: String, microphone: String = "", message: String = "", bluetooth: Bool? = nil) {
+        let status = WarmInputStatus(phase: phase, microphone: microphone, message: message, bluetooth: bluetooth)
         guard status != availability else { return }
         availability = status
         if phase == "unavailable" {
             locked { sharedMeeting?.sharedMeetingInput(.unavailable, generation: nil, unavailable: message) }
         }
-        emit(["event": "warmAvailability", "phase": phase, "microphone": microphone, "message": message])
+        var event: [String: Any] = ["event": "warmAvailability", "phase": phase, "microphone": microphone, "message": message]
+        event["bluetoothMicrophone"] = bluetooth
+        emit(event)
     }
 
     private func resetClock(for selected: InputDevice, allowActiveDevice: Bool = false) throws {

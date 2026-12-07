@@ -57,6 +57,11 @@ async function run() {
     let managedMeetings = false
     let meetingTrashed = false
     let meetingAutoArchived = false
+    const cohereLanguages = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]
+    const rumbleLanguages = "af sq ar eu bn bs yue ca ceb zh hr cs da nl en fil fi fr de el he hi hu is id it ja ko lv lt mk ms mt nb fa pl pt ro ru sr es sv th tr uk vi".split(" ")
+    const speechChanges = []
+    const speech = { model: "rumble", cohereAvailable: true, installed: [], pending: null, progress: 0, error: null,
+      supportedLanguages: { rumble: rumbleLanguages, "cohere-nano": cohereLanguages, cohere: cohereLanguages } }
     const autoArchiveNotice = "No speech was detected. The meeting moved to Trash."
     let trashMeetingRequests = 0
     let managedExport = { status: "ready", filename: "2026-09-17 0815 Fixture meeting.md", error: null }
@@ -70,6 +75,13 @@ async function run() {
     await page.route("**/*", async route => {
       const { pathname, protocol, searchParams } = new URL(route.request().url())
       if (protocol === "blob:") return route.continue()
+      if (pathname === "/api/settings/speech-model") {
+        if (route.request().method() === "PUT") {
+          speech.model = route.request().postDataJSON().model
+          speechChanges.push(speech.model)
+        }
+        return route.fulfill({ json: speech })
+      }
       // Dynamic chunks import the entry too. Keep its URL stable to boot React only once.
       if (/^\/assets\/index-[\w-]+\.js$/.test(pathname)) {
         const body = readFileSync(path.join(dist, pathname), "utf8")
@@ -783,8 +795,9 @@ async function run() {
     const settingsTab = name => page.getByRole("tablist", { name: "Settings", exact: true }).getByRole("tab", { name, exact: true })
     const heading = name => page.getByRole("heading", { name, exact: true })
     const openDictationSettings = async () => {
-      await button("Open dictation settings").click()
+      await button("Settings").click()
       await heading("Settings").waitFor()
+      await settingsTab("Dictation").click()
       assert.equal(await settingsTab("Dictation").getAttribute("aria-selected"), "true")
     }
     const descriptionOf = control => control.evaluate(node => {
@@ -1034,7 +1047,8 @@ async function run() {
       window.dispatchEvent(new CustomEvent("native-sdk:jard-window-navigation", { detail }))
     }, { id, pane })
     await navigateWorkspace("cli-history", "history")
-    await heading("Saved dictations").waitFor()
+    await heading("Dictation").waitFor()
+    await page.getByRole("tablist", { name: "Dictation", exact: true }).getByRole("tab", { name: "History", selected: true }).waitFor()
     await navigateWorkspace("cli-output", "output")
     assert.equal(await settingsTab("Dictation").getAttribute("aria-selected"), "true")
     await page.getByRole("region", { name: "Every dictation", exact: true }).getByText("Compact whitespace").waitFor()
@@ -1079,6 +1093,46 @@ async function run() {
     await publishUpdate({ phase: "current", currentVersion: "0.0.6", channel: "stable", channels: ["stable"] })
     await sidebarUpdate.getByText("Jaro is up to date.", { exact: true }).waitFor()
     await updates.getByText("Jaro is up to date.", { exact: true }).waitFor()
+    const backend = page.getByRole("region", { name: "Transcription backend" })
+    const modelSelector = backend.getByRole("combobox", { name: "Transcription model" })
+    await backend.getByText("Used for dictation and meetings.", { exact: true }).waitFor()
+    assert.equal(await modelSelector.evaluate(node => node.tagName), "SELECT")
+    assert.equal(await modelSelector.inputValue(), "rumble")
+    assert.deepEqual(await modelSelector.locator("option").allTextContents(), [
+      "Rumble2 Flash", "Cohere Transcribe 2 Nano", "Cohere Transcribe 2",
+    ])
+    for (const [value, model] of [["rumble", "Rumble2 Flash"],
+      ["cohere-nano", "Cohere Transcribe 2 Nano"], ["cohere", "Cohere Transcribe 2"]]) {
+      if (value !== "rumble") await modelSelector.selectOption(value)
+      const name = `Supported languages for ${model}`
+      const languageButton = backend.getByRole("button", { name, exact: true })
+      await languageButton.focus()
+      assert.equal(await backend.getByRole("button", { name: /^Supported languages for / }).count(), 1)
+      const changesBeforeOpening = speechChanges.length
+      await page.keyboard.press("Enter")
+      const menu = page.getByRole("dialog", { name, exact: true })
+      await menu.getByText(value === "rumble" ? "Hebrew" : "Mandarin Chinese", { exact: true }).waitFor()
+      assert.equal(await menu.getByRole("listitem").count(), value === "rumble" ? 46 : 14)
+      await page.keyboard.press("Escape")
+      await menu.waitFor({ state: "hidden" })
+      assert.equal(await languageButton.evaluate(node => node === document.activeElement), true)
+      assert.equal(speechChanges.length, changesBeforeOpening)
+      assert.equal(await modelSelector.inputValue(), value)
+    }
+    await modelSelector.selectOption("rumble")
+    const viewport = page.viewportSize()
+    await page.setViewportSize({ width: 430, height: 720 })
+    const rumbleSupport = "Supported languages for Rumble2 Flash"
+    await backend.getByRole("button", { name: rumbleSupport, exact: true }).click()
+    const narrowMenu = page.getByRole("dialog", { name: rumbleSupport, exact: true })
+    await narrowMenu.getByText("Hebrew", { exact: true }).waitFor()
+    const menuBounds = await narrowMenu.boundingBox()
+    assert(menuBounds.x >= 0 && menuBounds.x + menuBounds.width <= 430)
+    assert(await narrowMenu.evaluate(node => node.scrollHeight > node.clientHeight))
+    assert.deepEqual(speechChanges, ["cohere-nano", "cohere", "rumble"])
+    await page.keyboard.press("Escape")
+    await narrowMenu.waitFor({ state: "hidden" })
+    await page.setViewportSize(viewport)
     const whatsNew = settingsTab("What's new")
     await whatsNew.click()
     const highlights = page.getByRole("region", { name: "Installed version 0.0.6" })
@@ -1501,7 +1555,7 @@ async function run() {
     assert.equal(await firstReminder.isChecked(), true)
     await firstReminder.uncheck()
     await page.waitForFunction(() => window.meetingsFixture.calendar.reminders === false)
-    await button("Open Meeting Settings").click()
+    await page.getByRole("tablist", { name: "Meetings", exact: true }).getByRole("tab", { name: "Settings", exact: true }).click()
     const settingsReminder = page.getByRole("region", { name: "Calendar", exact: true })
       .getByRole("switch", { name: "Remind me before meetings" })
     await settingsReminder.waitFor()
@@ -1519,6 +1573,7 @@ async function run() {
     })
     const calendarClock = page.locator(".meeting-calendar-event small")
     await calendarClock.filter({ hasText: /2:05\s*PM/ }).waitFor()
+    await button("Settings").click()
     await page.getByRole("tab", { name: "General", exact: true }).click()
     await page.getByRole("combobox", { name: "Interface language" }).selectOption("fr")
     const translatedInterface = page.getByRole("combobox", { name: "Langue de l'interface" })
@@ -1694,10 +1749,9 @@ async function run() {
     await button("Dictation").click()
     await heading("Dictation").waitFor()
     const dictationHeadingX = (await heading("Dictation").boundingBox()).x
-    const savedDictations = heading("Saved dictations")
-    await savedDictations.waitFor()
-    const savedDictationsX = (await savedDictations.boundingBox()).x
-    assert.equal(await page.getByRole("tablist", { name: "Dictation tabs" }).count(), 0)
+    const historyRegion = page.getByRole("region", { name: "Dictation history" })
+    await historyRegion.waitFor()
+    const historyRegionX = (await historyRegion.boundingBox()).x
     assert.equal(await page.getByText("Recording controls", { exact: true }).count(), 0)
     await openDictationSettings()
     await heading("Settings").focus()
@@ -1904,7 +1958,7 @@ async function run() {
     assert.equal(await microphone.inputValue(), "desk")
     assert.equal(await microphone.getByText("System default · Old default", { exact: true }).count(), 0)
     await microphone.selectOption("")
-    await button("Back").click()
+    await button("Dictation").click()
     const hiddenReads = await page.evaluate(() => window.fixtureInputReads)
     await page.evaluate(inputChanged)
     assert.equal(await page.evaluate(() => window.fixtureInputReads), hiddenReads)
@@ -1916,7 +1970,7 @@ async function run() {
       window.dispatchEvent(new CustomEvent("native-sdk:jard-input-devices"))
     })
     await page.getByText("The built-in microphone is off while the lid is closed. Open the lid or connect a microphone.").waitFor()
-    assert.equal(await microphone.locator('option[value="built-in"]').isDisabled(), true)
+    assert.equal(await microphone.locator('option[value="built-in"]').evaluate(option => option.disabled), true)
     await page.evaluate(() => {
       window.fixtureInputDevices = { microphone: "Built-in microphone",
         inputs: [{ id: "built-in", name: "Built-in microphone" }] }
@@ -2203,9 +2257,9 @@ async function run() {
     await page.getByText("Updated saved preferences fixture.", { exact: true }).waitFor()
     assert.equal(await page.getByText("Older preferences fixture.", { exact: true }).count(), 0)
     await page.evaluate(() => { window.dictationFixture.preferencesWarning = "" })
-    await button("Back").click()
+    await button("Dictation").click()
     assert.equal((await heading("Dictation").boundingBox()).x, dictationHeadingX)
-    assert.equal((await savedDictations.boundingBox()).x, savedDictationsX)
+    assert.equal((await historyRegion.boundingBox()).x, historyRegionX)
     assert.equal(await whileDictating.isVisible(), false)
     await openDictationSettings()
     await page.keyboard.press("Meta+k")
@@ -2214,12 +2268,12 @@ async function run() {
     await focusedSetting("Recording indicator")
     assert.equal(await settingsTab("Dictation").getAttribute("aria-selected"), "true")
     await recordingControls.getByRole("combobox", { name: "Recording indicator" }).waitFor()
-    await button("Back").click()
+    await button("Dictation").click()
     const statsStrip = page.getByLabel("History stats", { exact: true })
     assert.equal(await statsStrip.count(), 0)
     await openDictationSettings()
     await page.getByRole("switch", { name: "Show History stats" }).check()
-    await button("Back").click()
+    await button("Dictation").click()
     await statsStrip.getByText("123", { exact: true }).waitFor()
     const list = page.getByRole("list", { name: "Dictations" })
     const detail = page.getByRole("article", { name: "Selected dictation" })
@@ -3384,7 +3438,8 @@ async function run() {
       id: "cli-snapshot", pane: "history",
     })))
     await page.reload()
-    await heading("Saved dictations").waitFor()
+    await heading("Dictation").waitFor()
+    await page.getByRole("tablist", { name: "Dictation", exact: true }).getByRole("tab", { name: "History", selected: true }).waitFor()
     await navigateWorkspace("cli-return", "home")
     await editor.getByText("Recovered fixture draft", { exact: true }).waitFor()
     assert.equal(new URL(page.url()).searchParams.get("tab"), "notes")
@@ -3405,7 +3460,7 @@ async function run() {
     await frenchMode.getByRole("button", { name: new RegExp(french["Double-tap only"]) }).waitFor()
     await frenchMode.getByText(french.Recording, { exact: true }).waitFor()
     await frenchMode.getByRole("button", { name: french.Done }).click()
-    await button(french.Back).click()
+    await navigateWorkspace("cli-return-french", "home")
     await page.getByText("Recovered fixture draft", { exact: true }).waitFor()
     await page.evaluate(() => sessionStorage.removeItem("fixtureOnboarded"))
     await page.reload()
@@ -3438,7 +3493,7 @@ async function run() {
     assert.equal(await settingsTab("General").getAttribute("aria-selected"), "true")
     await publishUpdate({ phase: "current", manualCheck: true })
     await updates.getByText("Jaro is up to date.", { exact: true }).waitFor()
-    await button("Back").click()
+    await navigateWorkspace("cli-return-after-update", "home")
     await publishUpdate({ phase: "checking", manualCheck: false, message: "" })
     const automaticCheck = sidebarAction("Look for new versions")
     await automaticCheck.waitFor()
@@ -3463,7 +3518,7 @@ async function run() {
     holdSessionRestore = undefined
     finishRestore()
     await updates.getByText("Could not verify the update feed.").waitFor()
-    await button("Back").click()
+    await button("Home").click()
     await page.reload()
     await sidebarUpdate.getByText("Could not verify the update feed.").waitFor()
     assert.equal(await heading("Settings").isVisible(), false)

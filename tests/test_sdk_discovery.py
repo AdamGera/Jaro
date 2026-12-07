@@ -219,7 +219,10 @@ class SDKStreamTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.json()["events"][-1]["code"], "lease-expired")
             self.assertFalse(stream.audio)
             await asyncio.wait_for(asyncio.gather(*state.jobs), 2)
-            self.assertFalse(state.jobs)
+            # A finished task can still have its registry cleanup waiting on the loop.
+            async with asyncio.timeout(2):
+                while state.jobs:
+                    await asyncio.sleep(0)
             await self.open()
 
     async def test_cancel_returns_to_finishing_client_and_fences_late_inference(self):

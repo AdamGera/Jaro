@@ -226,7 +226,6 @@ class MacBridge:
         self.control_dir = None
         self.control_path = None
         self.control_pending = {}
-        self._speech_endpoint_cache = None
         self._speech_http = None
         self.sdk_capture = SDKCapture(self.helpers / "jard-capture", self.transcribe_sdk_take, self.release_sdk_capture)
 
@@ -768,6 +767,8 @@ class MacBridge:
                     phase, microphone, message = (event.get(key) for key in ("phase", "microphone", "message"))
                     if phase in ("ready", "fallback", "unavailable") and isinstance(microphone, str) and isinstance(message, str):
                         worker.availability = {"phase": phase, "microphone": microphone[:240], "message": message[:600]}
+                        if type(event.get("bluetoothMicrophone")) is bool:
+                            worker.availability["bluetoothMicrophone"] = event["bluetoothMicrophone"]
                         if phase == "unavailable":
                             worker.input_ready.clear()
                         else:
@@ -1335,31 +1336,25 @@ class MacBridge:
             self._speech_http = httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(30, connect=3))
         return self._speech_http
 
-    async def _rust_speech_client(self):
+    async def _rust_speech_client(self, languages=()):
         from rust_speech import RustSpeechClient
 
-        speech_http = self._speech_http_client()
-        client = RustSpeechClient.from_env(http=speech_http)
-        if client is not None:
-            return client
-        if self._speech_endpoint_cache is None:
-            try:
-                endpoint = await self.api("GET", "native/speech-endpoint")
-            except httpx.HTTPError:
-                return None
-            url = (endpoint or {}).get("url")
-            if not isinstance(url, str) or not url.strip():
-                return None
-            token = endpoint.get("token")
-            self._speech_endpoint_cache = (url.strip(), token if isinstance(token, str) and token else None)
-        url, token = self._speech_endpoint_cache
-        return RustSpeechClient(url, token, http=speech_http)
+        try:
+            endpoint = await self.api("GET", "native/speech-endpoint", params={"language": languages})
+        except httpx.HTTPError:
+            return None
+        url = (endpoint or {}).get("url")
+        if not isinstance(url, str) or not url.strip():
+            return None
+        token = endpoint.get("token")
+        return RustSpeechClient(url.strip(), token if isinstance(token, str) and token else None,
+                                http=self._speech_http_client())
 
     async def _rust_live_preview(self, take, path, capture, metadata):
-        client = await self._rust_speech_client()
+        languages = tuple(take.settings.get("language") or ())
+        client = await self._rust_speech_client(languages)
         if client is None:
             return False
-        languages = tuple(take.settings.get("language") or ())
         while not take.started and not take.finished:
             await asyncio.sleep(0.05)
         if take.finished or not capture.get("live"):
@@ -1373,7 +1368,6 @@ class MacBridge:
                 screen_speech=True,
             )
         except httpx.HTTPError:
-            self._speech_endpoint_cache = None
             return False
 
         async def consume_events():
@@ -1523,6 +1517,7 @@ class MacBridge:
                         **({"microphoneAvailable": event["microphoneAvailable"]}
                            if meeting and type(event.get("microphoneAvailable")) is bool else {}),
                         **({"openedAt": event["openedAt"]} if capture_id and "openedAt" in event else {}),
+                        **({"bluetoothMicrophone": True} if capture_id and event.get("bluetoothMicrophone") is True else {}),
                         **({"usingDefaultMicrophone": True} if capture_id and event.get("usingDefaultMicrophone") is True else {}),
                     )
                     if combined_session and type(event.get("microphoneAvailable")) is bool:

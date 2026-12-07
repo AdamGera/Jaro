@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import platform
 import re
@@ -11,7 +12,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, suppress
 from collections import Counter, OrderedDict
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from pydantic_core import from_json
 import writing_cache
 from rumble_model import MODEL_DIR
 
+LOG = logging.getLogger("uvicorn.error")
 ROOT = MODEL_DIR.expanduser() / "qwen"
 BUILD = "b12521"
 SERVER_OVERRIDE = os.environ.get("JARD_LLAMA_SERVER")
@@ -46,6 +48,7 @@ RUNTIME_REVISION = PORTABLE_BIN_SHA.get(sys.platform, BIN_SHA)
 
 # Keep these options in both the request and the durable cache identity.
 REQUEST = {"temperature": 0.15, "seed": 42, "cache_prompt": True, "id_slot": 0,
+           "dry_multiplier": 0.8, "dry_allowed_length": 4, "dry_penalty_last_n": 128,
            "chat_template_kwargs": {"enable_thinking": False}}
 BASE_CONTEXT = 8192
 MAX_CONTEXT = 262144  # Native context of the pinned Qwen3.5-2B weights.
@@ -87,6 +90,52 @@ def check_structure(value, schema):
         raise ValueError("Use integer source identifiers.")
     if "enum" in schema and value not in schema["enum"]:
         raise ValueError("Choose a value from the supplied catalog.")
+
+
+class RepeatingOutput(ValueError):
+    def __init__(self):
+        super().__init__("The local writer kept repeating text. Try again.")
+
+
+def _has_repetition(text):
+    norm = " ".join(text.casefold().split())
+    n = len(norm)
+    if n < 16:
+        return False
+    seen = {}
+    for i in range(n - 3):
+        gram = norm[i:i + 4]
+        prev = seen.get(gram)
+        if prev is not None:
+            period = i - prev
+            if period < 4:
+                continue
+            need = int(period * (2.7 if period >= 10 else 3.6))
+            if prev + need <= n:
+                j = i + 4
+                while j < n and norm[j] == norm[j - period]:
+                    j += 1
+                if j - prev >= need and sum(c.isalpha() for c in norm[prev:i]) >= 2:
+                    return True
+        seen[gram] = i
+    return False
+
+
+def check_repetition(value, schema):
+    # Inspect free text fields, including unfinished strings, without matching repeated JSON syntax
+    # or punishing verbatim evidence that the grammar requires the model to copy.
+    if "enum" in schema:
+        return
+    if isinstance(value, str) and schema["type"] == "string":
+        if _has_repetition(value):
+            raise RepeatingOutput()
+    elif isinstance(value, dict):
+        for field, child in schema.get("properties", {}).items():
+            if field in value:
+                check_repetition(value[field], child)
+    elif isinstance(value, list) and "items" in schema:
+        for item in value:
+            check_repetition(item, schema["items"])
 
 
 def download(url, path, digest):
@@ -301,6 +350,7 @@ class LocalQwen:
         key = writing_cache.memo_key("structured-v2", [MODEL_SHA, RUNTIME_REVISION, RUNTIME, REQUEST, sampling, messages, schema, budgets])
         def check(value):
             check_structure(value, schema)
+            check_repetition(value, schema)
             if validate:
                 validate(value)
 
@@ -314,25 +364,47 @@ class LocalQwen:
                 if on_partial is not None:
                     on_partial(saved)
                 return saved
+        repeating = False
         for attempt, budget in enumerate(budgets):
             output = ""
             next_preview = 0.0
+            checked_at = 0
             previous = None
+            attempt_sampling = sampling
+            if repeating:
+                budget = limit
+                base = sampling or {}
+                attempt_sampling = {
+                    **base,
+                    "dry_multiplier": max(base.get("dry_multiplier", REQUEST["dry_multiplier"]), 1.2),
+                    "seed": base.get("seed", REQUEST["seed"]) + attempt,
+                }
             try:
                 if full_context:
                     await self.fit_prompt(messages, budget)
-                async for piece in self.generate(messages, schema=schema, limit=budget, **({"sampling": sampling} if sampling else {})):
-                    output += piece
-                    if on_partial is None or time.monotonic() < next_preview:
-                        continue
-                    try:
-                        partial = from_json(output, allow_partial="trailing-strings")
-                    except ValueError:
-                        continue
-                    if isinstance(partial, dict) and partial and partial != previous:
-                        on_partial(partial)
-                        previous = partial
-                        next_preview = time.monotonic() + 0.06
+                async with aclosing(self.generate(
+                    messages, schema=schema, limit=budget,
+                    **({"sampling": attempt_sampling} if attempt_sampling else {}),
+                )) as pieces:
+                    async for piece in pieces:
+                        output += piece
+                        now = time.monotonic()
+                        due_preview = on_partial is not None and now >= next_preview
+                        if not due_preview and len(output) - checked_at < 8:
+                            continue
+                        try:
+                            partial = from_json(output, allow_partial="trailing-strings")
+                        except ValueError:
+                            continue
+                        checked_at = len(output)
+                        if partial != previous:
+                            check_repetition(partial, schema)
+                            if due_preview and isinstance(partial, dict) and partial:
+                                on_partial(partial)
+                                next_preview = now + 0.06
+                                previous = partial
+                            elif on_partial is None:
+                                previous = partial
                 value = json.loads(output)
                 check(value)
             except httpx.TransportError as error:
@@ -352,10 +424,19 @@ class LocalQwen:
             except ValueError as error:
                 if on_partial is not None:
                     on_partial({})
+                repeated = isinstance(error, RepeatingOutput)
                 if attempt:
+                    if repeated:
+                        raise RepeatingOutput() from error
                     raise ValueError("The local model returned an incomplete or invalid result.") from error
-                correction = (str(error) if not isinstance(error, json.JSONDecodeError)
-                              else "Return the complete JSON object.")
+                repeating = repeated
+                if repeated:
+                    LOG.info("Retrying a local writing request after detecting repeated text.")
+                    correction = "Stop repeating phrases. State each supported point once and finish the required JSON."
+                elif isinstance(error, json.JSONDecodeError):
+                    correction = "Return the complete JSON object."
+                else:
+                    correction = str(error)
                 messages[-1] = {"role": "user", "content": task + "\nCorrection for this attempt: " + correction}
                 continue
             writing_cache.remember(key, value)

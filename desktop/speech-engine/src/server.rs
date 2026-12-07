@@ -580,6 +580,7 @@ async fn transcribe_offline(
                 "inferenceMs": res.inference_ms,
                 "durationMs": res.duration_ms,
                 "source": res.source,
+                "words": res.words,
                 "lnPostFrames": res.ln_post_frames,
                 "lnPostDim": res.ln_post_dim,
             });

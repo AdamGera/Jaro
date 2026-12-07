@@ -961,6 +961,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             var started: [String: Any] = ["event": "started", "mode": mode.rawValue, "microphone": input.name,
                                          "openedAt": now, "usingDefaultMicrophone": usingDefaultFallback]
+            if detailedMeter { started["bluetoothMicrophone"] = input.isBluetooth }
             if reconnectsSources { started["microphoneAvailable"] = input.id != 0 }
             if microphonePermissionDenied { started["microphonePermissionDenied"] = true }
             return started

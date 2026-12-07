@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 import httpx
 
@@ -165,39 +165,103 @@ class RustSpeechTests(unittest.TestCase):
         self.assertEqual(resp.headers.get("cache-control"), "no-store")
         self.assertEqual(resp.json(), {"url": "http://127.0.0.1:54321", "token": "tok123"})
 
+        headers = {"X-Jard-Token": "a" * 64}
+        for model in ("cohere-nano", "cohere"):
+            with self.subTest(model=model):
+                app.state.speech_model = model
+                self.assertEqual(client.get("/api/native/speech-endpoint", params={"language": "en"}, headers=headers).json(),
+                                 {"url": None, "token": None})
+                for hints in (["he"], ["en", "he"]):
+                    self.assertEqual(client.get("/api/native/speech-endpoint", params={"language": hints}, headers=headers).json(),
+                                     resp.json())
+
         # Inactive Rust speech -> nulls
         app.state.rust_speech = None
         resp2 = client.get("/api/native/speech-endpoint", headers={"X-Jard-Token": "a" * 64})
         self.assertEqual(resp2.status_code, 200)
         self.assertEqual(resp2.json(), {"url": None, "token": None})
 
-    def test_mac_bridge_discovers_and_caches_bundled_speech_endpoint(self):
+    def test_mac_bridge_checks_model_for_each_dictation_preview(self):
         import desktop.mac_bridge as mac_bridge
 
         async def run():
             with TemporaryDirectory() as temp:
                 engine_http = httpx.AsyncClient(headers={"X-Jard-Token": "engine-secret"})
                 bridge = mac_bridge.MacBridge(Path(temp), engine_http)
-                api_mock = AsyncMock(return_value={"url": "http://127.0.0.1:55555", "token": "secret-tok"})
+                api_mock = AsyncMock(side_effect=[
+                    {"url": "http://127.0.0.1:55555", "token": "secret-tok"},
+                    {"url": None, "token": None},
+                ])
                 try:
                     with patch.dict("os.environ", {"JARD_SPEECH_URL": ""}, clear=False), patch.object(
                         bridge, "api", api_mock
                     ):
-                        client1 = await bridge._rust_speech_client()
-                        client2 = await bridge._rust_speech_client()
+                        client1 = await bridge._rust_speech_client(("he",))
+                        client2 = await bridge._rust_speech_client(("en",))
                         self.assertIsNotNone(client1)
-                        self.assertIsNotNone(client2)
+                        self.assertIsNone(client2)
                         self.assertEqual(client1.base_url, "http://127.0.0.1:55555")
                         self.assertEqual(client1.token, "secret-tok")
                         # Separate HTTP client ensures engine X-Jard-Token is never leaked to speech URLs.
                         self.assertIsNot(client1.http, engine_http)
                         self.assertNotIn("x-jard-token", {k.lower() for k in client1.http.headers})
-                        # Second call reuses cache without hitting the engine again.
-                        api_mock.assert_awaited_once_with("GET", "native/speech-endpoint")
+                        self.assertEqual(api_mock.await_args_list, [
+                            call("GET", "native/speech-endpoint", params={"language": ("he",)}),
+                            call("GET", "native/speech-endpoint", params={"language": ("en",)}),
+                        ])
                 finally:
                     if bridge._speech_http is not None:
                         await bridge._speech_http.aclose()
                     await engine_http.aclose()
+
+        asyncio.run(run())
+
+    def test_cohere_uses_native_word_timing_on_the_meeting_timeline(self):
+        async def run():
+            state = SimpleNamespace(inference=server.SpeechInference())
+            client = SimpleNamespace(transcribe_pcm_aligned=AsyncMock(return_value={
+                "text": "Oh, hello world.", "language": None, "ln_post": None,
+                "words": [{"text": "hello", "startMs": 300, "endMs": 600},
+                          {"text": "world.", "startMs": 600, "endMs": 1000}],
+            }))
+            pcm = struct.pack("<f", 0.1) * 16_000
+            with patch("server.selected_cohere_speech", new=AsyncMock(return_value=client)), \
+                    patch("server.ensure_cpu_aligner") as rumble_aligner:
+                result = await server.decode_pcm(state, pcm, ("en",), offset=32_000,
+                                                 live=True, timed_output=True, screen_nonspeech=True)
+            rumble_aligner.assert_not_called()
+            client.transcribe_pcm_aligned.assert_awaited_once_with(
+                pcm, languages=("en",), vocabulary=(), screen_speech=True, include_ln_post=True,
+            )
+            self.assertEqual(result["language"], "English")
+            self.assertEqual(result["words"], [
+                {"text": "Oh,", "separator": " ", "start": None, "end": None, "blockStart": 2.0},
+                {"text": "hello", "separator": " ", "start": 2.3, "end": 2.6},
+                {"text": "world.", "separator": "", "start": 2.6, "end": 3.0},
+            ])
+
+        asyncio.run(run())
+
+    def test_cohere_request_failure_falls_back_and_updates_live_speakers_once(self):
+        async def run():
+            cohere = SimpleNamespace(transcribe_pcm_aligned=AsyncMock(side_effect=httpx.ReadError("helper exited")))
+            rumble = SimpleNamespace(transcribe_pcm_aligned=AsyncMock(return_value={
+                "text": "Recovered", "language": "English", "ln_post": None,
+            }))
+            received = []
+            speakers = SimpleNamespace(
+                push=lambda _pcm, offset: received.append(offset),
+                label=lambda *args, **kwargs: ([], []),
+            )
+            state = SimpleNamespace(inference=server.SpeechInference(), rust_speech=rumble, rust_speech_checked=True)
+            pcm = struct.pack("<f", 0.1) * 16_000
+            with patch("server.selected_cohere_speech", new=AsyncMock(return_value=cohere)), \
+                    patch("server.ensure_cpu_aligner", return_value=None), self.assertLogs("uvicorn.error", "WARNING"):
+                result = await server.decode_pcm(state, pcm, ("en",), speakers=speakers, offset=32_000,
+                                                 live=True, vocabulary=("Jaro",))
+            self.assertEqual(result["text"], "Recovered")
+            self.assertEqual(received, [32_000])
+            self.assertEqual(rumble.transcribe_pcm_aligned.await_args.kwargs["vocabulary"], ("Jaro",))
 
         asyncio.run(run())
 

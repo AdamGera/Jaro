@@ -9,6 +9,7 @@ import { DesktopMeetingControls, PortableMeetingSettings } from "@/components/de
 import type { PortableMeetingControls } from "@/components/meetings-workspace"
 import { DesktopUpdateControl, DesktopUpdateFeedback, DesktopUpdateSettings } from "@/components/desktop-update"
 import { DesktopApplicationSettings } from "@/components/desktop-application-settings"
+import { SpeechBackendSettings } from "@/components/speech-backend-settings"
 import { portableLogin, PortableApplicationSettings } from "@/components/launch-at-login"
 import { portableAgentSetup, type RecordingPromptTarget } from "@/agent-cli"
 import { AgentSetupSettings } from "@/components/agent-setup-settings"
@@ -1177,18 +1178,24 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
       onShowLiveMeeting={showLiveTranscript}
       meetingOptions={native ? { languages: selectedLanguages.map(language => language.code), elapsed, busy: updateBusy || status !== "ready" } : undefined}
       portableMeeting={meetingControls}
+      annotateOptions={native ? {
+        languages: selectedLanguages.map(language => language.code),
+        controls: systemDictation,
+        allowConcurrentCapture: phase === "recording" && !!liveMeeting?.shared && !meetingStopPending && !choosingFile && !dictating,
+      } : undefined}
       onImportMeeting={native || portableDesktop ? file => chooseAudio({ importMeeting: true, file }) : undefined}
       callBar={meetingControls ? {
         calls, languages: selectedLanguages.map(language => language.code), viewing: meetingTake,
         canView: desktopReady && !screenBusy, onView: call => void startRecording(true, call),
       } : undefined}
-      dictation={native ? ((onSettings, id) => <SystemDictationWorkspace key={id} onSettings={onSettings}
+      dictation={native ? (({ navigationId, ...props }) => <SystemDictationWorkspace key={navigationId} {...props}
         controls={systemDictation} native={native} />) :
-        hasPortableDictation ? ((onSettings, id) => <PortableDictationWorkspace key={id} onSettings={onSettings} />) : undefined}
+        hasPortableDictation ? (({ navigationId, ...props }) => <PortableDictationWorkspace key={navigationId} {...props} />) : undefined}
       settings={native ? {
         general: <div className="dictation-preferences">
           <DesktopUpdateSettings controls={desktopUpdate} busy={updateBusy} />
           <DesktopApplicationSettings native={native} />
+          <SpeechBackendSettings />
           <RecordingAccessSettings native={native} access={recordingAccess} refusedSource={refusedSource} />
           <AgentSetupSettings native={native} />
         </div>,
@@ -1198,10 +1205,11 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         annotate: <DesktopAnnotationControls native={native} languages={selectedLanguages.map(language => language.code)}
           controls={systemDictation} busy={updateBusy}
           allowConcurrentCapture={phase === "recording" && !!liveMeeting?.shared && !meetingStopPending && !choosingFile && !dictating} />,
-      } : portableUpdates || portableLogin || hasPortableAudio || hasDesktopAnnotationSettings || hasPortableDictation || portableAgentSetup ? {
+      } : portableDesktop || portableUpdates || portableLogin || hasPortableAudio || hasDesktopAnnotationSettings || hasPortableDictation || portableAgentSetup ? {
         general: <div className="dictation-preferences">
           {portableUpdates && <DesktopUpdateSettings controls={desktopUpdate} busy={updateBusy} />}
           {portableLogin && <PortableApplicationSettings />}
+          <SpeechBackendSettings />
           {modelSetup?.additional && <PortableModelSetup setup={modelSetup} onStarted={() => setModelStatusRequest(value => value + 1)} />}
           {portableAgentSetup && <AgentSetupSettings />}
         </div>,
@@ -1209,7 +1217,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
           disabled={updateBusy} languages={languageOptions} outputRequest={outputRequest} /> : undefined,
         meetings: meetingControls ? <PortableMeetingSettings controls={meetingControls} calls={calls} /> : undefined,
         annotate: hasDesktopAnnotationSettings ? <DesktopAnnotationSettings busy={updateBusy} /> : undefined,
-      } : undefined}
+      } : { general: <div className="dictation-preferences"><SpeechBackendSettings /></div> }}
       busy={navigationBusy || restoring} importing={choosingFile} currentId={current?.id}
       onSaveNotesBeforeArchive={() => liveNotesFlush.current?.() ?? Promise.resolve(true)}
       onHome={newSession} onSelect={openSaved} onDelete={id => {

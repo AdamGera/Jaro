@@ -30,6 +30,25 @@ def word_records(text, words, start, duration):
     return records
 
 
+def native_word_spans(text, rows):
+    """Convert native word times to character offsets, retaining any untimed text."""
+    words = []
+    cursor = 0
+    for row in rows:
+        token = row["text"].strip()
+        start, end = row["startMs"], row["endMs"]
+        if not token or not 0 <= start <= end:
+            continue
+        left = text.find(token, cursor)
+        if left < 0:
+            continue
+        words.extend((match.start(), None) for match in WORDS.finditer(text, cursor, left))
+        words.append((left, (start / 1000, end / 1000)))
+        cursor = left + len(token)
+    words.extend((match.start(), None) for match in WORDS.finditer(text, cursor))
+    return words
+
+
 def ctc_path(scores, labels, blank):
     """Return the CTC state selected for each frame, or None if no path fits."""
     expanded = np.full(2 * len(labels) + 1, blank)

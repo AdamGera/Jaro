@@ -164,6 +164,9 @@ class SessionStore:
                 CREATE TABLE IF NOT EXISTS meeting_audio_retention (
                     id INTEGER PRIMARY KEY CHECK (id=1), days INTEGER NOT NULL CHECK (days IN (1,7,30))
                 );
+                CREATE TABLE IF NOT EXISTS speech_model_preference (
+                    id INTEGER PRIMARY KEY CHECK (id=1), model TEXT NOT NULL
+                );
             """)
             db.executescript(session_notes.SCHEMA)
             db.executescript(session_images.SCHEMA)

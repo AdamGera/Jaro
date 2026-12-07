@@ -1,7 +1,7 @@
 import { useInterfaceLanguage } from "@/interface-language"
 import { MicrophoneLevel } from "./microphone-level"
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
-import { Activity, ArrowLeft, ArrowRight, Bluetooth, BookOpen, Check, ChevronLeft, ChevronRight, CircleAlert, Clipboard, Clock, Copy, FileText, Keyboard, Languages, LockKeyhole, Mic, Play, Search, Settings, ShieldCheck, SlidersHorizontal, Sparkles, Square, Trash2, Type, Volume2, Zap } from "lucide-react"
+import { Activity, ArrowLeft, ArrowRight, Bluetooth, BookOpen, Check, ChevronLeft, ChevronRight, CircleAlert, Clipboard, Clock, Copy, FileText, Keyboard, Languages, LockKeyhole, Mic, Play, Search, ShieldCheck, SlidersHorizontal, Sparkles, Square, Trash2, Type, Volume2, Zap } from "lucide-react"
 import { AlertDialog, Dialog } from "radix-ui"
 import type { DesktopBridge, DesktopInputDevices } from "@/desktop"
 import { profileName, useNoiseCleanup, type DictationHistory, type DictationHistoryEntry, type DictationHistoryStats, type DictationPreferences, type DictationShortcutSide, type DictationStatus, type DictationStep, type SystemDictationControls } from "@/system-dictation"
@@ -10,8 +10,8 @@ import { DictationSoundPicker } from "./dictation-sound-picker"
 import { VocabularySetting } from "./dictation-vocabulary"
 import { LaunchAtLogin } from "./launch-at-login"
 import { RuleEditor, SettingDisclosure, SettingGroup, SettingRow } from "./settings-rows"
-import { ActionTooltip } from "./ui/tooltip"
 import { Button } from "./ui/button"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs"
 import "./system-dictation.css"
 
 const steps = ["welcome", "access", "practice", "ready"] as const
@@ -661,37 +661,65 @@ export function SystemDictationSettings({ openVocabulary, controls, native, lang
   </section>
 }
 
-export function SystemDictationWorkspace({ controls, native, onSettings }: {
-  controls: SystemDictationControls; native: DesktopBridge; onSettings: () => void
+export function DictationWorkspaceShell({
+  tab: controlledTab,
+  onTabChange,
+  headerActions,
+  settingsContent,
+  children,
+}: {
+  tab?: "history" | "settings"
+  onTabChange?: (tab: "history" | "settings") => void
+  headerActions?: ReactNode
+  settingsContent?: (visible: boolean) => ReactNode
+  children: ReactNode
+}) {
+  const { t } = useInterfaceLanguage()
+  const [internalTab, setInternalTab] = useState<"history" | "settings">("history")
+  const activeTab = settingsContent ? (controlledTab ?? internalTab) : "history"
+  const setTab = (next: string) => {
+    const value = next === "settings" ? "settings" : "history"
+    setInternalTab(value)
+    onTabChange?.(value)
+  }
+  return <Tabs value={activeTab} onValueChange={setTab} className="workspace-pane-shell">
+    <header className="workspace-pane-header">
+      <div className="workspace-pane-header-start">
+        <h1 tabIndex={-1}>{t("Dictation")}</h1>
+        {settingsContent && <TabsList className="workspace-pane-tabs" aria-label={t("Dictation")}>
+          <TabsTrigger value="history">{t("History")}</TabsTrigger>
+          <TabsTrigger value="settings">{t("Settings")}</TabsTrigger>
+        </TabsList>}
+      </div>
+      {activeTab === "history" && headerActions && <div className="workspace-pane-header-end">{headerActions}</div>}
+    </header>
+    <div className="workspace-pane-body" data-pane-tab={activeTab}>
+      <TabsContent value="history" tabIndex={-1}>{children}</TabsContent>
+      {settingsContent && <TabsContent value="settings" data-settings-page="dictation">
+        {settingsContent(activeTab === "settings")}
+      </TabsContent>}
+    </div>
+  </Tabs>
+}
+
+export function SystemDictationWorkspace({ controls, native, settingsContent, tab, onTabChange }: {
+  controls: SystemDictationControls
+  native: DesktopBridge
+  settingsContent?: (visible: boolean) => ReactNode
+  tab?: "history" | "settings"
+  onTabChange?: (tab: "history" | "settings") => void
 }) {
   const { status, pending, run, setSettingsVisible } = controls
   useEffect(() => {
     setSettingsVisible(true)
     return () => setSettingsVisible(false)
   }, [setSettingsVisible])
-  return <>
-    <DictationHistoryHeader onSettings={onSettings}>
-      {status && <HistoryRetention value={status.retention} pending={pending}
-        onChange={value => void run({ action: "set", key: "retention", value })} />}
-    </DictationHistoryHeader>
+  return <DictationWorkspaceShell tab={tab} onTabChange={onTabChange}
+    settingsContent={settingsContent}
+    headerActions={status && <HistoryRetention value={status.retention} pending={pending}
+      onChange={value => void run({ action: "set", key: "retention", value })} />}>
     <DictationHistoryTab controls={controls} native={native} />
-  </>
-}
-
-export function DictationHistoryHeader({ children, onSettings }: { children: ReactNode; onSettings: () => void }) {
-  const { t } = useInterfaceLanguage()
-  const label = t("Open dictation settings")
-  return <div className="dictation-workspace-header">
-    <h2>{t("Saved dictations")}</h2>
-    <div className="dictation-workspace-actions">
-      {children}
-      <ActionTooltip label={label}>
-        <Button type="button" variant="outline" size="icon-sm" aria-label={label} onClick={onSettings}>
-          <Settings aria-hidden="true" />
-        </Button>
-      </ActionTooltip>
-    </div>
-  </div>
+  </DictationWorkspaceShell>
 }
 
 export function HistoryRetention({ value, pending, onChange }: {

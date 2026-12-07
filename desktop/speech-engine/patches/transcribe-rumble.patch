@@ -8,7 +8,7 @@ diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 +    jaro_nemotron3.cpp
      transcribe-langid.cpp
      transcribe-vad.cpp
-     transcribe-loader.cpp
+     transcribe-turn.cpp
 diff --git a/src/arch/qwen3_asr/encoder.cpp b/src/arch/qwen3_asr/encoder.cpp
 --- a/src/arch/qwen3_asr/encoder.cpp
 +++ b/src/arch/qwen3_asr/encoder.cpp

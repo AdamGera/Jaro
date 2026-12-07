@@ -149,7 +149,8 @@ elif sys.argv[1]=="warm":
             print(json.dumps({"event":"warmAvailability","phase":"fallback","microphone":"Fixture USB","message":""}), flush=True)
         Thread(target=publish_fallback, daemon=True).start()
     elif "FixtureWarmReady" in sys.argv:
-        print(json.dumps({"event":"warmAvailability","phase":"ready","microphone":"Fixture saved","message":""}), flush=True)
+        print(json.dumps({"event":"warmAvailability","phase":"ready","microphone":"Fixture saved","message":"",
+                          "bluetoothMicrophone":False}), flush=True)
     stage = None
     meeting_stage = None
     meeting_app = None
@@ -194,7 +195,7 @@ elif sys.argv[1]=="warm":
                         meeting_event("meetingMicWarning", active=True)
                         meeting_event("sourceChanged", microphone="Shared fixture microphone", microphoneAvailable=False,
                                       message="Reconnecting the microphone")
-                    meeting_event("levels", seconds=4.5, mic=.2, system=.3, microphone=name,
+                    meeting_event("levels", seconds=4.5, mic=.2, system=0 if request["mode"] == "mic" else .3, microphone=name,
                                   **({"meetingRms": .15} if retain else {}))
                     if meeting_app == "us.zoom.xos":
                         meeting_event("meetingMicWarning", active=False)
@@ -213,7 +214,10 @@ elif sys.argv[1]=="warm":
                     verb = request["command"].split()[0]
                     if verb == "recover-mic":
                         meeting_event("meetingMicRecoveryDone", id=recovery_id)
-                    Path(os.environ["FIXTURE_AUDIO"]).with_name(meeting_app + ".mic-recovery").write_text(verb)
+                    marker = Path(os.environ["FIXTURE_AUDIO"]).with_name(meeting_app + ".mic-recovery")
+                    pending = marker.with_suffix(".pending")
+                    pending.write_text(verb)
+                    pending.replace(marker)
                 elif request["command"]=="stop":
                     assert meeting_stage is not None
                     meeting_event("finished", reason="Stopped")
@@ -241,6 +245,8 @@ elif sys.argv[1]=="warm":
                 if "FixtureFallback" in sys.argv:
                     assert "--avoid-bluetooth" in sys.argv and request["preRoll"] is False
                     started.update(microphone="System fixture input", usingDefaultMicrophone=True)
+                if "FixtureInterrupted" in sys.argv:
+                    started["bluetoothMicrophone"] = True
             print(json.dumps(started),flush=True)
             if demand:
                 print(json.dumps({"event":"levels","seconds":4.5,"mic":0.2,"system":0.3,
@@ -318,6 +324,8 @@ else:
     if "FixtureFallback" in sys.argv:
         assert "--cold-recovery" in sys.argv and "--avoid-bluetooth" in sys.argv
         opened.update(microphone="System fixture input", usingDefaultMicrophone=True)
+    if "FixtureInterrupted" in sys.argv:
+        opened["bluetoothMicrophone"] = True
     print(json.dumps(opened),flush=True)
     if call_application:
         assert "--separate-tracks" in sys.argv
@@ -350,7 +358,9 @@ else:
             if verb == "recover-mic":
                 print(json.dumps({"event":"meetingMicRecoveryDone","id":recovery_id}),flush=True)
             marker = Path(os.environ["FIXTURE_AUDIO"]).with_name(call_application + ".mic-recovery")
-            marker.write_text(verb)
+            pending = marker.with_suffix(".pending")
+            pending.write_text(verb)
+            pending.replace(marker)
             continue
         if command.startswith("copy ") and "--separate-tracks" in sys.argv:
             if answered_copy:
@@ -625,6 +635,7 @@ assert.equal(status.phase, "cancelled")
             await rpc("record", dictation=fallback_id, inputDevice="FixtureFallback", avoidBluetooth=True, **{"global": True})
             opened = await wait_event("started")
             assert opened["dictation"] == fallback_id and opened["microphone"] == "System fixture input" and opened["usingDefaultMicrophone"], opened
+            assert "bluetoothMicrophone" not in opened, opened
             await rpc("dictation", action="stop", id=fallback_id)
             await rpc("dictation", action="discard", id=(await wait_event("dictationReady"))["id"])
             seen.clear()
@@ -637,7 +648,7 @@ assert.equal(status.phase, "cancelled")
             lost_id = str(uuid4())
             await rpc("record", mode="mic", dictation=lost_id, inputDevice="FixtureInterrupted", **{"global": True})
             reopened = await wait_event("started")
-            assert reopened["dictation"] == lost_id and reopened["openedAt"] == 123.34
+            assert reopened["dictation"] == lost_id and reopened["openedAt"] == 123.34 and reopened["bluetoothMicrophone"]
             await rpc("dictation", action="stop", id=lost_id)
             lost = await wait_event("dictationReady")
             assert lost["dictation"] == lost_id and lost["global"] and lost["interrupted"], lost
@@ -693,7 +704,8 @@ assert.equal(status.phase, "cancelled")
             await rpc("dictation", action="discard", id=fallback_stage["id"])
             ready_request = str(uuid4())
             assert (await rpc("warm", keep=True, inputDevice="FixtureWarmReady", request=ready_request))["warm"]
-            assert (await warm_notice(ready_request, "ready"))["microphone"] == "Fixture saved"
+            ready_notice = await warm_notice(ready_request, "ready")
+            assert ready_notice["microphone"] == "Fixture saved" and ready_notice["bluetoothMicrophone"] is False
             notices = [row["detail"] for row in seen if row.get("event") == "jard-microphone"]
             assert sum(value.get("phase") == "unavailable" for value in notices) == 1
             assert not any(value.get("message") == "Retired worker event." for value in notices)
@@ -1186,7 +1198,7 @@ assert.equal(status.phase, "cancelled")
                           row["detail"].get("dictation") == capture for row in seen):
                 await event()
             take = next(row["detail"] for row in seen if row.get("detail", {}).get("dictation") == capture)
-            assert take["microphone"] == "Fixture microphone" and take["mode"] == "mic" and take["warm"], take
+            assert take["microphone"] == "Warm fixture" and take["mode"] == "mic" and take["warm"], take
             assert (await rpc("devices"))["capture"]["meeting"] == meeting
             assert "already active" in await rpc("record", dictation=str(uuid4()), **{"global": True}, expect_error=True)
             assert "Finish your recording" in await rpc("updateQuiesce", expect_error=True)
@@ -1696,8 +1708,8 @@ assert.equal(status.phase, "cancelled")
             seen.clear()
             await rpc("record", mode="mic", live=True, **opts)
             started = await wait_event("started")
-            assert started["mode"] == "mic" and started["microphone"] == "Fixture microphone"
-            assert "meeting" not in started and "warm" not in started
+            assert started["mode"] == "mic" and started["microphone"] == "Shared fixture microphone", started
+            assert "meeting" not in started and started["warm"]
             levels = await wait_event("levels")
             assert levels["mic"] > 0 and levels["system"] == 0 and "meetingRms" not in levels
             await rpc("stop")

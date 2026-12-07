@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from session_notes import LANGUAGES, RegenerationConflict, edit_overview, initialize, selection
+from session_notes import LANGUAGES, RegenerationConflict, canonical_language, edit_overview, initialize, selection
 from meeting_retention import readable_source
 import chat_context
 import meeting_brief
@@ -211,11 +211,13 @@ async def get_overview(key: UUID, request: Request):
 async def overview_stream(key: UUID, language: str, request: Request):
     key = str(key)
     library = request.app.state.library
-    if language != "und" and language not in LANGUAGES:
-        raise HTTPException(400, "Choose a supported overview language.")
     with library.connection() as db:
         if session_status(db, key)["meeting"]:
             require_meetings()
+        if language != "und" and language not in LANGUAGES and not db.execute(
+            "SELECT 1 FROM overviews WHERE id=? AND lang=?", (key, language)
+        ).fetchone():
+            raise HTTPException(400, "Choose a supported overview language.")
 
     def queued():
         with library.connection() as db:
@@ -249,6 +251,7 @@ async def overview_stream(key: UUID, language: str, request: Request):
 @router.post("/api/sessions/{key}/overview")
 async def choose_overview(key: UUID, choice: OverviewChoice, request: Request):
     check_origin(request)
+    choice.language = canonical_language(choice.language)
     if choice.language != "auto" and choice.language not in LANGUAGES:
         raise HTTPException(400, "Choose a supported overview language.")
     return overview_response(request, str(key), choice)
@@ -257,14 +260,17 @@ async def choose_overview(key: UUID, choice: OverviewChoice, request: Request):
 @router.put("/api/sessions/{key}/overview")
 def save_overview(key: UUID, body: OverviewEdit, request: Request):
     check_origin(request)
-    if body.language not in LANGUAGES and body.language != "und":
-        raise HTTPException(400, "Choose a supported overview language.")
+    language = body.language
     key = str(key)
     with request.app.state.library.connection() as db:
         db.execute("BEGIN IMMEDIATE")
         session_status(db, key)
+        if language != "und" and language not in LANGUAGES and not db.execute(
+            "SELECT 1 FROM overviews WHERE id=? AND lang=? AND body IS NOT NULL", (key, language)
+        ).fetchone():
+            raise HTTPException(400, "Choose a supported overview language.")
         try:
-            edit_overview(db, key, body.language, body.revision, body.summary, body.markdown)
+            edit_overview(db, key, language, body.revision, body.summary, body.markdown)
         except RegenerationConflict as error:
             raise HTTPException(409, str(error)) from error
         except ValueError as error:

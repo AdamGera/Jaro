@@ -336,6 +336,49 @@ class NoteStorageTests(unittest.TestCase):
             from insights import PIPELINE_REVISION
             self.assertEqual(db.execute("SELECT revision FROM notes WHERE id=?", (self.key,)).fetchone()[0], PIPELINE_REVISION)
 
+    def test_overview_catalog_uses_single_arabic_and_normalizes_legacy_dialects(self):
+        from rumble_model import LANGUAGES as ASR_LANGUAGES
+        from session_notes import CODES, LANGUAGES
+
+        self.assertEqual(LANGUAGES["ar"], "Arabic")
+        for dialect in ("apc", "arz", "ars", "ary", "acm", "acq", "aeb", "afb", "arq", "apd", "ayl"):
+            self.assertNotIn(dialect, LANGUAGES)
+        for name in ASR_LANGUAGES.values():
+            self.assertIn(name.casefold(), CODES)
+
+        self.complete("ar", "ملخص عربي")
+        self.choose("en")
+        self.complete("en", "English summary")
+        with self.store.connection() as db:
+            # Simulate a pre-upgrade session stuck on a failed Egyptian Arabic preference.
+            db.execute("INSERT INTO overviews(id,lang,status,error) VALUES(?,'arz','error','Overview generation failed.')", (self.key,))
+            db.execute("UPDATE notes SET preference='arz', displayed='en' WHERE id=?", (self.key,))
+            state = selection(db, self.key)
+            chosen = selection(db, self.key, "apc")
+        self.assertEqual(state["preference"], "ar")
+        self.assertEqual(state["target"], "ar")
+        self.assertEqual(state["status"], "ready")
+        self.assertEqual(state["version"]["title"], "ملخص عربي")
+        self.assertEqual(chosen["preference"], "ar")
+        self.assertEqual(chosen["status"], "ready")
+        self.assertEqual(chosen["version"]["title"], "ملخص عربي")
+
+    def test_legacy_base_regeneration_keeps_its_job_and_saved_edit_in_the_same_row(self):
+        self.complete("ar", "Prior summary")
+        with self.store.connection() as db:
+            db.execute("UPDATE notes SET base='arz', displayed='arz' WHERE id=?", (self.key,))
+            db.execute("UPDATE overviews SET lang='arz' WHERE id=?", (self.key,))
+            old = selection(db, self.key)
+            self.assertEqual((old["autoLanguage"], old["target"], old["status"]), ("ar", "arz", "ready"))
+            self.assertEqual(selection(db, self.key, "auto", regenerate=True)["status"], "queued")
+            publish(db, self.key, "arz", version("ar", "Regenerated"))
+            ready = selection(db, self.key)
+            self.assertEqual(ready["status"], "ready")
+            self.assertEqual(ready["version"]["language"], "arz")
+            edit_overview(db, self.key, ready["version"]["language"], ready["editRevision"],
+                          "Edited legacy overview", ready["version"]["markdown"])
+            self.assertEqual(selection(db, self.key)["version"]["summary"], "Edited legacy overview")
+
 
 class FakeWriter:
     def __init__(self):

@@ -322,6 +322,7 @@ static void testSecureRouting(void) {
 @property(nonatomic, copy) NSString *expectedPaste;
 @property(nonatomic, copy) NSArray<NSString *> *expectedPastes;
 @property(nonatomic, copy) void (^readPasteLater)(NSUInteger index);
+@property(nonatomic) NSTimeInterval pasteReadDelay;
 @property(nonatomic) NSUInteger checks, pasteCount, disarmAfter, moveAfter, cancelAfter;
 @property(nonatomic) BOOL mutateDuringFocusCheck, copyAfterPaste, moved;
 @end
@@ -329,6 +330,7 @@ static void testSecureRouting(void) {
 @implementation DictationDeliveryFixture
 @dynamic destination;
 - (NSPasteboard *)pasteboard { return self.board; }
+- (NSValue *)clipboardCaretForElement:(AXUIElementRef)element { return self.caret; }
 - (BOOL)targetStillFocusedCheckingSelection:(BOOL)selection {
     if (self.mutateDuringFocusCheck && ++self.checks == 2) {
         [self.board clearContents];
@@ -349,6 +351,12 @@ static void testSecureRouting(void) {
 }
 - (BOOL)postPasteShortcut {
     self.pasteCount++;
+    if (self.pasteReadDelay) {
+        NSUInteger index = self.pasteCount - 1;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(self.pasteReadDelay * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{ if (self.readPasteLater) self.readPasteLater(index); });
+        return YES;
+    }
     NSString *inserted = [self.board stringForType:NSPasteboardTypeString];
     NSString *expected = self.expectedPastes ? self.expectedPastes[self.pasteCount - 1] : self.expectedPaste ?: self.lastText;
     assert([inserted isEqual:expected]);
@@ -387,7 +395,8 @@ static void testSecureRouting(void) {
 @end
 
 static void waitForDelivery(JardSystemDictation *paster) {
-    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:4];
+    // Two queued writes can each consume the full two-second clipboard window.
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:6];
     while (paster.hasActivity && until.timeIntervalSinceNow > 0)
         [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
     assert(!paster.hasActivity);
@@ -453,6 +462,135 @@ static void testDictationContinuation(void) {
     assert([typed isEqual:@" Typing in the same field"]);
     [paster.board releaseGlobally];
     puts("Consecutive paste, Paste Last and typed output shared sentence-aware joins and ended on caret moves, user input and standalone output.");
+}
+
+static void testSlowClipboardRead(void) {
+    for (NSNumber *scenario in @[@NO, @YES]) {
+        BOOL clipboardManager = scenario.boolValue;
+        DictationDeliveryFixture *paster = [[DictationDeliveryFixture alloc] initWithSend:nil];
+        paster.settings[@"placement"] = @"off";
+        paster.board = NSPasteboard.pasteboardWithUniqueName;
+        [paster.board setString:@"Original clipboard" forType:NSPasteboardTypeString];
+        paster.pasteReadDelay = clipboardManager ? .42 : .65;
+        paster.lastText = @"Delayed dictation";
+        __weak DictationDeliveryFixture *weakPaster = paster;
+        __block NSString *inserted;
+        __block NSTask *editor;
+        NSPipe *editorOutput = NSPipe.pipe;
+        paster.readPasteLater = ^(NSUInteger index) {
+            assert(index == 0);
+            if (clipboardManager) {
+                inserted = [weakPaster.board stringForType:NSPasteboardTypeString];
+            } else {
+                editor = NSTask.new;
+                editor.executableURL = NSBundle.mainBundle.executableURL;
+                editor.arguments = @[@"--read-fixture-pasteboard", weakPaster.board.name];
+                editor.standardOutput = editorOutput;
+                assert([editor launchAndReturnError:nil]);
+            }
+        };
+        [paster deliver:paster.lastText mode:@"paste" warning:nil];
+        if (clipboardManager) assert([[paster.board stringForType:NSPasteboardTypeString] isEqual:paster.lastText]);
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:paster.pasteReadDelay + .06]];
+        waitForDelivery(paster);
+        if (!clipboardManager) {
+            NSDate *until = [NSDate dateWithTimeIntervalSinceNow:1];
+            while (editor.running && until.timeIntervalSinceNow > 0)
+                [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
+            assert(editor && !editor.running && editor.terminationStatus == 0);
+            inserted = [[NSString alloc] initWithData:editorOutput.fileHandleForReading.readDataToEndOfFile encoding:NSUTF8StringEncoding];
+        }
+        assert([inserted isEqual:@"Delayed dictation"]);
+        assert(paster.pasteCount == 1 && [[paster.board stringForType:NSPasteboardTypeString] isEqual:@"Original clipboard"]);
+        [paster.board releaseGlobally];
+        [paster shutdown];
+    }
+    puts("Slow editor read its own paste, and an early clipboard reader left the original restore grace in place.");
+}
+
+static void testEarlyClipboardReaderWithQueue(void) {
+    DictationDeliveryFixture *paster = [[DictationDeliveryFixture alloc] initWithSend:nil];
+    paster.settings[@"placement"] = @"off";
+    paster.board = NSPasteboard.pasteboardWithUniqueName;
+    [paster.board setString:@"Original clipboard" forType:NSPasteboardTypeString];
+    paster.pasteReadDelay = .65;
+    __weak DictationDeliveryFixture *weakPaster = paster;
+    NSMutableArray *received = NSMutableArray.array;
+    paster.readPasteLater = ^(NSUInteger index) {
+        [received addObject:[weakPaster.board stringForType:NSPasteboardTypeString] ?: @""];
+    };
+    paster.lastText = @"First.";
+    [paster pasteLast];
+    // A clipboard manager can materialize the string before the editor handles Cmd-V.
+    assert([[paster.board stringForType:NSPasteboardTypeString] isEqual:@"First."]);
+    paster.lastText = @"Second.";
+    [paster pasteLast];
+    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.8]];
+    assert(([received isEqual:@[@"First."]] && paster.pasteCount == 1));
+    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:3.4]];
+    assert(([received isEqual:@[@"First.", @"Second."]]));
+    assert([[paster.board stringForType:NSPasteboardTypeString] isEqual:@"Original clipboard"]);
+    [paster.board releaseGlobally];
+    [paster shutdown];
+    puts("A clipboard manager's read did not advance the queued paste ahead of a slow editor.");
+}
+
+static void testPasteReadTimeout(void) {
+    DictationDeliveryFixture *paster = [[DictationDeliveryFixture alloc] initWithSend:nil];
+    paster.settings[@"placement"] = @"off";
+    paster.board = NSPasteboard.pasteboardWithUniqueName;
+    [paster.board setString:@"Original clipboard" forType:NSPasteboardTypeString];
+    paster.pasteReadDelay = .65;
+    paster.lastText = @"Recoverable dictation";
+    [paster pasteLast];
+    waitForDelivery(paster);
+    assert([paster.phase isEqual:@"saved"] && [paster.message containsString:@"Paste Last"]);
+    assert([[paster.board stringForType:NSPasteboardTypeString] isEqual:@"Original clipboard"]);
+    assert([paster.lastText isEqual:@"Recoverable dictation"]);
+    [paster.board releaseGlobally];
+    [paster shutdown];
+    puts("An unread paste restored the original clipboard and kept the dictation recoverable.");
+}
+
+static void testUnreadClipboardQueue(void) {
+    for (NSString *scenario in @[@"delayed", @"external-copy", @"unread"]) {
+        DictationDeliveryFixture *paster = [[DictationDeliveryFixture alloc] initWithSend:nil];
+        paster.settings[@"placement"] = @"off";
+        paster.board = NSPasteboard.pasteboardWithUniqueName;
+        [paster.board setString:@"Original clipboard" forType:NSPasteboardTypeString];
+        paster.pasteReadDelay = .65;
+        NSMutableArray<NSString *> *inserted = NSMutableArray.array;
+        __weak DictationDeliveryFixture *weakPaster = paster;
+        paster.readPasteLater = ^(NSUInteger index) {
+            if (index || [scenario isEqual:@"delayed"])
+                [inserted addObject:[weakPaster.board stringForType:NSPasteboardTypeString] ?: @""];
+        };
+        paster.lastText = @"First.";
+        [paster pasteLast];
+        paster.lastText = @"Second.";
+        [paster pasteLast];
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.20]];
+        assert(paster.pasteCount == 1 && paster.pendingJobs.count == 1);
+        if ([scenario isEqual:@"external-copy"]) {
+            [paster.board clearContents];
+            [paster.board setString:@"User copied something" forType:NSPasteboardTypeString];
+            paster.lastText = @"Third.";
+            [paster pasteLast];
+            assert([[paster.board stringForType:NSPasteboardTypeString] isEqual:@"Second."]);
+        }
+        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:5];
+        while (paster.hasActivity && until.timeIntervalSinceNow > 0)
+            [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
+        assert(!paster.hasActivity);
+        NSArray *expected = [scenario isEqual:@"delayed"] ? @[@"First.", @"Second."] :
+            [scenario isEqual:@"external-copy"] ? @[@"Second.", @"Third."] : @[@"Second."];
+        assert([inserted isEqual:expected] && paster.pasteCount == ([scenario isEqual:@"external-copy"] ? 3 : 2));
+        NSString *restored = [scenario isEqual:@"external-copy"] ? @"User copied something" : @"Original clipboard";
+        assert([[paster.board stringForType:NSPasteboardTypeString] isEqual:restored]);
+        [paster.board releaseGlobally];
+        [paster shutdown];
+    }
+    puts("Queued Paste Last waited for a slow reader, a newer copy, or the unread-paste deadline.");
 }
 
 static void testQueuedClipboardRestore(void) {
@@ -1871,6 +2009,41 @@ static void testMicrophoneRecovery(void) {
     [fixture.board releaseGlobally];
     [defaults removeObjectForKey:@"JardSystemDictationHistory"];
     puts("Microphone loss copied only an intentional take, preserved a newer clipboard, and fenced stale loss notifications.");
+}
+
+static void testBluetoothStartCue(void) {
+    for (NSString *scenario in @[@"wired", @"bluetooth", @"quiet", @"cancel", @"stopped", @"warm"]) {
+        ColdReopenFixture *fixture = [[ColdReopenFixture alloc] initWithSend:
+            ^(NSString *command, NSDictionary *payload, JardDictationReply reply) { if (reply) reply(@{}, nil); }];
+        fixture.recordingEnvironment = CaptureEnvironmentFixture.new;
+        fixture.settings[@"sound"] = @YES;
+        fixture.settings[@"audioWhileDictating"] = @"none";
+        fixture.settings[@"placement"] = @"off";
+        fixture.settings[@"keepMicrophoneReady"] = @NO;
+        fixture.settings[@"soundVolume"] = @70;
+        [fixture begin];
+        NSString *capture = fixture.captureID;
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        BOOL bluetooth = ![scenario isEqual:@"wired"];
+        assert(([fixture handleCapture:@{@"event": @"started", @"dictation": capture,
+            @"openedAt": @([scenario isEqual:@"quiet"] ? now - 3 : now),
+            @"warm": @([scenario isEqual:@"warm"]), @"bluetoothMicrophone": @(bluetooth)}]));
+        assert(fixture.sharesMicrophone == [scenario isEqual:@"warm"]);
+        assert(fixture.startCues == 0);
+        NSDictionary *silent = @{@"event": @"levels", @"dictation": capture, @"hasMicSamples": @YES, @"micRms": @0.00005};
+        assert([fixture handleCapture:silent]);
+        BOOL ready = !bluetooth || [scenario isEqual:@"quiet"];
+        assert(fixture.startCues == (ready ? 1 : 0));
+        BOOL cancelled = [scenario isEqual:@"cancel"], stopped = [scenario isEqual:@"stopped"];
+        if (cancelled) [fixture cancelCapture];
+        if (stopped) [fixture stopCapture];
+        NSDictionary *audible = @{@"event": @"levels", @"dictation": capture, @"hasMicSamples": @YES, @"micRms": @0.003};
+        [fixture handleCapture:audible];
+        [fixture handleCapture:audible];
+        assert(fixture.startCues == (!cancelled && !stopped ? 1 : 0));
+        [fixture shutdown];
+    }
+    puts("Bluetooth cue waited for usable input or a bounded quiet-stream fallback, and retired takes stayed quiet.");
 }
 
 static void testColdReopenDuringHold(void) {
@@ -3426,20 +3599,24 @@ static void testStartCueWorker(void) {
 }
 
 static void testStartCueGestures(void) {
-    for (NSString *scenario in @[@"chord", @"tap", @"warm", @"cold-early", @"cold-late", @"cold-cancel",
+    for (NSString *scenario in @[@"chord", @"tap", @"warm", @"wired-warm", @"bluetooth-warm", @"bluetooth-default-warm", @"cold-early", @"cold-late", @"cold-cancel",
                                  @"silent", @"gap", @"timer", @"lower", @"pause"]) {
         __block NSUInteger starts = 0;
+        __block NSString *warmRequest;
         CaptureEnvironmentFixture *environment = CaptureEnvironmentFixture.new;
         FeedbackControllerFixture *dictation = [[FeedbackControllerFixture alloc] initWithSend:
             ^(NSString *command, NSDictionary *payload, JardDictationReply reply) {
                 if ([command isEqual:@"jard.record"]) {
                     starts++;
                     assert(!environment.active);
-                } else assert([payload[@"action"] isEqual:@"cancel"]);
+                } else if ([command isEqual:@"jard.warm"]) warmRequest = payload[@"request"];
+                else assert([payload[@"action"] isEqual:@"cancel"]);
                 if (reply) reply(@{}, nil);
             }];
         BOOL keep = ![scenario hasPrefix:@"cold"];
         BOOL silent = [scenario isEqual:@"silent"];
+        BOOL bluetooth = [scenario hasPrefix:@"bluetooth-"];
+        BOOL bluetoothDefault = [scenario isEqual:@"bluetooth-default-warm"];
         NSString *mode = [scenario isEqual:@"lower"] || [scenario isEqual:@"pause"] ? scenario : @"mute";
         BOOL waitsForCue = !silent && ![mode isEqual:@"pause"];
         dictation.provisional = NSMutableArray.array;
@@ -3455,16 +3632,23 @@ static void testStartCueGestures(void) {
         dictation.settings[@"lowerAudioPercent"] = @20;
         dictation.dictationKeyEnabled = YES;
         [dictation applyShortcutMode];
+        if (bluetooth || [scenario isEqual:@"wired-warm"]) {
+            dictation.settings[@"inputDevice"] = bluetoothDefault ? @"" : @"Saved input";
+            [dictation updateWarm:YES];
+            assert(warmRequest);
+            [dictation updateWarmInputStatus:@{@"request": warmRequest, @"phase": bluetoothDefault ? @"fallback" : @"ready",
+                @"bluetoothMicrophone": @(bluetooth)}];
+        }
 
         NSTimeInterval press = NSProcessInfo.processInfo.systemUptime;
         assert(shortcutEvent(dictation, kVK_F9, kCGEventKeyDown, 0, press, NO));
         StartCueTokenFixture *cue = dictation.provisional.firstObject;
-        assert(dictation.provisional.count == (keep && !silent ? 1 : 0));
+        assert(dictation.provisional.count == (keep && !silent && !bluetooth ? 1 : 0));
         if (cue) assert(fabs(cue.deadline - press - .04) < 1e-6);
         [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.015]];
         assert(starts == 1 && !environment.active && !dictation.startCues);
         NSDictionary *opened = @{@"event": @"started", @"dictation": dictation.captureID,
-            @"openedAt": @(press + .02), @"warm": @(keep)};
+            @"openedAt": @(press + .02), @"warm": @(keep), @"bluetoothMicrophone": @(bluetooth)};
         NSDictionary *samples = @{@"event": @"levels", @"dictation": dictation.captureID, @"hasMicSamples": @YES};
         if (![scenario isEqual:@"cold-late"]) {
             assert([dictation handleCapture:opened]);
@@ -3496,6 +3680,11 @@ static void testStartCueGestures(void) {
                 assert([dictation handleCapture:opened]);
                 assert(!dictation.provisional.count && !environment.mode);
                 assert([dictation handleCapture:samples]);
+            }
+            if (bluetooth) {
+                assert([dictation handleCapture:samples] && !dictation.provisional.count);
+                assert(([dictation handleCapture:@{@"event": @"levels", @"dictation": dictation.captureID,
+                    @"hasMicSamples": @YES, @"micRms": @0.003}]));
             }
             assert(dictation.startCues == 0);
             assert(dictation.provisional.count == (silent ? 0 : 1));
@@ -3544,7 +3733,7 @@ static void testPressDuringReleaseTail(void) {
         dictation.settings[@"shortcutFlags"] = @0;
         dictation.settings[@"rawCode"] = @(kVK_F8);
         dictation.settings[@"rawFlags"] = @0;
-        dictation.settings[@"inputDevice"] = @"First input";
+        dictation.settings[@"inputDevice"] = profile ? @"First input" : @"";
         dictation.settings[@"vocabulary"] = @"First phrase";
         if (profile) dictation.settings[@"outputProfiles"] = @"app:First release | lowercase\napp:Second release | trim";
         [dictation applyShortcutMode];
@@ -3557,11 +3746,11 @@ static void testPressDuringReleaseTail(void) {
         if (profile) dictation.outputForeground = outputTarget(@"First release", 31002);
         assert(shortcutEvent(dictation, kVK_F9, kCGEventKeyUp, 0, t+.40, NO));
         [dictation activationChanged:nil];
-        dictation.settings[@"inputDevice"] = @"Second input";
+        dictation.settings[@"inputDevice"] = profile ? @"Second input" : @"";
         NSUInteger nextRevision = [dictation annotationPreparationRevision];
         assert(shortcutEvent(dictation, secondKey, kCGEventKeyDown, 0, t+.45, NO));
         assert([dictation.captureID isEqual:first] && starts.count == 1);
-        assert(dictation.provisional.count == ([mode isEqual:@"cold"] ? 0 : 2));
+        assert(dictation.provisional.count == ([mode isEqual:@"cold"] || profile ? 0 : 2));
         [dictation activationChanged:nil];
         dictation.settings[@"inputDevice"] = @"Third input";
         if ([mode isEqual:@"cancel"])
@@ -3584,7 +3773,8 @@ static void testPressDuringReleaseTail(void) {
         NSString *second = dictation.captureID;
         assert(second && ![second isEqual:first] && starts.count == 2 && dictation.takeInputRevision == nextRevision);
         for (StartCueTokenFixture *cue in dictation.provisional) assert(!cue.withdrawals);
-        assert([starts[1][@"inputDevice"] isEqual:@"Second input"] && fabs([starts[1][@"queuedAt"] doubleValue] - (t+.45)) < 1e-6);
+        assert([starts[1][@"inputDevice"] isEqual:(profile ? @"Second input" : @"")] &&
+            fabs([starts[1][@"queuedAt"] doubleValue] - (t+.45)) < 1e-6);
         if ([mode isEqual:@"cold"]) {
             assert(shortcutEvent(dictation, kVK_F8, kCGEventKeyUp, 0, t+.84, NO));
             [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
@@ -4529,13 +4719,24 @@ static void testLargeHistory(void) {
     puts("History retained 10,000 takes under a combined UTF-8 budget, with bounded legacy replies, live checkpoint, and full current delivery.");
 }
 
-int main(void) {
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc == 3 && strcmp(argv[1], "--read-fixture-pasteboard") == 0) {
+            NSString *name = [NSString stringWithUTF8String:argv[2]];
+            NSString *text = [[NSPasteboard pasteboardWithName:name] stringForType:NSPasteboardTypeString];
+            if (!text.length) return 1;
+            fputs(text.UTF8String, stdout);
+            return 0;
+        }
         // Every owner sweeps audio on startup. Give the entire suite its own library.
         NSString *testLibrary = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
         assert([NSFileManager.defaultManager createDirectoryAtPath:testLibrary withIntermediateDirectories:NO
             attributes:@{NSFilePosixPermissions: @0700} error:nil]);
         assert(setenv("RUMBLE_DATA_DIR", testLibrary.fileSystemRepresentation, 1) == 0);
+        testSlowClipboardRead();
+        testEarlyClipboardReaderWithQueue();
+        testPasteReadTimeout();
+        testUnreadClipboardQueue();
         testHUDSpaces();
         testDamagedPreferences();
         testExternalPreferencesReload();
@@ -4548,6 +4749,7 @@ int main(void) {
         testReleaseOutputContext();
         testIntendedOutputContext();
         testMicrophoneRecovery();
+        testBluetoothStartCue();
         testColdReopenDuringHold();
         testAccessibilityRecovery();
         testSplitPastePermission();

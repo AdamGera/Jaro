@@ -17,6 +17,9 @@ async function run() {
       const url = new URL(route.request().url())
       if (url.pathname.endsWith("/stream")) return route.fulfill({ status: 204 })
       if (url.pathname.startsWith("/api/")) {
+        if (url.pathname === "/api/settings/speech-model") {
+          return route.fulfill({ json: { model: "rumble", cohereAvailable: true, installed: [], pending: null, error: null } })
+        }
         return route.fulfill({ json: url.pathname === "/api/status" ? { status: "ready", languages: [], diarization: true } : [] })
       }
       return route.fulfill({ path: path.join(dist, url.pathname === "/" ? "index.html" : url.pathname) })
@@ -99,7 +102,7 @@ async function run() {
     await settingsSection.getByText("Capture refused", {exact:true}).waitFor()
     await settingsSection.getByRole("button", {name:"Open Microphone settings"}).click()
     assert.equal(await button("Retry recording").count(), 0)
-    await button("Back").click()
+    await button("Home").click()
     assert.equal((await calls("jard.record")).length, 1)
 
     await page.reload()
@@ -110,7 +113,7 @@ async function run() {
     await button("Recording access").waitFor({state:"hidden"})
     await button("Settings").click()
     await settingsSection.getByText("Allowed", {exact:true}).nth(1).waitFor()
-    const groups = ["Updates", "Application", "Recording access"].map(name => page.getByRole("region", {name, exact:true}))
+    const groups = ["Updates", "Application", "Transcription backend", "Recording access"].map(name => page.getByRole("region", {name, exact:true}))
     const cards = groups.map(group => group.locator(":scope > .dictation-preference-group"))
     const headings = groups.map(group => group.getByRole("heading", {level:3}))
     const boxes = await Promise.all(cards.map(card => card.boundingBox()))
@@ -124,7 +127,7 @@ async function run() {
     assert.equal(await settingsSection.locator(".dictation-setting-row").count(), 2)
     await page.setViewportSize({width:430, height:720})
     await settingsSection.scrollIntoViewIfNeeded()
-    const narrowCard = await cards[2].boundingBox()
+    const narrowCard = await cards.at(-1).boundingBox()
     assert(narrowCard.width <= 430)
     for (const control of await settingsSection.getByRole("button", {name:/Open .* settings|Check access again/}).all()) {
       const bounds = await control.boundingBox()
@@ -139,7 +142,7 @@ async function run() {
     await settingsSection.getByRole("button", {name:"Show this app in Finder"}).waitFor()
     assert.equal((await calls("jard.record")).length, 0)
     assert(!(await calls("jard.permission")).some(args=>args.prompt))
-    await button("Back").click()
+    await button("Home").click()
     await page.evaluate(() => { window.fixture.state.system = "unavailable"; window.dispatchEvent(new Event("focus")) })
     await mode.selectOption("system")
     await button("Recording access").waitFor()

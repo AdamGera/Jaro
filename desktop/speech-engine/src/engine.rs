@@ -85,6 +85,8 @@ pub struct TranscriptionResult {
     pub inference_ms: u64,
     pub duration_ms: u64,
     pub source: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<crate::session::TimedWord>,
     #[serde(skip)]
     pub ln_post_frames: usize,
     #[serde(skip)]
@@ -472,6 +474,7 @@ impl Worker {
                 inference_ms: 0,
                 duration_ms,
                 source: "vad-silence".into(),
+                words: Vec::new(),
                 ln_post_frames: 0,
                 ln_post_dim: 0,
                 ln_post: Vec::new(),
@@ -493,6 +496,7 @@ impl Worker {
             inference_ms: started.elapsed().as_millis() as u64,
             duration_ms,
             source: "offline".into(),
+            words: out.words,
             ln_post_frames: out.ln_post_frames,
             ln_post_dim: out.ln_post_dim,
             ln_post: out.ln_post,

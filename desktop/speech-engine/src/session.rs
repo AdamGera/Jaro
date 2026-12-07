@@ -68,9 +68,18 @@ impl Drop for LnPostCaptureGuard {
 pub struct OfflineOutput {
     pub text: String,
     pub language: Option<String>,
+    pub words: Vec<TimedWord>,
     pub ln_post_frames: usize,
     pub ln_post_dim: usize,
     pub ln_post: Vec<f32>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimedWord {
+    text: String,
+    start_ms: i64,
+    end_ms: i64,
 }
 
 /// 8 s of silence reaches every buffered stream window shape (including 5.6 s
@@ -418,8 +427,7 @@ impl GgufSession {
             .text)
     }
 
-    /// Transcribes a whole clip and optionally captures Qwen3-ASR `enc.ln_post`
-    /// hidden states (`[frames, dim]`) for exact CTC word alignment.
+    /// Transcribes a whole clip and optionally returns word timing data.
     pub fn transcribe_offline_detailed(
         &mut self,
         samples: &[f32],
@@ -429,10 +437,35 @@ impl GgufSession {
         cancel: Option<&CancelToken>,
         include_ln_post: bool,
     ) -> Result<OfflineOutput> {
+        self.transcribe_offline_with(
+            samples,
+            languages,
+            prompt,
+            vocabulary,
+            cancel,
+            include_ln_post,
+            |session, audio, options| session.run_raw(audio, options, cancel, RunKind::Transcript),
+        )
+    }
+
+    fn transcribe_offline_with(
+        &mut self,
+        samples: &[f32],
+        languages: &[String],
+        prompt: Option<&str>,
+        vocabulary: &[String],
+        cancel: Option<&CancelToken>,
+        include_ln_post: bool,
+        mut decode: impl FnMut(&mut Self, &[f32], &RunOptions) -> transcribe_cpp::Result<Transcript>,
+    ) -> Result<OfflineOutput> {
         if samples.is_empty() {
             return Ok(OfflineOutput::default());
         }
-        let run_opts = self.build_run_options(languages, prompt, vocabulary, false);
+        let mut run_opts = self.build_run_options(languages, prompt, vocabulary, false);
+        let native_timing = include_ln_post && self.info.architecture == "cohere_v2";
+        if native_timing {
+            run_opts.timestamps = TimestampKind::Word;
+        }
         let ranges = chunk_ranges(samples, self.max_chunk_samples);
         let capture_ln = include_ln_post && self.info.architecture == "qwen3_asr";
         let mut parts = Vec::with_capacity(ranges.len());
@@ -440,39 +473,35 @@ impl GgufSession {
         let mut ln_post_frames = 0usize;
         let mut ln_post_dim = 0usize;
         let mut ln_post = Vec::new();
+        let mut words = Vec::new();
 
         for range in ranges {
             if cancel.is_some_and(CancelToken::is_cancelled) {
                 bail!("transcription cancelled");
             }
+            let offset_ms = (range.start * 1000 / SAMPLE_RATE) as i64;
             let slice = &samples[range];
             let prepared = self.pad_clip(slice);
             let guard = capture_ln.then(LnPostCaptureGuard::start);
-            let transcript = self
-                .run_raw(&prepared, &run_opts, cancel, RunKind::Transcript)
-                .context("offline transcription failed")?;
-            let (text, lang, captured) = if is_vocabulary_echo(&transcript.text, vocabulary) {
-                let base_opts = self.build_run_options(languages, prompt, &[], false);
-                let retried = self
-                    .run_raw(&prepared, &base_opts, cancel, RunKind::Transcript)
-                    .context("offline transcription retry failed")?;
-                let cap = guard.as_ref().map(LnPostCaptureGuard::take);
-                (
-                    clean_transcript(&retried.text, &[]),
-                    retried.language.filter(|s| !s.is_empty()),
-                    cap,
-                )
-            } else {
-                let cap = guard.as_ref().map(LnPostCaptureGuard::take);
-                (
-                    clean_transcript(&transcript.text, vocabulary),
-                    transcript.language.filter(|s| !s.is_empty()),
-                    cap,
-                )
-            };
+            let transcript =
+                decode(self, &prepared, &run_opts).context("offline transcription failed")?;
+            let (transcript, applied_vocabulary) =
+                if is_vocabulary_echo(&transcript.text, vocabulary) {
+                    let mut retry_opts = self.build_run_options(languages, prompt, &[], false);
+                    retry_opts.timestamps = run_opts.timestamps;
+                    (
+                        decode(self, &prepared, &retry_opts)
+                            .context("offline transcription retry failed")?,
+                        &[][..],
+                    )
+                } else {
+                    (transcript, vocabulary)
+                };
+            let captured = guard.as_ref().map(LnPostCaptureGuard::take);
             drop(guard);
-            if detected_language.is_none() && lang.is_some() {
-                detected_language = lang;
+            let text = clean_transcript(&transcript.text, applied_vocabulary);
+            if detected_language.is_none() {
+                detected_language = transcript.language.filter(|s| !s.is_empty());
             }
             if let Some((f, d, data)) = captured
                 && f > 0
@@ -488,12 +517,20 @@ impl GgufSession {
                 }
             }
             if !text.is_empty() {
+                if native_timing {
+                    words.extend(transcript.words.iter().map(|word| TimedWord {
+                        text: word.text.trim().to_owned(),
+                        start_ms: offset_ms + word.t0_ms,
+                        end_ms: offset_ms + word.t1_ms,
+                    }));
+                }
                 parts.push(text);
             }
         }
         Ok(OfflineOutput {
             text: crate::cjk_spacing::tidy(&parts.join(" ")),
             language: detected_language,
+            words,
             ln_post_frames,
             ln_post_dim,
             ln_post,
@@ -795,6 +832,78 @@ pub fn clean_transcript(text: &str, vocabulary: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a Cohere Transcribe 2 GGUF and a 16 kHz mono PCM16 speech WAV"]
+    fn cohere_vocabulary_retry_uses_accepted_decode_timestamps() -> Result<()> {
+        let model = PathBuf::from(
+            std::env::var_os("JARO_COHERE_TEST_MODEL")
+                .context("set JARO_COHERE_TEST_MODEL to the Cohere GGUF")?,
+        );
+        let wav = std::env::var_os("JARO_COHERE_TEST_WAV")
+            .context("set JARO_COHERE_TEST_WAV to a short English speech WAV")?;
+        let mut reader = hound::WavReader::open(wav)?;
+        let spec = reader.spec();
+        assert_eq!(
+            (spec.sample_rate, spec.channels, spec.bits_per_sample),
+            (16_000, 1, 16)
+        );
+        let audio = reader
+            .samples::<i16>()
+            .map(|sample| sample.map(|value| f32::from(value) / 32768.0))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut session = GgufSession::load(&model, false)?;
+        assert_eq!(session.info.architecture, "cohere_v2");
+        assert!(
+            audio.len() < session.max_chunk_samples,
+            "use a single short phrase"
+        );
+        let languages = ["en".to_owned()];
+        let baseline =
+            session.transcribe_offline_detailed(&audio, &languages, None, &[], None, true)?;
+        assert!(
+            baseline.words.len() >= 2,
+            "the real model must recognize at least two timed words"
+        );
+        // Feed back the spoken words as vocabulary so the real first decode reliably triggers the echo guard.
+        let vocabulary: Vec<String> = baseline
+            .text
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let mut options_used = Vec::new();
+        let output = session.transcribe_offline_with(
+            &audio,
+            &languages,
+            None,
+            &vocabulary,
+            None,
+            true,
+            |session, samples, options| {
+                let mut transcript =
+                    session.run_raw(samples, options, None, RunKind::Transcript)?;
+                options_used.push(options.timestamps);
+                if options_used.len() == 1 {
+                    assert!(is_vocabulary_echo(&transcript.text, &vocabulary));
+                    // Mark only the discarded pass so this test detects stale words even when the text is identical.
+                    assert!(!transcript.words.is_empty());
+                    for word in &mut transcript.words {
+                        word.t0_ms += 60_000;
+                        word.t1_ms += 60_000;
+                    }
+                }
+                Ok(transcript)
+            },
+        )?;
+        assert_eq!(options_used.len(), 2, "the test must exercise the retry");
+        assert_eq!(output.text, baseline.text);
+        assert_eq!(
+            serde_json::to_value(&output.words)?,
+            serde_json::to_value(&baseline.words)?
+        );
+        assert_eq!(options_used, [TimestampKind::Word, TimestampKind::Word]);
+        Ok(())
+    }
 
     #[test]
     fn clean_transcript_drops_exact_vocabulary_echo() {

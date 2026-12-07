@@ -1,13 +1,14 @@
 import { useInterfaceLanguage } from "@/interface-language"
 import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react"
 import { AlertDialog, Dialog, DropdownMenu, Tooltip } from "radix-ui"
-import { ArrowLeft, ChevronDown, Ellipsis, FileAudio2, House, Mic, PanelLeft, Search, Settings, Trash2, UsersRound } from "lucide-react"
+import { ChevronDown, Ellipsis, FileAudio2, House, Mic, PanelLeft, Scan, Search, Settings, Trash2, UsersRound } from "lucide-react"
 import { canRevealPortableFile, type DesktopBridge, type WindowNavigation } from "@/desktop"
 import { copySavedAnnotation, revealSavedAnnotation } from "@/desktop-annotation"
 import { readSession, type SavedSession } from "@/audio"
 import { useSessionList, type SessionSummary } from "@/session-list"
 import { isSessionIdentifier, writeSessionRoute } from "@/session-route"
 import { flushWorkspaceDrafts, hasSessionDrafts, readWorkspacePreference, writeWorkspacePreference } from "@/workspace-drafts"
+import { AnnotateWorkspace, type AnnotateWorkspaceOptions } from "./annotate-workspace"
 import { SessionSearch } from "./session-search"
 import { MeetingsWorkspace, type MeetingWorkspaceOptions, type PortableMeetingControls } from "./meetings-workspace"
 import { PortableCallBar, type PortableCallBarProps } from "./portable-call-controls"
@@ -34,7 +35,7 @@ const highlightSettings = {
   updates: { page: "general", anchor: "#desktop-app-updates" },
 } as const
 type SettingsPage = (typeof settingsPages)[number]["id"]
-type Pane = "settings" | "dictation" | "meetings"
+type Pane = "settings" | "dictation" | "meetings" | "annotate"
 
 function scrollablePane(target: Element | null, frame: HTMLElement) {
   for (let element = target; element && element !== frame; element = element.parentElement) {
@@ -109,9 +110,15 @@ type Props = {
   native?: DesktopBridge
   meetingOptions?: MeetingWorkspaceOptions
   portableMeeting?: PortableMeetingControls
+  annotateOptions?: AnnotateWorkspaceOptions
   onImportMeeting?: (file?: File) => Promise<boolean>
   callBar?: PortableCallBarProps
-  dictation?: (onSettings: () => void, navigationId?: string) => ReactNode
+  dictation?: (options: {
+    settingsContent?: (visible: boolean) => ReactNode
+    tab: "history" | "settings"
+    onTabChange: (tab: "history" | "settings") => void
+    navigationId?: string
+  }) => ReactNode
   update?: ReactNode
   openUpdateSettings?: string
   onUpdateSettingsOpened?: (token: string) => void
@@ -119,7 +126,7 @@ type Props = {
   children: ReactNode
 }
 
-export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onShowLiveMeeting, onOpenVocabulary, onHome, onSelect, onDelete, onSaveNotesBeforeArchive, settings, native, meetingOptions, portableMeeting, onImportMeeting, callBar, dictation, update, openUpdateSettings, onUpdateSettingsOpened, installedVersion, children }: Props) {
+export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onShowLiveMeeting, onOpenVocabulary, onHome, onSelect, onDelete, onSaveNotesBeforeArchive, settings, native, meetingOptions, portableMeeting, annotateOptions, onImportMeeting, callBar, dictation, update, openUpdateSettings, onUpdateSettingsOpened, installedVersion, children }: Props) {
   const { t } = useInterfaceLanguage()
   const [compact, setCompact] = useState(() => matchMedia(compactWindow).matches)
   const [pinned, setPinned] = useState(() => readWorkspacePreference("jard.sidebar") !== "collapsed")
@@ -129,16 +136,19 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
   const [searchOpen, setSearchOpen] = useState(false)
   const [pane, setPane] = useState<Pane>()
   const [meetingQuery, setMeetingQuery] = useState("")
+  const [annotateQuery, setAnnotateQuery] = useState("")
+  const [dictationTab, setDictationTab] = useState<"history" | "settings">("history")
+  const [meetingsTab, setMeetingsTab] = useState<"recordings" | "settings">("recordings")
+  const [annotateTab, setAnnotateTab] = useState<"annotations" | "settings">("annotations")
   const [settingsPage, setSettingsPage] = useState("general")
   const [windowNavigation, setWindowNavigation] = useState<WindowNavigation>()
   const [dictationNavigationId, setDictationNavigationId] = useState<string>()
-  const [settingsFrom, setSettingsFrom] = useState<"dictation" | "meetings">()
   const [outputRequest, setOutputRequest] = useState<string>()
-  const paneTitle = useRef<HTMLHeadingElement>(null)
+  const paneMain = useRef<HTMLElement>(null)
   const settingsScope = useRef<HTMLDivElement>(null)
-  const settingsButton = useRef<HTMLButtonElement>(null)
-  const dictationButton = useRef<HTMLButtonElement>(null)
-  const meetingsButton = useRef<HTMLButtonElement>(null)
+  const focusPaneTitle = useCallback(() => {
+    paneMain.current?.querySelector<HTMLHeadingElement>(".workspace-pane-header h1")?.focus({ preventScroll: true })
+  }, [])
   const [selectionError, setSelectionError] = useState("")
   const [actionNotice, setActionNotice] = useState("")
   const [annotationPending, setAnnotationPending] = useState(false)
@@ -202,10 +212,14 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
     request.current?.abort()
     setSelectionError("")
     setOverlay(false)
-    setSettingsFrom(undefined)
     setOutputRequest(undefined)
-    setPane(next)
-  }, [importing, setSelectionError, setOverlay, setPane])
+    setPane(current => {
+      if (next === "dictation" && current !== "dictation") setDictationTab("history")
+      if (next === "meetings" && current !== "meetings") setMeetingsTab("recordings")
+      if (next === "annotate" && current !== "annotate") setAnnotateTab("annotations")
+      return next
+    })
+  }, [importing])
   function openHighlight(destination: HighlightDestination) {
     if (destination === "meetings") {
       openPane("meetings")
@@ -218,7 +232,7 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
       const row = scope?.querySelector<HTMLElement>(anchor)
       if (!scope) return
       if (!row) {
-        paneTitle.current?.focus({ preventScroll: true })
+        focusPaneTitle()
         return
       }
       if (row.closest("[hidden]")) return
@@ -304,6 +318,7 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
         openPane()
       } else if (destination === "dictation" || destination === "history") {
         setDictationNavigationId(id)
+        setDictationTab("history")
         openPane("dictation")
       } else if (destination === "output") {
         setSettingsPage("dictation")
@@ -315,6 +330,7 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
           writeSessionRoute(session)
           window.dispatchEvent(new PopStateEvent("popstate"))
         } else {
+          setMeetingsTab("recordings")
           openPane("meetings")
         }
       } else {
@@ -326,12 +342,12 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
   }, [windowNavigation, busy, importing, deleting, openPane, onOpenVocabulary, native, liveTarget, staleLiveTarget, shownCaptureId, canJoinLive])
   useEffect(() => {
     if (!pane) return
-    paneTitle.current?.focus({ preventScroll: true })
+    focusPaneTitle()
     window.scrollTo(0, 0)
     const close = () => { if (!importing) setPane(undefined) }
     window.addEventListener("popstate", close)
     return () => window.removeEventListener("popstate", close)
-  }, [pane, importing])
+  }, [pane, importing, focusPaneTitle])
 
   function home() {
     if (busy) return
@@ -441,16 +457,20 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
     <button className="sidebar-home" disabled={busy} onClick={home} aria-current={!pane && !currentId ? "page" : undefined}>
       <House aria-hidden="true" />{t("Home")}
     </button>
-    {dictation && <button type="button" ref={dictationButton} className="sidebar-home" disabled={busy}
+    {dictation && <button type="button" className="sidebar-home" disabled={busy}
       aria-current={pane === "dictation" ? "page" : undefined} onClick={() => {
         if (pane !== "dictation") setDictationNavigationId(undefined)
         openPane("dictation")
       }}>
       <Mic aria-hidden="true" />{t("Dictation")}
     </button>}
-    {(meetingOptions || portableMeeting) && <button type="button" ref={meetingsButton} className="sidebar-home"
+    {(meetingOptions || portableMeeting) && <button type="button" className="sidebar-home"
       aria-current={pane === "meetings" ? "page" : undefined} onClick={() => openPane("meetings")}>
       <UsersRound aria-hidden="true" />{t("Meetings")}
+    </button>}
+    {(annotateOptions || settings?.annotate) && <button type="button" className="sidebar-home"
+      aria-current={pane === "annotate" ? "page" : undefined} onClick={() => openPane("annotate")}>
+      <Scan aria-hidden="true" />{t("Annotate")}
     </button>}
     <button className="sidebar-section" aria-expanded={showSessions} aria-controls="sidebar-sessions"
       onClick={() => setShowSessions(!showSessions)}>
@@ -479,7 +499,7 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
       </div>)}
     </div>
     {(settings || update) && <div className="sidebar-footer">
-      {settings && <button type="button" ref={settingsButton} className="sidebar-home sidebar-settings" disabled={busy}
+      {settings && <button type="button" className="sidebar-home sidebar-settings" disabled={busy}
         aria-current={pane === "settings" ? "page" : undefined} onClick={() => openPane("settings")}>
         <Settings aria-hidden="true" />{t("Settings")}
       </button>}
@@ -504,7 +524,7 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
             if (!deletePending) setDeleting(null)
           }}
           onInteractOutside={event => { if (deleting) event.preventDefault() }}
-          onCloseAutoFocus={event => { event.preventDefault(); if (pane && !searchOpen) paneTitle.current?.focus(); else if (!searchOpen) toggleButton.current?.focus() }}>
+          onCloseAutoFocus={event => { event.preventDefault(); if (pane && !searchOpen) focusPaneTitle(); else if (!searchOpen) toggleButton.current?.focus() }}>
           <Dialog.Title className="sr-only">Workspace sidebar</Dialog.Title>
           {tools(true)}{navigation}
         </Dialog.Content>
@@ -516,43 +536,43 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
       openPane(undefined)
       callBar.onView(call)
     }} />}
-    {pane && <main className="workspace-settings" data-pane={pane}>
-      <button type="button" className="settings-back" disabled={importing} onClick={() => {
-        if (pane === "settings" && settingsFrom) {
-          openPane(settingsFrom)
-          return
-        }
-        setPane(undefined)
-        const button = pane === "dictation" ? dictationButton : pane === "meetings" ? meetingsButton : settingsButton
-        const target = expanded && !compact ? button.current : toggleButton.current
-        target?.focus()
-      }}><ArrowLeft aria-hidden="true" />{t("Back")}</button>
-      <div className="settings-pane-title">
-        <h1 tabIndex={-1} ref={paneTitle}>{pane === "dictation" ? t("Dictation") : pane === "meetings" ? t("Meetings") : t("Settings")}</h1>
-        {pane === "settings" && <SettingsSearch scope={settingsScope} onReveal={row => {
-          const page = row.closest<HTMLElement>("[data-settings-page]")?.dataset.settingsPage
-          if (page) setSettingsPage(page)
-        }} />}
-      </div>
-      {pane === "dictation" && dictation?.(() => {
-        setSettingsPage("dictation")
-        setSettingsFrom("dictation")
-        setPane("settings")
-      }, dictationNavigationId)}
+    {pane && <main ref={paneMain} className="workspace-settings" data-pane={pane}>
+      {pane === "dictation" && dictation?.({
+        settingsContent: settings?.dictation ? visible => settings.dictation!(visible, outputRequest) : undefined,
+        tab: dictationTab,
+        onTabChange: setDictationTab,
+        navigationId: dictationNavigationId,
+      })}
       {pane === "meetings" && (meetingOptions || portableMeeting) &&
         <MeetingsWorkspace native={native} options={meetingOptions} portable={portableMeeting} calls={callBar?.calls}
           onShowLive={() => { portableMeeting?.showLive(); openPane(undefined) }}
           onImport={onImportMeeting && (async file => {
             if (await onImportMeeting(file)) setPane(current => current === "meetings" ? undefined : current)
           })}
-        busy={busy} currentId={currentId} query={meetingQuery} onQuery={setMeetingQuery} onOpen={id => void select(id)}
-        onTrash={confirmTrash} onSettings={() => { setSettingsPage("meetings"); openPane("settings"); setSettingsFrom("meetings") }} />}
-      {pane === "settings" && settings && <Tabs value={settingsPage} onValueChange={setSettingsPage} className="workspace-settings-tabs">
-        <TabsList variant="line" aria-label={t("Settings")}>
-          {visibleSettings.map(({ id, label }) => <TabsTrigger key={id} value={id}>{t(label)}</TabsTrigger>)}
-          {native && <TabsTrigger value="whats-new">{t("What's new")}</TabsTrigger>}
-        </TabsList>
-        <div ref={settingsScope}>
+          busy={busy} currentId={currentId} query={meetingQuery} onQuery={setMeetingQuery} onOpen={id => void select(id)}
+          onTrash={confirmTrash} settingsContent={settings?.meetings}
+          tab={meetingsTab} onTabChange={setMeetingsTab} />}
+      {pane === "annotate" && (annotateOptions || settings?.annotate) &&
+        <AnnotateWorkspace native={native} options={annotateOptions} busy={busy} currentId={currentId}
+          query={annotateQuery} onQuery={setAnnotateQuery} onOpen={id => void select(id)} onTrash={confirmTrash}
+          settingsContent={settings?.annotate} tab={annotateTab} onTabChange={setAnnotateTab} />}
+      {pane === "settings" && settings && <Tabs value={settingsPage} onValueChange={setSettingsPage} className="workspace-pane-shell workspace-settings-tabs">
+        <header className="workspace-pane-header">
+          <div className="workspace-pane-header-start">
+            <h1 tabIndex={-1}>{t("Settings")}</h1>
+            <TabsList className="workspace-pane-tabs" aria-label={t("Settings")}>
+              {visibleSettings.map(({ id, label }) => <TabsTrigger key={id} value={id}>{t(label)}</TabsTrigger>)}
+              {native && <TabsTrigger value="whats-new">{t("What's new")}</TabsTrigger>}
+            </TabsList>
+          </div>
+          <div className="workspace-pane-header-end">
+            <SettingsSearch scope={settingsScope} onReveal={row => {
+              const page = row.closest<HTMLElement>("[data-settings-page]")?.dataset.settingsPage
+              if (page) setSettingsPage(page)
+            }} />
+          </div>
+        </header>
+        <div className="workspace-pane-body" ref={settingsScope}>
           {visibleSettings.map(({ id, label }) => <TabsContent key={id} value={id} forceMount hidden={settingsPage !== id}
             data-settings-page={id} data-setting-group={id === "general" ? t(label) : undefined}>
             {id === "dictation" ? settings.dictation?.(settingsPage === id, outputRequest) : settings[id]}

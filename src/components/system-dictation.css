@@ -330,7 +330,7 @@
 }
 .dictation-setting-label strong { font-size: .86rem; }
 .dictation-setting-label small { margin-top: 2px; color: var(--quiet); }
-:is(.dictation-setting-row, .dictation-microphone-control, .annotation-rule-select) > select {
+:is(.dictation-setting-row, .dictation-microphone-control, .annotation-rule-select, .speech-model-controls) > select {
   appearance: none;
   min-height: 32px;
   max-width: min(51%, 17rem);
@@ -347,11 +347,13 @@
   background-position: top 50% right 13px, top 50% right 9px;
   background-repeat: no-repeat;
 }
-:is(.dictation-setting-row, .dictation-microphone-control, .annotation-rule-select) > select:enabled { cursor: pointer; }
-:is(.dictation-setting-row, .dictation-microphone-control, .annotation-rule-select) > select:enabled:hover { border-color: var(--quiet); }
-:is(.dictation-setting-row, .dictation-microphone-control, .annotation-rule-select) > select:disabled { opacity: .57; }
+:is(.dictation-setting-row, .dictation-microphone-control, .annotation-rule-select, .speech-model-controls) > select:enabled { cursor: pointer; }
+:is(.dictation-setting-row, .dictation-microphone-control, .annotation-rule-select, .speech-model-controls) > select:enabled:hover { border-color: var(--quiet); }
+:is(.dictation-setting-row, .dictation-microphone-control, .annotation-rule-select, .speech-model-controls) > select:disabled { opacity: .57; }
 .dictation-microphone-control { max-width: min(60%, 18rem); }
 .dictation-microphone-control > select { max-width: 100%; }
+.speech-model-controls { max-width: min(60%, 20rem); }
+.speech-model-controls > select { min-width: 0; max-width: 100%; }
 .dictation-setting-row > input[type="number"] {
   width: 4.5rem;
   min-height: 32px;
@@ -714,15 +716,15 @@
     grid-template-columns: minmax(0, 3fr) minmax(0, 4fr);
   }
   .dictation-history-browser-body[data-has-selection="true"] {
-    grid-auto-rows: clamp(14rem, calc(100dvh - 15rem), 48rem);
+    grid-auto-rows: clamp(14rem, calc(100dvh - 8.5rem), 48rem);
   }
   .dictation-history-results { max-height: none; }
   .dictation-history-detail-body { overflow-y: auto; }
   .dictation-history-results, .dictation-history-detail-body { overscroll-behavior: contain; }
 }
 @container (max-width: 360px) {
-  .dictation-setting-row:has(> select, > .dictation-microphone-control) { align-items: start; flex-direction: column; gap: 6px; }
-  .dictation-setting-row > select, .dictation-microphone-control { width: 100%; max-width: none; }
+  .dictation-setting-row:has(> select, > .dictation-microphone-control, > .speech-model-controls) { align-items: start; flex-direction: column; gap: 6px; }
+  .dictation-setting-row > select, .dictation-microphone-control, .speech-model-controls { width: 100%; max-width: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .dictation-preferences input[role="switch"], .dictation-preferences input[role="switch"]::before { transition: none; }

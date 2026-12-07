@@ -8,7 +8,9 @@ import httpx
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
-from local_qwen import BASE_CONTEXT, LINUX_BIN_SHA, MAX_CONTEXT, LocalQwen, runtime_installed
+from local_qwen import (
+    BASE_CONTEXT, LINUX_BIN_SHA, MAX_CONTEXT, REQUEST, LocalQwen, RepeatingOutput, check_repetition, runtime_installed,
+)
 from llama_loopback import listening_port
 
 
@@ -41,6 +43,108 @@ class WorkerAddressTests(unittest.IsolatedAsyncioTestCase):
 
 
 class StructuredProgressTests(unittest.IsolatedAsyncioTestCase):
+    async def test_phrase_loop_closes_stream_before_preview_and_retries_within_original_budget(self):
+        model = object.__new__(LocalQwen)
+        schema = {"type": "object", "properties": {"section": {"type": "object", "properties": {
+            "detail": {"type": "string"},
+        }}}}
+        attempts, closed, snapshots = [], [], []
+
+        async def generate(messages, **kwargs):
+            attempt = len(attempts)
+            attempts.append((messages[-1]["content"], kwargs))
+            try:
+                if attempt == 0:
+                    yield '{"section":{"detail":"The speaker compared the products, '
+                    for _ in range(3):
+                        yield 'like Kool-Aid, '
+                    self.fail("The repetitive stream was allowed to continue.")
+                yield '{"section":{"detail":"The speaker discussed two competing products."}}'
+            finally:
+                closed.append(attempt)
+
+        model.generate = generate
+        with patch("writing_cache.recall", return_value=None), patch("writing_cache.remember") as save:
+            result = await model.structured("Overview", {}, schema, limit=3600, on_partial=snapshots.append)
+
+        self.assertEqual(closed, [0, 1])
+        self.assertEqual([kwargs["limit"] for _, kwargs in attempts], [3600, 3600])
+        self.assertGreater(REQUEST["dry_multiplier"], 0)
+        self.assertGreater(REQUEST["dry_penalty_last_n"], 0)
+        self.assertGreater(attempts[1][1]["sampling"]["dry_multiplier"], REQUEST["dry_multiplier"])
+        self.assertNotEqual(attempts[1][1]["sampling"]["seed"], REQUEST["seed"])
+        self.assertIn("repeating", attempts[1][0])
+        self.assertFalse(any("Kool-Aid" in str(snapshot) for snapshot in snapshots))
+        self.assertEqual(snapshots[1], {})
+        self.assertEqual(snapshots[-1], result)
+        save.assert_called_once()
+        self.assertEqual(save.call_args.args[1], result)
+
+    async def test_repeated_cached_and_fresh_text_is_rejected_even_without_a_preview(self):
+        model = object.__new__(LocalQwen)
+        looping = {"title": "同じ説明が続く。" * 6}
+        closed = []
+
+        async def generate(*args, **kwargs):
+            try:
+                yield json.dumps(looping, ensure_ascii=False)
+                self.fail("The repetitive stream was allowed to continue.")
+            finally:
+                closed.append(True)
+
+        model.generate = generate
+        with (patch("writing_cache.recall", return_value=looping), patch("writing_cache.forget") as forget,
+              patch("writing_cache.remember") as save):
+            with self.assertRaisesRegex(RepeatingOutput, "repeating"):
+                await model.structured("Title", {}, TITLE)
+        forget.assert_called_once()
+        save.assert_not_called()
+        self.assertEqual(closed, [True, True])
+
+    def test_repetition_detector_handles_short_and_multilingual_loops_without_false_positives(self):
+        schema = {"type": "object", "properties": {
+            "evidence": {"type": "string", "enum": ["like Kool-Aid, like Kool-Aid, like Kool-Aid."]},
+            "detail": {"type": "string"},
+        }}
+        for looping in (
+            "The speaker compared products, like Kool-Aid, like Kool-Aid, like Kool-Aid.",
+            "It felt like Kool-Aid, Kool-Aid, Kool-Aid.",
+            "يتحدث عن سالي، أن سالي لديه فكرة جديدة، وهي أن سالي لديه فكرة جديدة، وهي أن سالي لديه فكرة جديدة.",
+            "同じです。" * 4,
+            "هذا مهم، هذا مهم، هذا مهم، هذا مهم.",
+        ):
+            with self.subTest(looping=looping), self.assertRaises(RepeatingOutput):
+                check_repetition({"detail": looping}, schema)
+
+        for valid in (
+            {"evidence": "like Kool-Aid, like Kool-Aid, like Kool-Aid.", "detail": "The speaker compared two products."},
+            {"detail": "The team said it was very, very, very important to finish before 1,000,000,000 units."},
+            {"detail": "The speaker compared the rollout to Kool-Aid, like Kool-Aid in earlier launches."},
+        ):
+            with self.subTest(valid=valid):
+                check_repetition(valid, schema)
+
+    async def test_non_repeating_retry_failure_does_not_misreport_repetition(self):
+        model = object.__new__(LocalQwen)
+        attempts = 0
+
+        async def generate(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                yield '{"title":"like Kool-Aid, '
+                yield 'like Kool-Aid, '
+                yield 'like Kool-Aid, '
+                self.fail("The repetitive stream was allowed to continue.")
+            yield '{"title":"Valid non-repeating text"}'
+
+        model.generate = generate
+        with patch("writing_cache.recall", return_value=None), patch("writing_cache.remember") as save:
+            with self.assertRaises(ValueError) as ctx:
+                await model.structured("Title", {}, TITLE, validate=lambda _: (_ for _ in ()).throw(ValueError("wrong language")))
+        self.assertNotIsInstance(ctx.exception, RepeatingOutput)
+        save.assert_not_called()
+
     async def test_unfinished_strings_stream_and_only_valid_results_are_cached(self):
         snapshots = []
         model = object.__new__(LocalQwen)

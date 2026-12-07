@@ -11,6 +11,7 @@ from contextlib import suppress
 import hashlib
 import json
 import os
+import shutil
 import struct
 from secrets import token_hex
 from tempfile import TemporaryDirectory
@@ -30,6 +31,19 @@ RUMBLE_GGUF_BYTES = 557329984
 RUMBLE_GGUF_SHA256 = "bef26807d155ddb50a92aac5c985d51e7cd9206e311b51d640482d1d3e5431af"
 RUMBLE_GGUF_URL = ("https://huggingface.co/nicolamanzini/Rumble-2-Flash-transcribe-cpp-GGUF/"
                   "resolve/16579a78af16f526b0a949f8616d6038901686b0/" + RUMBLE_GGUF_NAME)
+RUMBLE_SELECTION = "rumble"
+COHERE_LANGUAGES = frozenset(("ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"))
+# The quantized models and revisions tested by Hex with transcribe.cpp 0.6.0.
+COHERE_MODELS = {
+    "cohere-nano": ("cohere-transcribe-2.0-nano", "e964315c3683c5c767418452ccce0819f455ac11", 527797280,
+                    "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89"),
+    "cohere": ("cohere-transcribe-2.0", "c5ee570b152bafdede71a08da15a10526d889209", 2352361856,
+               "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca"),
+}
+
+
+def cohere_filename(model: str) -> str:
+    return f"{COHERE_MODELS[model][0]}-Q8_0.gguf"
 
 
 def configured_speech_url() -> str | None:
@@ -50,7 +64,6 @@ def discover_speech_binary(workspace_root: Path) -> Path | None:
     candidates = (
         workspace_root / "desktop/speech-engine/target/release/jaro-speech",
         workspace_root / "desktop/speech-engine/target/debug/jaro-speech",
-        Path("/Applications/Jaro.app/Contents/Helpers/jaro-speech"),
     )
     for candidate in candidates:
         if candidate.is_file():
@@ -289,6 +302,7 @@ class RustSpeechClient:
             "durationMs": int(data.get("durationMs") or 0),
             "source": str(data.get("source") or "offline"),
             "ln_post": ln_post,
+            "words": data.get("words") or [],
         }
 
     async def open_stream(
@@ -628,33 +642,51 @@ async def stop_speech_process(process: asyncio.subprocess.Process) -> None:
 
 
 async def download_rumble_gguf(directory: Path) -> Path:
+    return await download_gguf(directory, RUMBLE_GGUF_NAME, RUMBLE_GGUF_BYTES, RUMBLE_GGUF_SHA256, RUMBLE_GGUF_URL)
+
+
+async def download_cohere_gguf(directory: Path, model: str, *, allow_download: bool) -> Path:
+    variant, revision, size, sha256 = COHERE_MODELS[model]
+    filename = cohere_filename(model)
+    url = f"https://huggingface.co/handy-computer/{variant}-gguf/resolve/{revision}/{filename}"
+    return await download_gguf(directory, filename, size, sha256, url, allow_download=allow_download)
+
+
+async def download_gguf(
+    directory: Path, filename: str, size: int, sha256: str, url: str, *, allow_download: bool = True,
+) -> Path:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    model = directory / RUMBLE_GGUF_NAME
+    model = directory / filename
 
     def verified(path: Path) -> bool:
-        if not path.is_file() or path.stat().st_size != RUMBLE_GGUF_BYTES:
+        if not path.is_file() or path.stat().st_size != size:
             return False
         with path.open("rb") as stream:
-            return hashlib.file_digest(stream, "sha256").hexdigest() == RUMBLE_GGUF_SHA256
+            return hashlib.file_digest(stream, "sha256").hexdigest() == sha256
 
     if await asyncio.to_thread(verified, model):
         return model
+    if not allow_download:
+        raise ValueError(f"{filename} is missing or failed verification.")
 
     partial = model.with_suffix(".partial")
-    if partial.is_file() and partial.stat().st_size >= RUMBLE_GGUF_BYTES:
+    if partial.is_file() and partial.stat().st_size >= size:
         if await asyncio.to_thread(verified, partial):
             partial.replace(model)
             return model
         partial.unlink()
+    curl = "/usr/bin/curl" if Path("/usr/bin/curl").is_file() else shutil.which("curl")
+    if not curl:
+        raise RuntimeError("Curl is required to download the Rust speech weights.")
     download = await asyncio.create_subprocess_exec(
-        "/usr/bin/curl", "--disable", "--fail", "--location", "--silent", "--show-error",
+        curl, "--disable", "--fail", "--location", "--silent", "--show-error",
         "--connect-timeout", "15", "--speed-limit", "1024", "--speed-time", "30",
         "--retry", "3", "--continue-at", "-",
-        "--output", partial, RUMBLE_GGUF_URL,
+        "--output", partial, url,
     )
     try:
         if await download.wait():
-            raise RuntimeError("Could not download the Rust Rumble2 Flash weights.")
+            raise RuntimeError(f"Could not download {filename}.")
     finally:
         if download.returncode is None:
             with suppress(ProcessLookupError):
@@ -674,11 +706,16 @@ async def start_bundled_speech(
     if not binary.is_file():
         return None
     model = await download_rumble_gguf(library / "speech-models")
+    return await start_speech_process(binary, model)
+
+
+async def start_speech_process(binary: Path, model: Path, *, idle_unload_seconds: int | None = None):
     token = token_hex(32)
     with TemporaryDirectory(prefix="jaro-speech-") as folder:
         ready = Path(folder) / "port"
+        options = ["--idle-unload-secs", str(idle_unload_seconds)] if idle_unload_seconds else []
         process = await asyncio.create_subprocess_exec(
-            binary, "serve", "--port", "0", "--model", model, "--ready-file", ready,
+            binary, "serve", "--port", "0", "--model", model, "--ready-file", ready, *options,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL,
             env={**os.environ, "JARD_SPEECH_TOKEN": token},
         )

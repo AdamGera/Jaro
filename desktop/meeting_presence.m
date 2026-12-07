@@ -375,10 +375,23 @@ static NSArray<JardCall *> *activeCalls(NSString *outputApplication, BOOL readPa
         }
         if ([@[@"com.apple.avconferenced", @"com.apple.telephonyutilities.callservicesd"] containsObject:call.captureApplication ?: @""]) {
             if (!runningApplications) runningApplications = NSWorkspace.sharedWorkspace.runningApplications;
-            BOOL faceTimeRunning = [runningApplications indexOfObjectPassingTest:^BOOL(NSRunningApplication *app, NSUInteger index, BOOL *stop) {
-                return !app.terminated && [app.bundleIdentifier.lowercaseString isEqual:@"com.apple.facetime"];
-            }] != NSNotFound;
-            if (!faceTimeRunning) continue;
+            BOOL faceTimeRunning = NO, phoneRunning = NO;
+            for (NSRunningApplication *app in runningApplications) {
+                if (app.terminated) continue;
+                NSString *bundle = app.bundleIdentifier.lowercaseString;
+                faceTimeRunning |= [bundle isEqual:@"com.apple.facetime"];
+                phoneRunning |= [bundle isEqual:@"com.apple.mobilephone"];
+            }
+            if (!faceTimeRunning && !phoneRunning) continue;
+            BOOL watchingPhone = [outputApplication isEqual:@"app:phone"];
+            BOOL watchingFaceTime = [outputApplication isEqual:@"app:facetime"];
+            // With both apps running, shared audio alone cannot authorize a new recording under either app's policy.
+            if (phoneRunning && faceTimeRunning && !watchingPhone && !watchingFaceTime) continue;
+            if (phoneRunning && (!faceTimeRunning || watchingPhone)) {
+                NSString *service = call.captureApplication;
+                call = JardMeetingDirectCall(@"com.apple.mobilephone");
+                call.captureApplication = service;
+            }
         }
         if (call && (input || [call.application isEqual:outputApplication] || [call.application isEqual:whatsApp])) {
             JardCall *previous = found[call.identity];

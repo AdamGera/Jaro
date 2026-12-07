@@ -2,6 +2,97 @@
 #import "../meeting_presence.h"
 #import "../jard_calendar.h"
 #import <assert.h>
+#import <CoreAudio/CoreAudio.h>
+#import <dlfcn.h>
+#import <objc/runtime.h>
+
+static NSString *fixtureCallService;
+static NSArray *fixtureRunningApps;
+static id fixtureFrontApp;
+static BOOL fixtureCallInput;
+
+@interface FixtureCallApp : NSObject
+@property(nonatomic, copy) NSString *bundleIdentifier;
+@property(nonatomic, getter=isTerminated) BOOL terminated;
+@end
+@implementation FixtureCallApp
+@end
+
+@interface NSWorkspace (FixtureApplications)
+- (NSArray *)jardFixtureRunningApplications;
+- (NSRunningApplication *)jardFixtureFrontmostApplication;
+@end
+@implementation NSWorkspace (FixtureApplications)
+- (NSArray *)jardFixtureRunningApplications { return fixtureRunningApps ?: [self jardFixtureRunningApplications]; }
+- (NSRunningApplication *)jardFixtureFrontmostApplication {
+    return fixtureRunningApps ? fixtureFrontApp : [self jardFixtureFrontmostApplication];
+}
+@end
+
+OSStatus AudioObjectGetPropertyDataSize(AudioObjectID object, const AudioObjectPropertyAddress *address,
+    UInt32 qualifierSize, const void *qualifier, UInt32 *size) {
+    if (fixtureCallService && address->mSelector == kAudioHardwarePropertyProcessObjectList) {
+        *size = sizeof(AudioObjectID);
+        return noErr;
+    }
+    return ((typeof(&AudioObjectGetPropertyDataSize))dlsym(RTLD_NEXT, "AudioObjectGetPropertyDataSize"))(
+        object, address, qualifierSize, qualifier, size);
+}
+
+OSStatus AudioObjectGetPropertyData(AudioObjectID object, const AudioObjectPropertyAddress *address,
+    UInt32 qualifierSize, const void *qualifier, UInt32 *size, void *data) {
+    if (fixtureCallService) {
+        switch (address->mSelector) {
+            case kAudioHardwarePropertyProcessObjectList: *(AudioObjectID *)data = 42; return noErr;
+            case kAudioProcessPropertyPID: *(pid_t *)data = 2147483600; return noErr;
+            case kAudioProcessPropertyIsRunningInput: *(UInt32 *)data = fixtureCallInput; return noErr;
+            case kAudioProcessPropertyIsRunningOutput: *(UInt32 *)data = 1; return noErr;
+            case kAudioProcessPropertyBundleID: *(CFStringRef *)data = CFBridgingRetain(fixtureCallService); return noErr;
+        }
+    }
+    return ((typeof(&AudioObjectGetPropertyData))dlsym(RTLD_NEXT, "AudioObjectGetPropertyData"))(
+        object, address, qualifierSize, qualifier, size, data);
+}
+
+static void exerciseCallService(void) {
+    Method running = class_getInstanceMethod(NSWorkspace.class, @selector(runningApplications));
+    Method runningFixture = class_getInstanceMethod(NSWorkspace.class, @selector(jardFixtureRunningApplications));
+    Method frontmost = class_getInstanceMethod(NSWorkspace.class, @selector(frontmostApplication));
+    Method frontmostFixture = class_getInstanceMethod(NSWorkspace.class, @selector(jardFixtureFrontmostApplication));
+    method_exchangeImplementations(running, runningFixture);
+    method_exchangeImplementations(frontmost, frontmostFixture);
+    FixtureCallApp *phone = FixtureCallApp.new;
+    phone.bundleIdentifier = @"com.apple.mobilephone";
+    FixtureCallApp *faceTime = FixtureCallApp.new;
+    faceTime.bundleIdentifier = @"com.apple.FaceTime";
+    for (NSString *service in @[@"com.apple.avconferenced", @"com.apple.telephonyutilities.callservicesd"]) {
+        fixtureCallService = service;
+        fixtureCallInput = YES;
+        fixtureRunningApps = @[];
+        assert(!JardActiveCalls(nil).count);
+        fixtureRunningApps = @[phone];
+        JardCall *call = JardActiveCalls(nil).firstObject;
+        assert([call.provider isEqual:@"app:phone"] && [call.captureApplication isEqual:service] && call.inputActive);
+        assert([call.identity isEqual:JardMeetingDirectCall(phone.bundleIdentifier).identity]);
+        fixtureRunningApps = @[faceTime];
+        assert([JardActiveCalls(nil).firstObject.provider isEqual:@"app:facetime"]);
+        fixtureRunningApps = @[phone, faceTime];
+        fixtureFrontApp = phone;
+        assert(!JardActiveCalls(nil).count);
+        assert([JardCallAudioActivity(@"app:facetime").firstObject.provider isEqual:@"app:facetime"]);
+        fixtureFrontApp = faceTime;
+        fixtureCallInput = NO;
+        assert(!JardActiveCalls(nil).count);
+        call = JardCallAudioActivity(@"app:phone").firstObject;
+        assert([call.provider isEqual:@"app:phone"] && call.outputActive && !call.inputActive);
+    }
+    fixtureCallService = nil;
+    fixtureRunningApps = nil;
+    fixtureFrontApp = nil;
+    method_exchangeImplementations(running, runningFixture);
+    method_exchangeImplementations(frontmost, frontmostFixture);
+    puts("Phone and FaceTime call audio kept the provider and capture route through shared macOS helpers.");
+}
 
 @interface JardMeetings (Test)
 @property(nonatomic) NSTimeInterval lastPresent;
@@ -801,6 +892,7 @@ static void exerciseProviderSettings(void) {
 
 int main(void) {
     @autoreleasepool {
+        exerciseCallService();
         exerciseCalendar();
         exerciseCalendarMenu();
         exercisePointCalendarEvent();

@@ -54,6 +54,7 @@ from saved_meetings import (
 from sdk_discovery import SDK_MAX_REQUESTS, SDK_MAX_UPLOAD, SDK_VERSION, publish_sdk, remove_sdk, sdk_proof
 from sdk_audio_stream import AudioStream, LEASE_SECONDS, MAX_PACKET_BYTES, StreamError
 
+import httpx
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -71,7 +72,9 @@ from live_preview import (
     CommitAction, LiveWindowPlanner, SkipAction, TentativeAction, finish_live_preview, read_wav_i16_slice, trim_boundary_overlap,
 )
 from rust_speech import (
-    RUMBLE_GGUF_NAME, RustDiarizer, RustSpeechClient, start_bundled_speech, stop_speech_process,
+    COHERE_LANGUAGES, COHERE_MODELS, RUMBLE_GGUF_NAME, RUMBLE_SELECTION,
+    RustDiarizer, RustSpeechClient, cohere_filename, discover_speech_binary, download_cohere_gguf, start_bundled_speech,
+    start_speech_process, stop_speech_process,
 )
 from insights import Insights
 from local_qwen import writing_model_installed
@@ -434,11 +437,54 @@ def rust_speech_client(state) -> RustSpeechClient | None:
     return client
 
 
+def cohere_selection(state, languages):
+    model = getattr(state, "speech_model", RUMBLE_SELECTION)
+    return model if model in COHERE_MODELS and COHERE_LANGUAGES.issuperset(languages or ()) else None
+
+
+def cohere_binary():
+    bundled = Path(__file__).resolve().parents[2] / "Helpers/jaro-speech"
+    return bundled if bundled.is_file() else discover_speech_binary(WORKSPACE_ROOT)
+
+
+async def ensure_cohere_speech(state, selection, *, install=False):
+    lock = state.cohere_speech_locks[selection]
+    async with lock:
+        previous = state.cohere_speech.get(selection)
+        if previous and previous[1].returncode is None:
+            return previous[0]
+        binary = cohere_binary()
+        folder = state.library.root / "speech-models"
+        if binary is None:
+            raise RuntimeError("The selected Cohere model is unavailable.")
+        if previous:
+            await previous[0].close()
+        model = await download_cohere_gguf(folder, selection, allow_download=install)
+        client, process = await start_speech_process(binary, model, idle_unload_seconds=90)
+        state.cohere_speech[selection] = client, process
+        if state.speech_model_error == selection:
+            state.speech_model_error = None
+        return client
+
+
+async def selected_cohere_speech(state, languages):
+    selection = cohere_selection(state, languages)
+    if selection is None or state.speech_model_error == selection:
+        return None
+    try:
+        return await ensure_cohere_speech(state, selection)
+    except (OSError, ValueError, RuntimeError, TimeoutError):
+        if state.speech_model_error != selection:
+            logger.warning("Could not start %s. Using Rumble2 Flash.", selection, exc_info=True)
+        state.speech_model_error = selection
+        return None
+
+
 def schedule_prewarm(state) -> bool:
     if getattr(state, "draining", False):
         return False
     rust = rust_speech_client(state)
-    if rust is not None:
+    if cohere_selection(state, ()) or rust is not None:
         current = getattr(state, "prewarm_task", None)
         if current is not None and not current.done():
             return False
@@ -446,7 +492,12 @@ def schedule_prewarm(state) -> bool:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return False
-        state.prewarm_task = loop.create_task(rust.prewarm())
+        async def prewarm_selected():
+            client = await selected_cohere_speech(state, ()) or rust
+            if client is not None:
+                await client.prewarm()
+
+        state.prewarm_task = loop.create_task(prewarm_selected())
         return True
     if getattr(state, "status", None) != "ready":
         return False
@@ -741,6 +792,12 @@ async def lifespan(app: FastAPI):
             windows_screen = windows_screen_helper() is not None
     with open_library(root) as library:
         app.state.library = library
+        with library.connection() as db:
+            saved_model = db.execute("SELECT model FROM speech_model_preference WHERE id=1").fetchone()
+        app.state.speech_model = saved_model[0] if saved_model and saved_model[0] in COHERE_MODELS else RUMBLE_SELECTION
+        app.state.cohere_speech_locks = {selection: asyncio.Lock() for selection in COHERE_MODELS}
+        app.state.cohere_speech = {}
+        app.state.speech_model_setup = app.state.speech_model_error = None
         app.state.screen_draft_dir = None
         app.state.portable_recorder = recorder
         app.state.portable_meeting_recorder = meeting_recorder
@@ -1014,6 +1071,9 @@ async def lifespan(app: FastAPI):
                 await speech.close()
             if process := getattr(state, "rust_speech_process", None):
                 await stop_speech_process(process)
+            for speech, process in state.cohere_speech.values():
+                await speech.close()
+                await stop_speech_process(process)
             if cleanup := getattr(state, "stupase_cleanup", None):
                 await cleanup.close()
             await app.state.insights.close()
@@ -1221,6 +1281,70 @@ async def status(request: Request, challenge: str = Query("", max_length=64)):
         "diarization": diarization_ready(request.app.state),
         **({"modelSetup": setup} if (setup := getattr(request.app.state, "model_setup", None)) else {}),
     }
+
+
+def speech_model_settings(state):
+    installed = []
+    folder = state.library.root / "speech-models"
+    for model, (_, _, size, _) in COHERE_MODELS.items():
+        with suppress(OSError):
+            if (folder / cohere_filename(model)).stat().st_size == size:
+                installed.append(model)
+    pending = state.speech_model_setup
+    progress = 0
+    if pending in COHERE_MODELS and pending not in installed:
+        partial = (folder / cohere_filename(pending)).with_suffix(".partial")
+        with suppress(OSError):
+            progress = min(100, 100 * partial.stat().st_size // COHERE_MODELS[pending][2])
+    return {
+        "model": state.speech_model, "cohereAvailable": cohere_binary() is not None,
+        "installed": installed, "pending": pending, "progress": progress, "error": state.speech_model_error,
+        "supportedLanguages": {RUMBLE_SELECTION: sorted(LANGUAGES), **{
+            model: sorted(COHERE_LANGUAGES) for model in COHERE_MODELS
+        }},
+    }
+
+
+def save_speech_model(state, model):
+    with state.library.connection() as db:
+        db.execute("""INSERT INTO speech_model_preference(id, model) VALUES(1, ?)
+                   ON CONFLICT(id) DO UPDATE SET model=excluded.model""", (model,))
+    state.speech_model = model
+
+
+async def activate_cohere_speech(state, model):
+    try:
+        await ensure_cohere_speech(state, model, install=True)
+        save_speech_model(state, model)
+    except (OSError, RuntimeError, ValueError, TimeoutError, sqlite3.Error):
+        logger.exception("Could not set up %s.", model)
+        state.speech_model_error = model
+    finally:
+        state.speech_model_setup = None
+
+
+@app.get("/api/settings/speech-model")
+async def get_speech_model(request: Request):
+    check_client(request)
+    return speech_model_settings(request.app.state)
+
+
+@app.put("/api/settings/speech-model")
+async def set_speech_model(request: Request, model: Annotated[Literal["rumble", "cohere-nano", "cohere"], Body(embed=True)]):
+    if request.headers.get("origin") != URL:
+        raise HTTPException(403, "Open Jaro on this computer.")
+    state = request.app.state
+    if state.draining or state.speech_model_setup is not None:
+        raise HTTPException(409, "Jaro cannot change the speech model right now.")
+    if model in COHERE_MODELS and cohere_binary() is None:
+        raise HTTPException(503, "Cohere Transcribe 2 needs the Jaro speech runtime.")
+    state.speech_model_error = None
+    if model in COHERE_MODELS:
+        state.speech_model_setup = model
+        start_job(state, activate_cohere_speech(state, model))
+    else:
+        save_speech_model(state, model)
+    return speech_model_settings(state)
 
 
 def model_setup_owner(request: Request):
@@ -3379,27 +3503,29 @@ def ensure_cpu_aligner(state):
 async def _decode_pcm_rust(
     state, client, pcm: bytes, languages, speakers=None, offset=0, live=False, vocabulary=(), *,
     timed_output=False, dictation=False, measure_inference=False, screen_nonspeech=False,
-    speech_prefix_samples=None, queued_at=None,
+    speech_prefix_samples=None, queued_at=None, native_timing=False,
 ):
     import numpy as np
-    from speaker_alignment import word_records
+    from speaker_alignment import native_word_spans, word_records
 
     audio = np.frombuffer(pcm, dtype="<f4")
     if not np.isfinite(audio).all():
         raise ValueError("Audio contains invalid samples.")
     duration = len(pcm) / (4 * SAMPLE_RATE)
+    empty = {"text": "", "language": None, "segments": [], "words": []}
+    if measure_inference:
+        empty.update(inferenceNs=0, speechQueueNs=0)
     if not len(audio) or float(np.max(np.abs(audio))) < 0.001:
         if live and speakers:
             await run_in_threadpool(speakers.push, pcm, offset)
             state.diarizer_last_used = time.monotonic()
-        result = {"text": "", "language": None, "segments": [], "words": []}
         if speakers and not live:
-            result["activity"] = await run_in_threadpool(speakers.intervals, offset, duration)
-        return result
+            empty["activity"] = await run_in_threadpool(speakers.intervals, offset, duration)
+        return empty
 
     want_timing = not live or speakers is not None or timed_output
-    aligner = ensure_cpu_aligner(state) if (want_timing or screen_nonspeech) else None
-    include_ln_post = bool((want_timing or screen_nonspeech) and aligner is not None)
+    aligner = ensure_cpu_aligner(state) if not native_timing and (want_timing or screen_nonspeech) else None
+    include_ln_post = want_timing if native_timing else aligner is not None
     screen_prefix = (
         screen_nonspeech
         and speech_prefix_samples is not None
@@ -3410,13 +3536,21 @@ async def _decode_pcm_rust(
         if live and speakers:
             await run_in_threadpool(speakers.push, pcm, offset)
             state.diarizer_last_used = time.monotonic()
-        result = {"text": "", "language": None, "segments": [], "words": []}
         if speakers and not live:
-            result["activity"] = await run_in_threadpool(speakers.intervals, offset, duration)
-        return result
+            empty["activity"] = await run_in_threadpool(speakers.intervals, offset, duration)
+        return empty
 
     async with state.inference.turn(dictation=dictation):
         queue_ns = time.monotonic_ns() - queued_at if queued_at is not None else None
+        started = time.monotonic_ns() if measure_inference else None
+        reply = await client.transcribe_pcm_aligned(
+            pcm,
+            languages=tuple(languages or ()),
+            vocabulary=tuple(vocabulary or ()),
+            # When neural CTC blank screening is active, skip the coarser energy gate.
+            screen_speech=bool(screen_nonspeech and aligner is None),
+            include_ln_post=include_ln_post,
+        )
         if live and speakers:
             try:
                 await run_in_threadpool(speakers.push, pcm, offset)
@@ -3424,18 +3558,8 @@ async def _decode_pcm_rust(
             except Exception:
                 # Never let a speaker-tracking hiccup abort ASR or trigger PyTorch fallback.
                 logger.warning("Live speaker update skipped for an audio block.", exc_info=True)
-        started = time.monotonic_ns() if measure_inference else None
-        reply = await client.transcribe_pcm_aligned(
-            pcm,
-            languages=tuple(languages or ()),
-            vocabulary=tuple(vocabulary or ()),
-            # When neural CTC blank screening is active (`include_ln_post=True`),
-            # skip the coarser RMS energy gate so quiet speakers are never dropped.
-            screen_speech=bool(screen_nonspeech and not include_ln_post),
-            include_ln_post=include_ln_post,
-        )
         text = reply["text"]
-        language = reply["language"]
+        language = reply["language"] or (LANGUAGES[languages[0]] if native_timing and len(languages or ()) == 1 else None)
         ln_post = reply["ln_post"]
         words = []
         if screen_nonspeech and text and aligner is not None and ln_post is not None:
@@ -3460,6 +3584,8 @@ async def _decode_pcm_rust(
             except (RuntimeError, ValueError, ArithmeticError):
                 logger.warning("Word timing was unavailable for an audio block.")
                 words = []
+        if native_timing and want_timing:
+            words = native_word_spans(text, reply["words"])
         elapsed = time.monotonic_ns() - started if started is not None else None
         if speakers:
             segments, word_times = await run_in_threadpool(
@@ -3482,6 +3608,16 @@ async def decode_pcm(state, pcm: bytes, languages, speakers=None, offset=0, live
                      timed_output=False, dictation=False, measure_inference=False, screen_nonspeech=False,
                      speech_prefix_samples=None):
     queued_at = time.monotonic_ns() if measure_inference else None
+    if cohere := await selected_cohere_speech(state, languages):
+        try:
+            return await _decode_pcm_rust(
+                state, cohere, pcm, languages, speakers=speakers, offset=offset, live=live,
+                vocabulary=vocabulary, timed_output=timed_output, dictation=dictation,
+                measure_inference=measure_inference, screen_nonspeech=screen_nonspeech,
+                speech_prefix_samples=speech_prefix_samples, queued_at=queued_at, native_timing=True,
+            )
+        except httpx.HTTPError:
+            logger.warning("Cohere speech failed. Falling back to the default speech path.", exc_info=True)
     rust = rust_speech_client(state)
     if (rust is not None and callable(getattr(rust, "transcribe_pcm_aligned", None))
             and not os.environ.get("JARD_FORCE_PYTORCH_ASR")):
@@ -4018,7 +4154,8 @@ async def preview_portable_recording(state, capture, languages, diarization):
                     continue
                 async with state.insights.model.audio_priority():
                     result = None
-                    if len(languages) <= 1 and (rust := rust_speech_client(state)) is not None:
+                    if (not cohere_selection(state, languages) and len(languages) <= 1
+                            and (rust := rust_speech_client(state)) is not None):
                         try:
                             result = await rust.transcribe_pcm(
                                 pcm,
@@ -6463,7 +6600,7 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
         if boost:
             pcm = boost_microphone(pcm)
         rust = rust_speech_client(state)
-        if rust is not None and "speech_prefix_samples" not in options:
+        if rust is not None and not cohere_selection(state, languages) and "speech_prefix_samples" not in options:
             for attempt in range(2):
                 try:
                     started = time.monotonic_ns()
@@ -6593,7 +6730,11 @@ async def native_speech_endpoint(request: Request):
     if "origin" in request.headers:
         raise HTTPException(403, "Use native endpoints from a trusted local process.")
     check_native(request)
-    rust = rust_speech_client(request.app.state)
+    state = request.app.state
+    languages = transcription_languages(request, require_ready=False)
+    # Cohere uses staged rolling previews so dictation doesn't hold the
+    # helper's stream worker between audio chunks needed by the meeting.
+    rust = None if cohere_selection(state, languages) else rust_speech_client(state)
     if rust is None:
         return JSONResponse({"url": None, "token": None}, headers={"Cache-Control": "no-store"})
     return JSONResponse({"url": rust.base_url, "token": rust.token}, headers={"Cache-Control": "no-store"})
@@ -7011,14 +7152,15 @@ async def preview_stage(request: Request, key: UUID, start: int = Query(ge=0, le
         pcm, _ = await run_in_threadpool(reduce_mixed_echo, pcm, source_tracks(path), start, MEETING_RATE)
     vocabulary = () if dictation else await speech_vocabulary(state)
     async with state.insights.model.audio_priority():
-        if dictation and (rust := rust_speech_client(state)) is not None:
+        if dictation and not cohere_selection(state, languages) and (rust := rust_speech_client(state)) is not None:
             try:
                 result = await rust.transcribe_pcm(pcm, languages=languages)
                 return {**result, "segments": [], "words": [], "activity": []}
             except (httpx.HTTPError, ValueError):
                 logger.debug("Rust dictation preview unavailable.", exc_info=True)
         if tentative and not dictation:
-            if len(languages) <= 1 and (rust := rust_speech_client(state)) is not None:
+            if (not cohere_selection(state, languages) and len(languages) <= 1
+                    and (rust := rust_speech_client(state)) is not None):
                 try:
                     result = await rust.transcribe_pcm(
                         pcm,
