@@ -1,4 +1,5 @@
 import asyncio
+import json
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
@@ -379,6 +380,67 @@ class NoteStorageTests(unittest.TestCase):
                           "Edited legacy overview", ready["version"]["markdown"])
             self.assertEqual(selection(db, self.key)["version"]["summary"], "Edited legacy overview")
 
+    def test_explicit_legacy_preference_supports_single_tab_regeneration_and_updates(self):
+        self.complete("en", "English base")
+        self.choose("ar")
+        self.complete("ar", "ملخص قديم")
+        with self.store.connection() as db:
+            legacy_body = version("arz", "ملخص قديم")
+            legacy_body["topics"] = [{"label": "موضوع أصلي", "detail": "تفصيل أصلي", "start": 0.0, "end": 1.0}]
+            db.execute("UPDATE overviews SET lang='arz', body=? WHERE id=? AND lang='ar'",
+                       (json.dumps(legacy_body, ensure_ascii=False), self.key))
+            db.execute("UPDATE notes SET base='en', preference='arz', displayed='arz' WHERE id=?", (self.key,))
+
+            # Opening the session displays Arabic while targeting the existing legacy row.
+            state = selection(db, self.key)
+            self.assertEqual((state["preference"], state["target"], state["status"]), ("ar", "arz", "ready"))
+            self.assertEqual(state["version"]["language"], "arz")
+
+            # Single-tab overview regeneration under the canonical `ar` preference reuses `arz` without creating `ar`.
+            queued = selection(db, self.key, "ar", regenerate="overview")
+            self.assertEqual((queued["preference"], queued["target"], queued["status"], queued["scope"]),
+                             ("ar", "arz", "queued", "overview"))
+            self.assertIsNone(db.execute("SELECT 1 FROM overviews WHERE id=? AND lang='ar'", (self.key,)).fetchone())
+            publish(db, self.key, "arz", {**version("ar", "ملخص محدث"), "summary": "ملخص محدث"})
+            updated = selection(db, self.key)
+            self.assertEqual((updated["status"], updated["target"], updated["version"]["language"]), ("ready", "arz", "arz"))
+            self.assertEqual(updated["version"]["summary"], "ملخص محدث")
+            self.assertEqual(updated["version"]["topics"][0]["label"], "موضوع أصلي")
+
+            # Single-tab timeline regeneration also updates the `arz` row in place and keeps the overview.
+            timeline = selection(db, self.key, "ar", regenerate="timeline")
+            self.assertEqual((timeline["target"], timeline["status"], timeline["scope"]), ("arz", "queued", "timeline"))
+            new_timeline = {**version("ar", "ignored"), "summary": "ignored summary"}
+            new_timeline["topics"] = [{"label": "موضوع جديد", "detail": "تفصيل جديد", "start": 0.0, "end": 1.0}]
+            publish(db, self.key, "arz", new_timeline)
+            after_timeline = selection(db, self.key)
+            self.assertEqual(after_timeline["version"]["summary"], "ملخص محدث")
+            self.assertEqual(after_timeline["version"]["topics"][0]["label"], "موضوع جديد")
+
+            # Switching away to English and back to Arabic reuses the saved `arz` row and keeps `displayed` in sync.
+            english = selection(db, self.key, "en")
+            self.assertEqual((english["preference"], english["target"], english["version"]["language"]), ("en", "en", "en"))
+            back = selection(db, self.key, "ar")
+            self.assertEqual((back["preference"], back["target"], back["status"], back["version"]["language"]),
+                             ("ar", "arz", "ready", "arz"))
+
+            # Personal-notes refresh targets `arz` with `overview` scope and publishes cleanly.
+            personal = selection(db, self.key, "ar", update_personal=True)
+            self.assertEqual((personal["target"], personal["status"], personal["scope"]), ("arz", "queued", "overview"))
+            publish(db, self.key, "arz", {**version("ar", "ملخص مع الملاحظات"), "summary": "ملخص مع الملاحظات"})
+            self.assertEqual(selection(db, self.key)["version"]["summary"], "ملخص مع الملاحظات")
+
+            # Full base regeneration queues the active `arz` translation and restores `displayed='arz'` on publish.
+            db.execute("UPDATE notes SET displayed='en' WHERE id=?", (self.key,))
+            selection(db, self.key, "auto", regenerate=True)
+            db.execute("UPDATE notes SET preference='ar' WHERE id=?", (self.key,))
+            publish(db, self.key, "en", version("en", "English refreshed"))
+            arz_status = db.execute("SELECT status FROM overviews WHERE id=? AND lang='arz'", (self.key,)).fetchone()["status"]
+            self.assertEqual(arz_status, "queued")
+            publish(db, self.key, "arz", version("ar", "ملخص بعد تحديث الأصل"))
+            self.assertEqual(db.execute("SELECT displayed FROM notes WHERE id=?", (self.key,)).fetchone()["displayed"], "arz")
+            self.assertIsNone(db.execute("SELECT 1 FROM overviews WHERE id=? AND lang='ar'", (self.key,)).fetchone())
+
 
 class FakeWriter:
     def __init__(self):
@@ -623,3 +685,53 @@ class ChatPersistenceTests(unittest.IsolatedAsyncioTestCase):
                     queued = db.execute("SELECT queued_personal FROM overviews WHERE id=?", (draft_id,)).fetchone()[0]
                     self.assertEqual(queued, "Trailing note before start")
                     self.assertTrue(selection(db, draft_id)["notesChanged"])
+
+    async def test_explicit_legacy_overview_routes_regenerate_and_edit_in_place(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SessionStore(Path(directory) / "library")
+            audio = Path(directory) / "legacy.wav"
+            audio.write_bytes(b"audio")
+            key, _ = store.create(audio, "legacy.wav", "audio/wav", {"recording": False, "diarization": False}, 5)
+            store.append(key, {"text": "Friday review", "language": "English", "words": [], "segments": []}, 5)
+            store.finish(key)
+            with store.connection() as db:
+                selection(db, key)
+                publish(db, key, "en", version("en", "English base"))
+                selection(db, key, "ar")
+                publish(db, key, "ar", version("ar", "ملخص قديم"))
+                db.execute("UPDATE overviews SET lang='arz', body=? WHERE id=? AND lang='ar'",
+                           (json.dumps(version("arz", "ملخص قديم"), ensure_ascii=False), key))
+                db.execute("UPDATE notes SET preference='arz', displayed='arz' WHERE id=?", (key,))
+
+            app = FastAPI()
+            app.include_router(router)
+            app.state.library = store
+            app.state.insights = FakeWriter()
+            app.state.insights.wake = asyncio.Event()
+            url = f"/api/sessions/{key}/overview"
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://localhost"
+            ) as client:
+                initial = (await client.get(url)).raise_for_status().json()
+                self.assertEqual((initial["preference"], initial["target"], initial["status"]), ("ar", "arz", "ready"))
+                self.assertEqual(initial["version"]["language"], "arz")
+
+                regen = (await client.post(url, json={"language": "ar", "regenerate": "overview"})).raise_for_status().json()
+                self.assertEqual((regen["preference"], regen["target"], regen["status"], regen["scope"]),
+                                 ("ar", "arz", "queued", "overview"))
+                self.assertTrue(app.state.insights.wake.is_set())
+
+                with store.connection() as db:
+                    publish(db, key, "arz", {**version("ar", "ملخص محدث"), "summary": "ملخص محدث"})
+                after = (await client.get(url)).raise_for_status().json()
+                self.assertEqual(after["status"], "ready")
+                self.assertEqual(after["version"]["language"], "arz")
+                self.assertEqual(after["version"]["summary"], "ملخص محدث")
+
+                edited = (await client.put(url, json={
+                    "language": after["version"]["language"],
+                    "revision": after["editRevision"],
+                    "summary": "ملخص معدل يدوياً",
+                    "markdown": after["version"]["markdown"],
+                })).raise_for_status().json()
+                self.assertEqual(edited["version"]["summary"], "ملخص معدل يدوياً")

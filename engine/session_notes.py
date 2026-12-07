@@ -24,6 +24,31 @@ CODES.update({"standard arabic": "ar", "chinese": "zh-Hans", "filipino": "tl", "
 def canonical_language(code):
     return LEGACY_LANGUAGES.get(code, code)
 
+
+def stored_language(db, key, lang, row):
+    """Resolve the overview row for a preference, keeping a saved or queued legacy row when no canonical row exists."""
+    if lang == "auto":
+        return row["base"]
+    if db.execute("SELECT 1 FROM overviews WHERE id=? AND lang=?", (key, lang)).fetchone():
+        return lang
+    candidates = [
+        code for code in (row["preference"], row["displayed"], row["base"])
+        if code and code != lang and canonical_language(code) == lang
+    ]
+    for code in dict.fromkeys(candidates):
+        if db.execute(
+            "SELECT 1 FROM overviews WHERE id=? AND lang=? AND (body IS NOT NULL OR status='queued')",
+            (key, code),
+        ).fetchone():
+            return code
+    for (existing,) in db.execute(
+        "SELECT lang FROM overviews WHERE id=? AND (body IS NOT NULL OR status='queued') ORDER BY rowid DESC",
+        (key,),
+    ):
+        if existing != lang and canonical_language(existing) == lang:
+            return existing
+    return lang
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS notes (
  id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
@@ -147,7 +172,15 @@ def initialize(db, key, *, refinalize=False):
         db.execute("DELETE FROM window_notes WHERE id=?", (key,))
         db.execute("UPDATE notes SET revision=?,base=? WHERE id=?", (PIPELINE_REVISION, base, key))
         db.execute("UPDATE overviews SET status='stale',error=NULL WHERE id=?", (key,))
+        canonical_pref = canonical_language(pref)
+        if canonical_pref == "auto" or canonical_pref not in LANGUAGES:
+            pref = "auto"
+        else:
+            pref = stored_language(db, key, canonical_pref, prior)
     else:
+        pref = canonical_language(pref)
+        if pref != "auto" and pref not in LANGUAGES:
+            pref = "auto"
         if prior:
             db.execute("UPDATE chat_turns SET status='stopped' WHERE id=? AND status='streaming'", (key,))
             db.execute("DELETE FROM notes WHERE id=?", (key,))
@@ -217,7 +250,7 @@ def selection(db, key, lang=None, retry=False, *, regenerate=False, update_perso
         return None
     if lang is not None:
         lang = canonical_language(lang)
-        target = row["base"] if lang == "auto" else lang
+        target = stored_language(db, key, lang, row)
         db.execute("UPDATE notes SET preference=? WHERE id=?", (lang, key))
         if db.execute("SELECT 1 FROM overviews WHERE id=?", (key,)).fetchone():
             context = personal_notes.as_context(db, key)
@@ -267,8 +300,8 @@ def selection(db, key, lang=None, retry=False, *, regenerate=False, update_perso
         if not has_saved:
             preference = "auto"
     base = canonical_language(row["base"])
-    # Auto always refers to the stored base job, including bases from older catalogs.
-    target = row["base"] if preference == "auto" else preference
+    # Auto always refers to the stored base job, and explicit preferences reuse saved legacy rows.
+    target = stored_language(db, key, preference, row)
     item = db.execute("SELECT status,error,scope,published_personal,queued_personal,body FROM overviews WHERE id=? AND lang=?", (key, target)).fetchone()
     display_lang = target if preference != row["preference"] and item and item["body"] else row["displayed"]
     display = db.execute(
@@ -349,18 +382,19 @@ def publish(db, key, target, version):
            published_personal=excluded.published_personal""",
         (key, actual, version["title"], json.dumps(version, ensure_ascii=False), generation, context, fingerprint),
     )
-    note = db.execute("SELECT base,preference FROM notes WHERE id=?", (key,)).fetchone()
+    note = db.execute("SELECT base,preference,displayed FROM notes WHERE id=?", (key,)).fetchone()
+    preferred = stored_language(db, key, canonical_language(note["preference"]), note)
     if generation and not scope and actual == note["base"]:
         # Mark translations stale only after successful publication. Keep old bodies readable on failure.
         db.execute("""UPDATE overviews SET generation=generation+1,error=NULL,scope=NULL,
                      status=CASE WHEN lang=? OR status IN ('queued','blocked') THEN 'queued' ELSE 'stale' END
-                     WHERE id=? AND lang!=?""", (note["preference"], key, actual))
+                     WHERE id=? AND lang!=?""", (preferred, key, actual))
     if actual == note["base"]:
         db.execute("UPDATE overviews SET status='queued',error=NULL WHERE id=? AND status='blocked'", (key,))
     db.execute(
         """UPDATE notes SET displayed=? WHERE id=? AND
-               (displayed IS NULL OR preference=? OR (preference='auto' AND base=?))""",
-        (actual, key, actual, actual),
+               (displayed IS NULL OR ?=? OR (preference='auto' AND base=?))""",
+        (actual, key, actual, preferred, actual),
     )
 
 
