@@ -94,7 +94,7 @@ from engine_lifecycle import (
     HOST, PORT, URL, API_VERSION, ClientLeases, begin_draining, desktop_control_path, engine_proof, install_token, library_id, library_path,
     open_browser_workspace, running_engine, startup_lock,
 )
-from engine_paths import WORKSPACE_ROOT
+from engine_paths import WORKSPACE_ROOT, daemon_temp_env, sanitize_tempdir, temporary_directory
 
 DIST = WORKSPACE_ROOT / "dist"
 MAX_BYTES = MAX_SAMPLES * 4
@@ -3818,7 +3818,7 @@ async def save_upload(request: Request, source: Path, *, maximum=None):
 @app.post("/api/playback")
 async def playback(request: Request, saved: UUID | None = None, track: Literal["mic", "system"] | None = None):
     check_audio_request(request)
-    folder = tempfile.TemporaryDirectory(prefix="soundfolio-player-")
+    folder = temporary_directory(prefix="soundfolio-player-")
     source = Path(folder.name) / "source"
     target = source.with_suffix(".m4a")
     try:
@@ -7198,6 +7198,7 @@ def start_in_background(*, open_page: bool):
                 process = subprocess.Popen(
                     [sys.executable, str(Path(__file__).resolve()), "--serve"], cwd=WORKSPACE_ROOT,
                     stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+                    env=daemon_temp_env(os.environ),
                 )
             deadline = time.monotonic() + 60
             while True:
@@ -7358,6 +7359,8 @@ def main():
 
     from portable_workspace import configure_shared_workspace
 
+    if args.serve:
+        sanitize_tempdir()
     configure_shared_workspace(app, URL, PORT)
     app.mount("/", StaticFiles(directory=DIST, html=True), name="ui")
     server = uvicorn.Server(uvicorn.Config(app, host=HOST, port=PORT, access_log=False, ws="none",

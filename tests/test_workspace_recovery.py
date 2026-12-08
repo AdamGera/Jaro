@@ -146,3 +146,72 @@ class WorkspaceRecoveryTests(unittest.IsolatedAsyncioTestCase):
                     engine.assert_not_called()
                 self.assertEqual(await bridge.dispatch("jard.updateQuiesce", {}), {"ready": True})
                 engine.assert_called_once()
+
+    async def test_close_quiesces_idle_engine_and_falls_back_to_detach_when_busy(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        install_token(root)
+        for quiesce_code, expected_paths in (
+            (202, lambda cid: [("POST", f"/api/native/update-quiesce/{cid}")]),
+            (409, lambda cid: [("POST", f"/api/native/update-quiesce/{cid}"), ("DELETE", f"/api/clients/{cid}")]),
+        ):
+            requests = []
+
+            def respond(request, code=quiesce_code):
+                requests.append((request.method, request.url.path))
+                if request.url.path.startswith("/api/native/update-quiesce/"):
+                    return httpx.Response(code)
+                return httpx.Response(204)
+
+            with self.subTest(quiesce_code=quiesce_code):
+                async with httpx.AsyncClient(base_url=mac_bridge.URL, transport=httpx.MockTransport(respond)) as client:
+                    with patch.object(mac_bridge, "library_path", return_value=root):
+                        bridge = mac_bridge.MacBridge(root, client)
+                    bridge.connected = True
+                    bridge.automatic_annotations.close = AsyncMock()
+                    bridge.close_control = AsyncMock()
+                    bridge.reconcile_warm = AsyncMock()
+                    with patch.object(mac_bridge, "write_event"):
+                        await bridge.close()
+                    self.assertEqual(requests, expected_paths(bridge.client_id))
+
+    async def test_prepare_waits_for_draining_engine_and_starts_fresh_engine(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        token = install_token(root)
+        requests = []
+        draining = True
+
+        def respond(request):
+            requests.append((request.method, request.url.path))
+            if request.url.path == "/":
+                return httpx.Response(200)
+            if request.url.path.startswith("/api/clients/"):
+                return httpx.Response(409 if draining else 204)
+            raise AssertionError(f"Unexpected request: {request.method} {request.url.path}")
+
+        async def launch(_, action):
+            nonlocal draining
+            if action == "model-status":
+                return '{"ready": true}'
+            self.assertEqual(action, "start")
+            draining = False
+
+        async with httpx.AsyncClient(base_url=mac_bridge.URL, transport=httpx.MockTransport(respond)) as client:
+            with patch.object(mac_bridge, "library_path", return_value=root):
+                bridge = mac_bridge.MacBridge(root, client)
+            bridge.start_control = AsyncMock()
+            bridge.wait_for_engine_exit = AsyncMock()
+            bridge.automatic_annotations.resume = AsyncMock()
+            bridge.lease_task = object()
+            with patch.object(mac_bridge, "running_engine", return_value={"status": "ready"}), \
+                    patch.object(mac_bridge, "run_helper", side_effect=launch), \
+                    patch.object(mac_bridge, "send") as send:
+                self.assertEqual(await bridge.prepare(), {"ready": True})
+                self.assertTrue(bridge.connected)
+                bridge.wait_for_engine_exit.assert_awaited_once()
+                send.assert_called_once_with({"navigate": "app", "workspaceKey": workspace_key(token)})
+                self.assertEqual(requests, [
+                    ("GET", "/"),
+                    ("POST", f"/api/clients/{bridge.client_id}"),
+                    ("GET", "/"),
+                    ("POST", f"/api/clients/{bridge.client_id}"),
+                ])

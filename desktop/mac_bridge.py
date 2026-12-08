@@ -261,14 +261,29 @@ class MacBridge:
             raise ValueError("Jaro is preparing to restart.")
         # Never pass a token or expose native controls to an unrelated local service.
         existing = await asyncio.to_thread(running_engine)
+        attached = False
         if existing:
             self.http.headers["X-Jard-Token"] = read_native_token(self.root)
-            response = await self.http.get("/", timeout=5)
-            if response.status_code in (500, 503) and not self.connected:
-                await self.recover_workspace()
+            try:
+                response = await self.http.get("/", timeout=5)
+                if response.status_code in (500, 503) and not self.connected:
+                    await self.recover_workspace()
+                    existing = None
+                else:
+                    response.raise_for_status()
+                    await self.api("POST", "clients/" + self.client_id)
+                    attached = True
+            except httpx.HTTPStatusError as error:
+                if (error.response.status_code != 409 or self.connected
+                        or error.request.url.path != f"/api/clients/{self.client_id}"):
+                    raise
+                await self.wait_for_engine_exit()
                 existing = None
-            else:
-                response.raise_for_status()
+            except (httpx.ConnectError, httpx.RemoteProtocolError):
+                if self.connected:
+                    raise
+                await self.wait_for_engine_exit()
+                existing = None
         if not existing:
             status = json.loads(
                 await run_helper(self.helpers / "jard-engine", "model-status")
@@ -281,7 +296,8 @@ class MacBridge:
             self.http.headers["X-Jard-Token"] = read_native_token(self.root)
             response = await self.http.get("/", timeout=5)
             response.raise_for_status()
-        await self.api("POST", "clients/" + self.client_id)
+        if not attached:
+            await self.api("POST", "clients/" + self.client_id)
         if not self.connected:
             write_event("desktop", "connected")
         self.connected = True
@@ -2832,8 +2848,13 @@ class MacBridge:
             with contextlib.suppress(asyncio.CancelledError):
                 await self.lease_task
         if self.connected:
-            with contextlib.suppress(httpx.HTTPError):
-                await self.api("DELETE", "clients/" + self.client_id)
+            stopped = False
+            with contextlib.suppress(httpx.HTTPError, OSError):
+                await self.api("POST", "native/update-quiesce/" + self.client_id, timeout=3)
+                stopped = True
+            if not stopped:
+                with contextlib.suppress(httpx.HTTPError):
+                    await self.api("DELETE", "clients/" + self.client_id)
             write_event("desktop", "disconnected")
         if self._speech_http is not None:
             await self._speech_http.aclose()

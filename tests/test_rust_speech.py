@@ -829,6 +829,67 @@ class RustSpeechTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_start_speech_process_recovers_after_cached_tmpdir_is_removed(self):
+        import os
+        import tempfile
+        import engine_paths
+
+        previous_tempdir = tempfile.tempdir
+        previous_env = {key: os.environ.get(key) for key in ("TMPDIR", "TEMP", "TMP")}
+        captured_env = {}
+
+        async def fake_spawn(*args, **kwargs):
+            captured_env.update(kwargs.get("env") or {})
+            ready = Path(args[args.index("--ready-file") + 1])
+            self.assertTrue(ready.parent.is_dir())
+            ready.write_text("43210")
+            return SimpleNamespace(returncode=None, stdin=None, terminate=lambda: None, kill=lambda: None,
+                                   wait=AsyncMock(return_value=0))
+
+        try:
+            ephemeral = Path(tempfile.mkdtemp(prefix="jaro-ephemeral-test-"))
+            os.environ["TMPDIR"] = str(ephemeral)
+            tempfile.tempdir = str(ephemeral)
+            ephemeral.rmdir()
+
+            async def run():
+                with patch.object(asyncio, "create_subprocess_exec", side_effect=fake_spawn):
+                    client, _ = await rust_speech.start_speech_process(Path("/bin/echo"), Path("/tmp/model.gguf"))
+                    try:
+                        self.assertEqual(client.base_url, "http://127.0.0.1:43210")
+                    finally:
+                        await client.close()
+
+            asyncio.run(run())
+            self.assertNotEqual(captured_env.get("TMPDIR"), str(ephemeral))
+            if "TMPDIR" in captured_env:
+                self.assertTrue(Path(captured_env["TMPDIR"]).is_dir())
+            self.assertTrue(Path(tempfile.gettempdir()).is_dir())
+        finally:
+            tempfile.tempdir = previous_tempdir
+            for key, value in previous_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_daemon_temp_env_replaces_ephemeral_macos_tmpdir_unless_isolated(self):
+        import engine_paths
+
+        with TemporaryDirectory() as live_dir, TemporaryDirectory() as system_dir:
+            missing = str(Path(live_dir) / "vanished")
+            with patch.object(engine_paths.sys, "platform", "darwin"), \
+                    patch.object(engine_paths, "darwin_user_temp_dir", return_value=system_dir):
+                normal = engine_paths.daemon_temp_env({"TMPDIR": live_dir, "TEMP": live_dir})
+                self.assertEqual(normal["TMPDIR"], system_dir)
+                self.assertNotIn("TEMP", normal)
+
+                isolated = engine_paths.daemon_temp_env({"TMPDIR": live_dir, "RUMBLE_DATA_DIR": live_dir})
+                self.assertEqual(isolated["TMPDIR"], live_dir)
+
+                dead_isolated = engine_paths.daemon_temp_env({"TMPDIR": missing, "RUMBLE_DATA_DIR": live_dir})
+                self.assertNotIn("TMPDIR", dead_isolated)
+
 
 if __name__ == "__main__":
     unittest.main()

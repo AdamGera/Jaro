@@ -14,13 +14,13 @@ import os
 import shutil
 import struct
 from secrets import token_hex
-from tempfile import TemporaryDirectory
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+from engine_paths import temporary_directory
 from rumble_model import LANGUAGES, SAMPLE_RATE, language_prompt
 
 
@@ -711,7 +711,7 @@ async def start_bundled_speech(
 
 async def start_speech_process(binary: Path, model: Path, *, idle_unload_seconds: int | None = None):
     token = token_hex(32)
-    with TemporaryDirectory(prefix="jaro-speech-") as folder:
+    with temporary_directory(prefix="jaro-speech-") as folder:
         ready = Path(folder) / "port"
         options = ["--idle-unload-secs", str(idle_unload_seconds)] if idle_unload_seconds else []
         process = await asyncio.create_subprocess_exec(

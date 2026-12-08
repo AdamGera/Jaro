@@ -1,5 +1,12 @@
 # Jaro release notes
 
+## 0.0.19 · December 8, 2026
+
+### Bug fixes
+
+- Switching to Cohere Transcribe 2 or Cohere Transcribe 2 Nano no longer fails if the temporary directory inherited at launch is later removed. The background engine now pins its temporary directory to macOS’s persistent per-user temp folder and recovers automatically if a cached temporary directory disappears.
+- Quitting Jaro on macOS now stops the idle local engine immediately when no other Jaro tabs, clients, or background jobs are active, and reopening right after quitting waits cleanly for the previous engine to finish shutting down before starting a fresh one.
+
 ## 0.0.18 · December 7, 2026
 
 ### Workspaces

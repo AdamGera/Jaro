@@ -22,6 +22,7 @@ import httpx
 import regex
 
 from dictation_cleanup import clean_speech, english_dictation
+from engine_paths import temporary_directory
 from output_transform_catalog import inspect_catalog, is_step as is_named_step
 from output_transform_policy import DISABLED_MESSAGE, PROGRAM_MESSAGE, TransformPolicy, changed_message, current_policy, wait_for_policy_change
 from output_transform_runtime import execute_config, is_embedded_config
@@ -652,7 +653,7 @@ async def run_script(path, text, approved, still_approved=None, *, identifier=No
         return result["text"]
     if policy == TransformPolicy.LOOPBACK:
         raise ValueError(PROGRAM_MESSAGE)
-    with tempfile.TemporaryDirectory(prefix="jaro-output-") as folder:
+    with temporary_directory(prefix="jaro-output-") as folder:
         directory = Path(folder)
         snapshot = directory / Path(path).name
         if identifier and Path(path).suffix.casefold() != ".json":

@@ -5,9 +5,10 @@ from pathlib import Path
 import re
 import secrets
 import subprocess
-from tempfile import TemporaryDirectory
 
 import httpx
+
+from engine_paths import temporary_directory
 
 
 LISTENING = re.compile(rb"(?:^| )listening on http://127\.0\.0\.1:([1-9][0-9]{0,4})\s*$")
@@ -30,7 +31,7 @@ async def start_worker(command):
     key = secrets.token_urlsafe(32)
     environment = {name: value for name, value in os.environ.items() if not name.upper().startswith("LLAMA_")}
     flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
-    with TemporaryDirectory(prefix="jaro-writing-") as folder:
+    with temporary_directory(prefix="jaro-writing-") as folder:
         key_file = Path(folder) / "key"
         key_file.write_text(key + "\n", encoding="ascii")
         process = await asyncio.create_subprocess_exec(
