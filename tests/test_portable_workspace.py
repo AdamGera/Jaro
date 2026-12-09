@@ -1471,6 +1471,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dictation.phase, "recording")
             await toggle()
             await dictation.output_task
+            await dictation.drain_history()
             self.assertEqual([call.args[0] for call in dictation.deliver.await_args_list], ["Take 1.", "Take 2."])
             self.assertEqual([entry["text"] for entry in history.page(legacy=True)["entries"]], ["Take 2.", "Take 1."])
             self.assertEqual(dictation.phase, "idle")
@@ -1488,6 +1489,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(paths[3].parent.exists())
             release_first.set()
             await dictation.output_task
+            await dictation.drain_history()
             self.assertEqual([call.args[0] for call in dictation.deliver.await_args_list],
                              ["Take 1.", "Take 2.", "Take 3."])
 
@@ -1533,6 +1535,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                     if dictation.action:
                         await dictation.action
                     await dictation.output_task
+                    await dictation.drain_history()
                     self.assertTrue(capture.interrupted)
                     self.assertEqual(dictation.phase, "idle")
                     dictation.deliver.assert_not_called()
@@ -3676,6 +3679,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(state.portable_dictation.phase, "recording")
                     self.assertEqual((await browser.post(endpoint, headers=headers, json={"selected": ""})).status_code, 409)
                     await state.portable_dictation.toggle()
+                    await state.portable_dictation.drain_history()
                     self.assertEqual(attempted, ["usb", ""])
                     self.assertEqual(transcribe.await_args.args[1].name, "fallback.wav")
                     state.portable_dictation.deliver.assert_awaited_once_with("Fixture speech")
@@ -3876,6 +3880,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await browser.post(voice_url, headers=headers, json=boost)).status_code, 409)
                     self.assertEqual((await browser.post(mode_url, headers=headers, json={"mode": "tap"})).status_code, 409)
                     await dictation.toggle()
+                    await dictation.drain_history()
                     self.assertEqual(recognized.await_args.args[2], ("fr",))
                     self.assertTrue(recognized.await_args.kwargs["screen_recording"])
                     self.assertFalse(recognized.await_args.kwargs["boost"])
@@ -3884,6 +3889,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await browser.post(url, headers=headers, json={"language": ""})).json()["language"], "")
                     await dictation.toggle()
                     await dictation.toggle()
+                    await dictation.drain_history()
                     self.assertEqual(recognized.await_args.args[2], ())
                     self.assertEqual(history.language(), "")
                     status = (await browser.post(voice_url, headers=headers, json=boost)).json()
@@ -3969,6 +3975,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                     await dictation.toggle()
                     (await set_rules("blue wheel => Changed during take")).raise_for_status()
                     await dictation.toggle()
+                    await dictation.drain_history()
                     self.assertEqual(recognize.await_args.args[3], ("Jaro Notebook",))
                     dictation.deliver.assert_awaited_with(expected)
                     saved = history.page(legacy=True, include_audio=True)["entries"][0]
@@ -4019,6 +4026,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                         dictation.application = "Example"
                         await dictation.toggle()
                         await dictation.toggle()
+                        await dictation.drain_history()
                         self.assertEqual(recognize.await_args.args[3], ("Example project", "Jaro Notebook"))
                         dictation.deliver.assert_awaited_with(delivered)
                         self.assertEqual(history.page(legacy=True)["entries"][0]["text"], delivered)
@@ -4029,12 +4037,14 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                     await dictation.toggle()
                     context.return_value = OutputContext("Endpoint", "work.example.net")
                     await dictation.toggle()
+                    await dictation.drain_history()
                     dictation.deliver.assert_awaited_with("The Bluewheel, 12 times")
                     self.assertEqual(recognize.await_args.args[3], ("Website project", "Jaro Notebook"))
                     self.assertEqual(history.page(legacy=True)["entries"][0]["app"], "Endpoint")
                     context.return_value = OutputContext()
                     await dictation.toggle()
                     await dictation.toggle()
+                    await dictation.drain_history()
                     dictation.deliver.assert_awaited_with("the bluewheel, 12 times.")
                     self.assertEqual(model.ready.await_count, 2)
 
@@ -4051,6 +4061,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                         dictation.language = language
                         await dictation.toggle(raw=raw)
                         await dictation.toggle()
+                        await dictation.drain_history()
                         dictation.deliver.assert_awaited_with(output)
                         self.assertEqual(history.page(legacy=True)["entries"][0]["text"], output)
 
@@ -4326,7 +4337,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             history = PortableDictationHistory(folder)
             history.initialize()
             dictation = state.portable_dictation = Dictation(state, transcribe, history)
-            dictation.retain = AsyncMock(side_effect=retain)
+            dictation.admit_history = AsyncMock(side_effect=retain)
             dictation.text = "Previous dictation."
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=origin) as browser:
                 async def cancel():
@@ -4352,7 +4363,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(inference.wait(), 3)
                 self.assertEqual(dictation.phase, "transcribing")
                 (await cancel()).raise_for_status()
-                dictation.retain.assert_not_awaited()
+                dictation.admit_history.assert_not_awaited()
                 dictation.deliver.assert_not_awaited()
                 self.assertEqual(dictation.text, "Previous dictation.")
 
@@ -4368,7 +4379,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     release_delivery.set()
                     await dictation.output_task
-                dictation.retain.assert_awaited_once()
+                dictation.admit_history.assert_awaited_once()
                 dictation.deliver.assert_awaited_once_with("Keep this text.")
 
     async def test_computer_audio_uses_only_the_default_outputs_reported_monitor(self):

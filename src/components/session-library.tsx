@@ -8,7 +8,7 @@ import { readSession, type SavedSession } from "@/audio"
 import { useSessionList, type SessionSummary } from "@/session-list"
 import { isSessionIdentifier, writeSessionRoute } from "@/session-route"
 import { flushWorkspaceDrafts, hasSessionDrafts, readWorkspacePreference, writeWorkspacePreference } from "@/workspace-drafts"
-import { AnnotateWorkspace, type AnnotateWorkspaceOptions } from "./annotate-workspace"
+import { AnnotateWorkspace, type AnnotateWorkspaceOptions, type PortableAnnotateOptions } from "./annotate-workspace"
 import { SessionSearch } from "./session-search"
 import { MeetingsWorkspace, type MeetingWorkspaceOptions, type PortableMeetingControls } from "./meetings-workspace"
 import { PortableCallBar, type PortableCallBarProps } from "./portable-call-controls"
@@ -111,6 +111,7 @@ type Props = {
   meetingOptions?: MeetingWorkspaceOptions
   portableMeeting?: PortableMeetingControls
   annotateOptions?: AnnotateWorkspaceOptions
+  portableAnnotate?: PortableAnnotateOptions
   onImportMeeting?: (file?: File) => Promise<boolean>
   callBar?: PortableCallBarProps
   dictation?: (options: {
@@ -126,7 +127,7 @@ type Props = {
   children: ReactNode
 }
 
-export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onShowLiveMeeting, onOpenVocabulary, onHome, onSelect, onDelete, onSaveNotesBeforeArchive, settings, native, meetingOptions, portableMeeting, annotateOptions, onImportMeeting, callBar, dictation, update, openUpdateSettings, onUpdateSettingsOpened, installedVersion, children }: Props) {
+export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onShowLiveMeeting, onOpenVocabulary, onHome, onSelect, onDelete, onSaveNotesBeforeArchive, settings, native, meetingOptions, portableMeeting, annotateOptions, portableAnnotate, onImportMeeting, callBar, dictation, update, openUpdateSettings, onUpdateSettingsOpened, installedVersion, children }: Props) {
   const { t } = useInterfaceLanguage()
   const [compact, setCompact] = useState(() => matchMedia(compactWindow).matches)
   const [pinned, setPinned] = useState(() => readWorkspacePreference("jard.sidebar") !== "collapsed")
@@ -468,7 +469,7 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
       aria-current={pane === "meetings" ? "page" : undefined} onClick={() => openPane("meetings")}>
       <UsersRound aria-hidden="true" />{t("Meetings")}
     </button>}
-    {(annotateOptions || settings?.annotate) && <button type="button" className="sidebar-home"
+    {(annotateOptions || portableAnnotate || settings?.annotate) && <button type="button" className="sidebar-home"
       aria-current={pane === "annotate" ? "page" : undefined} onClick={() => openPane("annotate")}>
       <Scan aria-hidden="true" />{t("Annotate")}
     </button>}
@@ -552,8 +553,8 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
           busy={busy} currentId={currentId} query={meetingQuery} onQuery={setMeetingQuery} onOpen={id => void select(id)}
           onTrash={confirmTrash} settingsContent={settings?.meetings}
           tab={meetingsTab} onTabChange={setMeetingsTab} />}
-      {pane === "annotate" && (annotateOptions || settings?.annotate) &&
-        <AnnotateWorkspace native={native} options={annotateOptions} busy={busy} currentId={currentId}
+      {pane === "annotate" && (annotateOptions || portableAnnotate || settings?.annotate) &&
+        <AnnotateWorkspace native={native} options={annotateOptions} portable={portableAnnotate} busy={busy} currentId={currentId}
           query={annotateQuery} onQuery={setAnnotateQuery} onOpen={id => void select(id)} onTrash={confirmTrash}
           settingsContent={settings?.annotate} tab={annotateTab} onTabChange={setAnnotateTab} />}
       {pane === "settings" && settings && <Tabs value={settingsPage} onValueChange={setSettingsPage} className="workspace-pane-shell workspace-settings-tabs">

@@ -234,3 +234,27 @@ class PortableDictationHistoryTests(unittest.TestCase):
         row, = self.history.page(legacy=True, include_audio=True)["entries"]
         self.assertEqual(row["id"], key)
         self.assertNotIn("audioExpiresAt", row)
+
+    def test_record_returns_current_clear_epoch_when_rejected_by_stale_epoch(self):
+        self.history.initialize()
+        _, _, initial_epoch = self.record("Before clear")
+        self.history.remove()
+        settings, _ = self.history.status()
+        self.assertGreater(settings["clearEpoch"], initial_epoch)
+        stored, returned_epoch = self.history.record({
+            "id": str(uuid4()), "time": time(), "text": "Stale take", "app": "Editor",
+            "seconds": 1.0, "inferenceMs": 40, "totalMs": 80, "kind": "dictation",
+        }, clear_epoch=initial_epoch)
+        self.assertFalse(stored)
+        self.assertEqual(returned_epoch, settings["clearEpoch"])
+        self.assertEqual(self.history.page(legacy=True)["entries"], [])
+
+    def test_remove_with_epoch_returns_removed_count_and_updated_epoch_atomically(self):
+        self.history.initialize()
+        self.record("One")
+        self.record("Two")
+        removed, epoch1 = self.history._remove_with_epoch(None)
+        self.assertEqual((removed, epoch1), (2, 1))
+        removed2, epoch2 = self.history._remove_with_epoch(None)
+        self.assertEqual((removed2, epoch2), (0, 2))
+        self.assertEqual(self.history.status()[0]["clearEpoch"], 2)

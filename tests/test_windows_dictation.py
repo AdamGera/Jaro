@@ -129,7 +129,7 @@ class WindowsDictationTests(unittest.IsolatedAsyncioTestCase):
         controller.phase = "recording"
         controller.capture_raw = True
         controller.transcribe.return_value = {"text": "  Words as heard.  ", "inferenceMs": 42}
-        controller.retain = AsyncMock(return_value="")
+        controller.admit_history = AsyncMock(return_value="printed-take")
         controller.paste_attempt = AsyncMock()
         self.assertEqual(await controller.run_command("toggle"), {"status": "recording"})
         controller.schedule.assert_not_called()
@@ -687,3 +687,160 @@ class WindowsDictationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.dictation.application, "WindowsTerminal")
         self.assertEqual(await self.dictation.prepare_delivery()("Hello terminal."), "Paste shortcut sent.")
         self.dictation.paste_attempt.assert_awaited_once()
+
+    async def test_windows_picker_includes_pending_history_writes_and_close_drains_lane(self):
+        import threading
+        from time import monotonic
+        import wave
+        from portable_dictation import DictationJob, PASTE_SENT
+
+        with TemporaryDirectory() as root:
+            history = PortableDictationHistory(root)
+            history.initialize()
+            transcribed = iter(["First queued.", "Second queued."])
+            controller = WindowsDictation(
+                SimpleNamespace(draining=False, library=SimpleNamespace(root=Path(root))),
+                AsyncMock(side_effect=lambda *a, **kw: {"text": next(transcribed), "inferenceMs": 10}),
+                history,
+            )
+            loop = asyncio.get_running_loop()
+            entered = asyncio.Event()
+            release = threading.Event()
+            original_record = history.record
+
+            def slow_record(entry, audio=None, **kwargs):
+                loop.call_soon_threadsafe(entered.set)
+                release.wait(timeout=5)
+                return original_record(entry, audio, **kwargs)
+
+            async def make_job():
+                folder = TemporaryDirectory(prefix=".dictation-", dir=root)
+                wav_path = Path(folder.name) / "speech.wav"
+                with wave.open(str(wav_path), "wb") as writer:
+                    writer.setparams((1, 2, 16_000, 0, "NONE", ""))
+                    writer.writeframes(b"\x01\x02" * 1600)
+                return DictationJob(
+                    folder=folder, path=wav_path, frames=1600, languages=(), voice={},
+                    output=([], "", None), application="Notepad",
+                    delivery=AsyncMock(return_value=PASTE_SENT), sound=controller.sound,
+                    interrupted=False, microphone_fallback=False,
+                    started=monotonic(), stopped=monotonic(), captured_at=time(),
+                    done=asyncio.Event(),
+                )
+
+            with patch.object(history, "record", side_effect=slow_record):
+                await controller.process_job(await make_job())
+                await controller.process_job(await make_job())
+                await asyncio.wait_for(entered.wait(), timeout=1)
+                rows = controller.recent_picker_rows()
+                self.assertEqual([text for _, text in rows], ["Second queued.", "First queued."])
+                closing = asyncio.create_task(controller.close())
+                await asyncio.sleep(0.02)
+                self.assertFalse(closing.done())
+                release.set()
+                await asyncio.wait_for(closing, timeout=2)
+
+            saved = [entry["text"] for entry in history.page(legacy=True)["entries"]]
+            self.assertEqual(saved, ["Second queued.", "First queued."])
+
+    async def test_windows_capture_marks_bluetooth_microphone_from_helper_stderr(self):
+        from windows_capture import WindowsRecording
+
+        reader = asyncio.StreamReader()
+        reader.feed_data(b"jaro-audio-source mic bluetooth\n")
+        reader.feed_eof()
+        recording = WindowsRecording(uuid4(), Path("unused.wav"), "mic")
+        recording.process = SimpleNamespace(stderr=reader)
+        await recording.read_source_status()
+        self.assertTrue(recording.bluetooth_microphone)
+
+    def test_windows_temp_dir_fallback_uses_localappdata_temp(self):
+        import engine_paths
+
+        with TemporaryDirectory() as fake_local:
+            temp_dir = Path(fake_local) / "Temp"
+            temp_dir.mkdir()
+            with patch.object(engine_paths.sys, "platform", "win32"), \
+                 patch.object(engine_paths.os, "name", "nt"), \
+                 patch.dict(engine_paths.os.environ, {"LOCALAPPDATA": fake_local}, clear=False):
+                cleaned = engine_paths.daemon_temp_env({"TEMP": "/nonexistent/dead", "TMP": "", "LOCALAPPDATA": fake_local})
+                self.assertEqual(cleaned["TEMP"], str(temp_dir))
+                self.assertEqual(cleaned["TMP"], str(temp_dir))
+
+    async def test_parent_shutdown_hands_off_restoring_paste_worker_past_timeout_and_kills_hung_worker(self):
+        import sys
+        from windows_dictation import PASTE_SHUTDOWN_RESTORING
+
+        with TemporaryDirectory() as folder:
+            marker = Path(folder) / "restored.txt"
+            restoring_script = (
+                "import os, sys, time; "
+                "sys.stdin.buffer.read(); "
+                f"os.write(1, bytes([{PASTE_SHUTDOWN_RESTORING}])); "
+                "os.close(1); "
+                "time.sleep(0.35); "
+                f"open({str(marker)!r}, 'w').write('restored')"
+            )
+            worker = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", restoring_script,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            self.dictation.paste_worker = worker
+            with patch("windows_dictation.STOP_PROCESS_TIMEOUT", 0.1):
+                await self.dictation.close_paste_worker()
+            # Parent returned after timeout without killing the worker that signaled active restoration.
+            self.assertIsNone(self.dictation.paste_worker)
+            self.assertIsNone(worker.returncode)
+            self.assertEqual(await asyncio.wait_for(worker.wait(), timeout=2), 0)
+            self.assertEqual(marker.read_text(), "restored")
+
+            # A genuinely hung worker that does not signal active restoration IS killed after timeout.
+            hung_script = "import sys, time; sys.stdin.buffer.read(); time.sleep(30)"
+            hung = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", hung_script,
+                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            self.dictation.paste_worker = hung
+            with patch("windows_dictation.STOP_PROCESS_TIMEOUT", 0.1):
+                await self.dictation.close_paste_worker()
+            self.assertIsNotNone(hung.returncode)
+            self.assertNotEqual(hung.returncode, 0)
+
+    async def test_paste_server_spawns_with_breakaway_and_listener_stays_in_engine_job(self):
+        import windows_dictation
+
+        fake_helper = Path("/tmp/jaro-dictation.exe")
+        no_window = 0x08000000
+        breakaway = 0x01000000
+        created = []
+
+        async def fake_exec(*args, **kwargs):
+            created.append((args, kwargs["creationflags"]))
+            return Mock()
+
+        with patch.object(windows_dictation, "helper_path", return_value=fake_helper), \
+             patch.object(windows_dictation.os, "name", "nt"), \
+             patch.object(windows_dictation.subprocess, "CREATE_NO_WINDOW", no_window, create=True), \
+             patch.object(windows_dictation.subprocess, "CREATE_BREAKAWAY_FROM_JOB", breakaway, create=True), \
+             patch.object(windows_dictation.asyncio, "create_subprocess_exec", side_effect=fake_exec):
+            await self.dictation.spawn("paste-server")
+            await self.dictation.spawn("listen", "hold", "a" * 32, "164")
+        self.assertEqual(created[0][1], no_window | breakaway)
+        self.assertEqual(created[1][1], no_window)
+
+        # If an outer job forbids breakaway, paste-server falls back cleanly to CREATE_NO_WINDOW.
+        fallback_flags = []
+
+        async def reject_breakaway(*_args, **kwargs):
+            fallback_flags.append(kwargs["creationflags"])
+            if kwargs["creationflags"] & breakaway:
+                raise PermissionError("access denied")
+            return Mock()
+
+        with patch.object(windows_dictation, "helper_path", return_value=fake_helper), \
+             patch.object(windows_dictation.os, "name", "nt"), \
+             patch.object(windows_dictation.subprocess, "CREATE_NO_WINDOW", no_window, create=True), \
+             patch.object(windows_dictation.subprocess, "CREATE_BREAKAWAY_FROM_JOB", breakaway, create=True), \
+             patch.object(windows_dictation.asyncio, "create_subprocess_exec", side_effect=reject_breakaway):
+            await self.dictation.spawn("paste-server")
+        self.assertEqual(fallback_flags, [no_window | breakaway, no_window])

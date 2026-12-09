@@ -137,8 +137,45 @@ static HRESULT open_device_input(IMMDevice *device, Input *input, bool loopback)
                                                        CAPTURE_RATE, 1, NULL);
 }
 
+static const PROPERTYKEY JARO_PKEY_DEVICE_ENUMERATOR = {
+    {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 24
+};
+
+static bool contains_insensitive(const wchar_t *haystack, const wchar_t *needle) {
+    if (!haystack || !needle || !*needle) return false;
+    size_t hay_len = wcslen(haystack);
+    size_t needle_len = wcslen(needle);
+    if (needle_len > hay_len) return false;
+    for (size_t i = 0; i <= hay_len - needle_len; ++i) {
+        if (CompareStringOrdinal(haystack + i, (int)needle_len, needle, (int)needle_len, TRUE) == CSTR_EQUAL)
+            return true;
+    }
+    return false;
+}
+
+static bool device_is_bluetooth(IMMDevice *device) {
+    bool bluetooth = false;
+    IPropertyStore *properties = NULL;
+    if (FAILED(IMMDevice_OpenPropertyStore(device, STGM_READ, &properties))) return false;
+    PROPVARIANT value = {0};
+    if (SUCCEEDED(IPropertyStore_GetValue(properties, &JARO_PKEY_DEVICE_ENUMERATOR, &value))
+        && value.vt == VT_LPWSTR && value.pwszVal) {
+        bluetooth = contains_insensitive(value.pwszVal, L"BTH");
+    }
+    PropVariantClear(&value);
+    if (!bluetooth && SUCCEEDED(IPropertyStore_GetValue(properties, &PKEY_Device_FriendlyName, &value))
+        && value.vt == VT_LPWSTR && value.pwszVal) {
+        bluetooth = contains_insensitive(value.pwszVal, L"Hands-Free")
+            || contains_insensitive(value.pwszVal, L"Bluetooth")
+            || contains_insensitive(value.pwszVal, L"AirPods");
+    }
+    PropVariantClear(&value);
+    IPropertyStore_Release(properties);
+    return bluetooth;
+}
+
 static HRESULT open_input(IMMDeviceEnumerator *enumerator, Input *input, bool loopback, const wchar_t *id,
-                          wchar_t **current) {
+                          wchar_t **current, bool *bluetooth) {
     IMMDevice *device = NULL;
     HRESULT result = id ? (loopback ? IMMDeviceEnumerator_GetDevice(enumerator, id, &device)
                                    : microphone_device(enumerator, id, &device))
@@ -146,6 +183,7 @@ static HRESULT open_input(IMMDeviceEnumerator *enumerator, Input *input, bool lo
                             enumerator, loopback ? eRender : eCapture, eMultimedia, &device);
     if (FAILED(result)) return result;
     result = open_device_input(device, input, loopback);
+    if (SUCCEEDED(result) && bluetooth) *bluetooth = device_is_bluetooth(device);
     if (SUCCEEDED(result) && current) {
         CoTaskMemFree(*current);
         *current = NULL;
@@ -440,7 +478,8 @@ static void set_input_unavailable(RecordingInput *source, bool unavailable) {
 
 static HRESULT open_recording_input(IMMDeviceEnumerator *enumerator, RecordingInput *source) {
     Input *input = source->input;
-    HRESULT result = open_input(enumerator, input, source->loopback, source->id, source->id ? NULL : &source->current);
+    HRESULT result = open_input(enumerator, input, source->loopback, source->id,
+                                source->id ? NULL : &source->current, NULL);
     if (SUCCEEDED(result)) result = start_input(input);
     if (FAILED(result)) close_input(input);
     // A new endpoint clock must not extend the last packet from the old stream.
@@ -1180,7 +1219,8 @@ static HRESULT capture(IMMDeviceEnumerator *enumerator, bool loopback, bool dual
     OutputChoice output_choice = {0};
     AppActivator app_activator = meeting && output_settings ? process_loopback_api() : NULL;
     bool meeting_system_available = false;
-    HRESULT result = dictation ? open_input(enumerator, &mic, false, microphone, NULL) : S_OK;
+    bool dictation_bluetooth = false;
+    HRESULT result = dictation ? open_input(enumerator, &mic, false, microphone, NULL, &dictation_bluetooth) : S_OK;
 
     LARGE_INTEGER frequency;
     if (!QueryPerformanceFrequency(&frequency)) result = E_FAIL;
@@ -1205,6 +1245,10 @@ static HRESULT capture(IMMDeviceEnumerator *enumerator, bool loopback, bool dual
             if (!mic.started && !system.started) result = FAILED(mic_result) ? mic_result : system_result;
         } else {
             result = start_input(&mic);
+            if (SUCCEEDED(result) && dictation_bluetooth) {
+                fprintf(stderr, "jaro-audio-source mic bluetooth\n");
+                fflush(stderr);
+            }
         }
     }
     if (SUCCEEDED(result) && write_clock && (fwrite(&start, sizeof(start), 1, stdout) != 1 || fflush(stdout)))

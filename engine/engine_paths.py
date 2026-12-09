@@ -32,6 +32,14 @@ def darwin_user_temp_dir():
     return None
 
 
+def windows_user_temp_dir():
+    if os.name != "nt":
+        return None
+    base = os.environ.get("LOCALAPPDATA")
+    candidate = os.path.join(base, "Temp") if base else os.path.join(os.path.expanduser("~"), "AppData", "Local", "Temp")
+    return candidate if os.path.isdir(candidate) else None
+
+
 def daemon_temp_env(env):
     """Ensure a detached background engine does not inherit a dead or ephemeral TMPDIR."""
     updated = dict(env)
@@ -44,6 +52,10 @@ def daemon_temp_env(env):
             updated["TMPDIR"] = system_temp
             updated.pop("TEMP", None)
             updated.pop("TMP", None)
+    elif os.name == "nt" and not updated.get("TEMP") and not updated.get("TMP"):
+        if win_temp := windows_user_temp_dir():
+            updated["TEMP"] = win_temp
+            updated["TMP"] = win_temp
     return updated
 
 
@@ -58,12 +70,20 @@ def sanitize_tempdir(*, prefer_system=False):
             os.environ["TMPDIR"] = system_temp
             os.environ.pop("TEMP", None)
             os.environ.pop("TMP", None)
+        elif win_temp := windows_user_temp_dir():
+            os.environ["TEMP"] = win_temp
+            os.environ["TMP"] = win_temp
+            os.environ.pop("TMPDIR", None)
         else:
             for key in _TEMP_ENV_KEYS:
                 os.environ.pop(key, None)
     elif sys.platform == "darwin" and not os.environ.get("TMPDIR"):
         if system_temp := darwin_user_temp_dir():
             os.environ["TMPDIR"] = system_temp
+    elif os.name == "nt" and not os.environ.get("TEMP") and not os.environ.get("TMP"):
+        if win_temp := windows_user_temp_dir():
+            os.environ["TEMP"] = win_temp
+            os.environ["TMP"] = win_temp
     cached = tempfile.tempdir
     if prefer_system or (cached is not None and not os.path.isdir(cached)):
         tempfile.tempdir = None

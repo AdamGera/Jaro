@@ -54,7 +54,8 @@ def same_user(connection):
 
 
 async def listen(root, perform, *, trash_meeting=None, meeting_command=None, annotation_command=None, onboarding=None,
-                 update_check=None, login=None, quit_workspace=None, window_command=None, settings_command=None):
+                 update_check=None, login=None, quit_workspace=None, window_command=None, settings_command=None,
+                 history_clear=None):
     from linux_capture import CaptureError
 
     async def request(reader, writer):
@@ -88,6 +89,8 @@ async def listen(root, perform, *, trash_meeting=None, meeting_command=None, ann
                     result = await window_command(json.loads(action.removeprefix(WINDOW_COMMAND)))
                 elif action.startswith(SETTINGS_COMMAND) and settings_command is not None:
                     result = await settings_command(json.loads(action.removeprefix(SETTINGS_COMMAND)))
+                elif action == "history-clear" and history_clear is not None:
+                    result = await history_clear()
                 elif action == PRINT_ACTION or action in ACTIONS or action in GNOME_ACTIONS or action in RAW_ACTIONS:
                     if perform is None:
                         raise CaptureError("System dictation is unavailable on this desktop.")
@@ -175,6 +178,10 @@ def dispatch_window(root, action, pane=None):
 def dispatch_settings(root, action, **options):
     command = SETTINGS_COMMAND + json.dumps({"action": action, **options})
     return request_command(root, command, timeout=10, limit=8192, purpose="access its dictation settings")
+
+
+def dispatch_history_clear(root):
+    return request_command(root, "history-clear", timeout=15, limit=2048, purpose="clear dictation history")
 
 
 def request_command(root, action, *, timeout, limit, purpose):

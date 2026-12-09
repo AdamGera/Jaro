@@ -17,7 +17,7 @@ Use the [requirements](requirements.md) as the compatibility contract and the [d
 
 ## 2. Remove History storage from the portable insertion path
 
-- [ ] **2.1** Add the ordered persistence lane around `PortableDictationHistory`. Extend `tests/test_portable_dictation_history.py` and `tests/test_concurrent_dictation.py` with a blocked writer, rapid consecutive dictations, retention disabled, history cleared from CLI while work is queued, a write failure, and a quit and update drain. Test both paste and command output while storage is delayed. _Requirements 2.2, 5._
+- [x] **2.1** Add the ordered persistence lane around `PortableDictationHistory`. Extend `tests/test_portable_dictation_history.py` and `tests/test_concurrent_dictation.py` with a blocked writer, rapid consecutive dictations, retention disabled, history cleared from CLI while work is queued, a write failure, and a quit and update drain. Test both paste and command output while storage is delayed. _Requirements 2.2, 5._
 - [ ] **2.2** Smoke-test on installed Windows and Linux, including X11 and supported Wayland routes touched by shared code. Include slow storage and the Windows late-click or modifier case for held dictation. Compare release-to-insertion timing on the same inputs. If measurement also ties Mac History to input lag, qualify a separate macOS change. _Requirements 1.2, 2.2, 5.2._
 
 ## 3. Mobile reliability and opt-in evaluations

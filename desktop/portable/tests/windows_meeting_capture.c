@@ -8,7 +8,10 @@
 typedef struct {
     IMMDevice device;
     IAudioClient client;
+    IPropertyStore properties;
     const wchar_t *id;
+    const wchar_t *enumerator_name;
+    const wchar_t *friendly_name;
     HRESULT start_result;
     unsigned open_count, stop_count;
 } FixtureEndpoint;
@@ -155,15 +158,50 @@ static HRESULT STDMETHODCALLTYPE device_query(IMMDevice *device, REFIID iid, voi
     return S_OK;
 }
 
-static IMMDeviceVtbl device_methods = {
-    .Activate = activate, .GetId = device_id, .Release = release_device,
-    .GetState = device_state, .QueryInterface = device_query,
+static ULONG STDMETHODCALLTYPE release_properties(IPropertyStore *store) {
+    (void)store;
+    return 1;
+}
+
+static HRESULT STDMETHODCALLTYPE property_value(IPropertyStore *store, REFPROPERTYKEY key, PROPVARIANT *value) {
+    FixtureEndpoint *endpoint = CONTAINING_RECORD(store, FixtureEndpoint, properties);
+    const wchar_t *text = NULL;
+    if (IsEqualGUID(&key->fmtid, &JARO_PKEY_DEVICE_ENUMERATOR.fmtid) && key->pid == JARO_PKEY_DEVICE_ENUMERATOR.pid)
+        text = endpoint->enumerator_name;
+    else if (IsEqualGUID(&key->fmtid, &PKEY_Device_FriendlyName.fmtid) && key->pid == PKEY_Device_FriendlyName.pid)
+        text = endpoint->friendly_name;
+    if (!text) return E_FAIL;
+    size_t bytes = (wcslen(text) + 1) * sizeof(*text);
+    wchar_t *copy = CoTaskMemAlloc(bytes);
+    if (!copy) return E_OUTOFMEMORY;
+    memcpy(copy, text, bytes);
+    value->vt = VT_LPWSTR;
+    value->pwszVal = copy;
+    return S_OK;
+}
+
+static IPropertyStoreVtbl property_methods = {
+    .Release = release_properties, .GetValue = property_value,
 };
-static FixtureEndpoint internal = {{&device_methods}, {&client_methods}, L"Internal", E_ACCESSDENIED, 0, 0};
-static FixtureEndpoint headset = {{&device_methods}, {&client_methods}, L"Headset", E_ACCESSDENIED, 0, 0};
-static FixtureEndpoint playback = {{&device_methods}, {&client_methods}, L"Playback", S_OK, 0, 0};
-static FixtureEndpoint headset_output = {{&device_methods}, {&client_methods}, L"Headset output", S_OK, 0, 0};
-static FixtureEndpoint unrelated_output = {{&device_methods}, {&client_methods}, L"Unrelated output", S_OK, 0, 0};
+
+static HRESULT STDMETHODCALLTYPE open_property_store(IMMDevice *device, DWORD access, IPropertyStore **store) {
+    (void)access;
+    FixtureEndpoint *endpoint = CONTAINING_RECORD(device, FixtureEndpoint, device);
+    if (!endpoint->enumerator_name && !endpoint->friendly_name) return E_NOTIMPL;
+    endpoint->properties.lpVtbl = &property_methods;
+    *store = &endpoint->properties;
+    return S_OK;
+}
+
+static IMMDeviceVtbl device_methods = {
+    .Activate = activate, .OpenPropertyStore = open_property_store, .GetId = device_id,
+    .Release = release_device, .GetState = device_state, .QueryInterface = device_query,
+};
+static FixtureEndpoint internal = {.device = {&device_methods}, .client = {&client_methods}, .id = L"Internal", .start_result = E_ACCESSDENIED};
+static FixtureEndpoint headset = {.device = {&device_methods}, .client = {&client_methods}, .id = L"Headset", .start_result = E_ACCESSDENIED};
+static FixtureEndpoint playback = {.device = {&device_methods}, .client = {&client_methods}, .id = L"Playback", .start_result = S_OK};
+static FixtureEndpoint headset_output = {.device = {&device_methods}, .client = {&client_methods}, .id = L"Headset output", .start_result = S_OK};
+static FixtureEndpoint unrelated_output = {.device = {&device_methods}, .client = {&client_methods}, .id = L"Unrelated output", .start_result = S_OK};
 static FixtureEndpoint *default_mic = &internal;
 static FixtureEndpoint *default_output = &playback;
 static FixtureEndpoint *render_endpoints[] = {&playback, &headset_output, &unrelated_output};
@@ -352,12 +390,39 @@ static void test_session_audio_reconnect(IMMDeviceEnumerator *enumerator) {
     puts("Windows dual-source Sessions reconnected either input without reopening the other.");
 }
 
+static void test_bluetooth_microphone_detection(IMMDeviceEnumerator *enumerator) {
+    Input mic = {0};
+    bool bluetooth = true;
+    default_mic = &internal;
+    internal.enumerator_name = L"HDAUDIO";
+    internal.friendly_name = L"Internal Microphone";
+    assert(SUCCEEDED(open_input(enumerator, &mic, false, NULL, NULL, &bluetooth)));
+    assert(!bluetooth);
+    close_input(&mic);
+
+    internal.enumerator_name = L"BTHHFENUM";
+    internal.friendly_name = L"Office Headset";
+    assert(SUCCEEDED(open_input(enumerator, &mic, false, NULL, NULL, &bluetooth)));
+    assert(bluetooth);
+    close_input(&mic);
+
+    internal.enumerator_name = L"USB";
+    internal.friendly_name = L"AirPods Hands-Free";
+    assert(SUCCEEDED(open_input(enumerator, &mic, false, NULL, NULL, &bluetooth)));
+    assert(bluetooth);
+    close_input(&mic);
+
+    internal.enumerator_name = NULL;
+    internal.friendly_name = NULL;
+    puts("Windows dictation Bluetooth microphone detection passed.");
+}
+
 static void test_silent_loopback_reopens(IMMDeviceEnumerator *enumerator) {
     Input mic = {0}, system = {0};
     RecordingInput source = {.input = &system, .loopback = true};
     default_mic = &internal;
     default_output = &playback;
-    assert(SUCCEEDED(open_input(enumerator, &mic, false, NULL, NULL)));
+    assert(SUCCEEDED(open_input(enumerator, &mic, false, NULL, NULL, NULL)));
     assert(SUCCEEDED(start_input(&mic)));
     assert(SUCCEEDED(open_recording_input(enumerator, &source)));
     unsigned mic_stops = internal.stop_count;
@@ -838,5 +903,6 @@ int main(int argc, char **argv) {
     test_meeting_selected_output_never_falls_back(&enumerator);
     test_app_identity();
     test_meeting_scopes_to_app_process(&enumerator);
+    test_bluetooth_microphone_detection(&enumerator);
     return 0;
 }

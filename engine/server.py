@@ -989,7 +989,8 @@ async def lifespan(app: FastAPI):
                                                     login=lambda enabled: run_linux_login_command(state, enabled),
                                                     quit_workspace=lambda force: run_linux_quit_command(state, force=force),
                                                     window_command=lambda payload: run_linux_window_command(state, payload),
-                                                    settings_command=lambda payload: run_linux_settings_command(state, payload))
+                                                    settings_command=lambda payload: run_linux_settings_command(state, payload),
+                                                    history_clear=lambda: run_linux_history_clear_command(state))
                     if dictation and dictation.platform == "wayland":
                         await dictation.restore_command_preference(command_prefix(root), root)
                 except OSError:
@@ -4730,6 +4731,37 @@ async def run_linux_settings_command(state, payload):
         raise CaptureError(error.detail) from error
 
 
+async def run_portable_history_clear_command(state):
+    dictation = getattr(state, "portable_dictation", None)
+    if dictation is None:
+        from portable_dictation_history import PortableDictationHistory
+
+        try:
+            removed = await run_in_threadpool(PortableDictationHistory(state.library.root).remove)
+        except (OSError, ValueError, sqlite3.Error) as failure:
+            raise HTTPException(503, "Could not clear dictation history.") from failure
+        return {"removed": removed, "changed": bool(removed), "pasteLastCleared": True}
+    try:
+        removed = await dictation.clear_history()
+    except (OSError, ValueError, sqlite3.Error) as failure:
+        raise HTTPException(503, "Could not clear dictation history.") from failure
+    return {"removed": removed, "changed": bool(removed), "pasteLastCleared": True}
+
+
+@app.post(windows_dictation_commands.HISTORY_CLEAR_ROUTE)
+async def windows_history_clear_command(request: Request):
+    return await run_portable_history_clear_command(windows_desktop_command_state(request))
+
+
+async def run_linux_history_clear_command(state):
+    from portable_capture import CaptureError
+
+    try:
+        return await run_portable_history_clear_command(state)
+    except HTTPException as error:
+        raise CaptureError(error.detail) from error
+
+
 @app.post(windows_dictation_commands.ONBOARDING_ROUTE)
 async def windows_onboarding_command(request: Request):
     return restart_portable_onboarding(windows_desktop_command_state(request), foreground=True)
@@ -5494,18 +5526,20 @@ def portable_history_audio(request: Request, key: UUID):
 
 
 @app.post("/api/portable/dictation/history")
-def change_portable_history(request: Request, change: PortableHistoryChange):
+async def change_portable_history(request: Request, change: PortableHistoryChange):
     dictation = portable_dictation(request)
     if (change.action == "retention" and change.retention is None) or (change.action == "delete" and not change.ids):
         raise HTTPException(400, "Choose a retention period or select which dictations to delete.")
     try:
         if change.action == "retention":
-            dictation.history.configure(retention=change.retention)
+            await run_in_threadpool(dictation.history.configure, retention=change.retention)
+        elif change.action == "delete":
+            await run_in_threadpool(dictation.history.remove, [str(key) for key in change.ids])
         else:
-            dictation.history.remove([str(key) for key in change.ids] if change.action == "delete" else None)
+            await dictation.clear_history()
     except (OSError, ValueError, sqlite3.Error) as failure:
         raise HTTPException(503, "Could not change dictation history.") from failure
-    return dictation.snapshot()
+    return await run_in_threadpool(dictation.snapshot)
 
 
 @app.post("/api/portable/dictation/{action}")

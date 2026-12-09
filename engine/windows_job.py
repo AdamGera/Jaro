@@ -48,7 +48,7 @@ def own_process_tree(*, allow_audio_restore=False):
     limits = ExtendedLimitInformation()
     limits.basic.limit_flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
     if allow_audio_restore:
-        # The portable playback worker restores external audio on its owner's EOF.
+        # The portable playback and clipboard workers restore external state on owner EOF.
         limits.basic.limit_flags |= 0x0800  # JOB_OBJECT_LIMIT_BREAKAWAY_OK
     info_class = 9  # JobObjectExtendedLimitInformation
     if (not kernel.SetInformationJobObject(job, info_class, ctypes.byref(limits), ctypes.sizeof(limits))

@@ -906,9 +906,12 @@ class WaylandDictation(LinuxDictation):
             await self.close_portal()
 
     async def close(self):
-        if self.portal_lost is not None:
-            self.portal_lost.cancel()
-            await asyncio.gather(self.portal_lost, return_exceptions=True)
-        await self.disable()
-        if self.paste_grant_tasks:
-            await asyncio.gather(*self.paste_grant_tasks)
+        try:
+            if self.portal_lost is not None:
+                self.portal_lost.cancel()
+                await asyncio.gather(self.portal_lost, return_exceptions=True)
+            await self.disable()
+            if self.paste_grant_tasks:
+                await asyncio.gather(*self.paste_grant_tasks)
+        finally:
+            await self.drain_history()

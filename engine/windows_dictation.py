@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import suppress
 from dataclasses import dataclass
+import inspect
 import logging
 import os
 from pathlib import Path
@@ -26,6 +27,8 @@ PASTE_COPIED_MESSAGE = "Windows couldn’t complete the paste. Dictation was cop
 PASTE_CONTINUATION_CHANGED = 6
 PASTE_TARGET_ELEVATED = 7
 PASTE_COPIED = 8
+PASTE_SHUTDOWN_RESTORING = 9
+STOP_PROCESS_TIMEOUT = 2
 NO_FOREGROUND = ("0", "0", "0")
 PASTE_REQUEST = Struct("<QQIIII32s")
 FOCUS_REQUEST = Struct("<cI")
@@ -109,8 +112,19 @@ async def stop_process(process):
     if process.stdin is not None:
         process.stdin.close()
     try:
-        await asyncio.wait_for(process.wait(), 2)
+        await asyncio.wait_for(process.wait(), STOP_PROCESS_TIMEOUT)
     except TimeoutError:
+        stdout = getattr(process, "stdout", None)
+        read = getattr(stdout, "read", None)
+        if callable(read):
+            with suppress(OSError, TimeoutError, TypeError):
+                pending = read(2)
+                if inspect.isawaitable(pending):
+                    signal = await asyncio.wait_for(pending, .05)
+                    if signal == bytes((PASTE_SHUTDOWN_RESTORING,)):
+                        # The paste worker closed stdout after signaling active clipboard
+                        # restoration; let it finish restoring instead of killing it.
+                        return
         with suppress(ProcessLookupError, PermissionError):
             process.kill()
         await process.wait()
@@ -245,8 +259,20 @@ class WindowsDictation(PortableDictation):
         helper = helper_path()
         if helper is None:
             raise CaptureError("Jaro’s Windows shortcut helper is missing. Rebuild the desktop host.")
+        flags = subprocess.CREATE_NO_WINDOW
+        if arguments[:1] == ("paste-server",) and os.name == "nt":
+            breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+            if breakaway:
+                try:
+                    return await asyncio.create_subprocess_exec(
+                        helper, *arguments, creationflags=flags | breakaway,
+                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                        limit=2048,
+                    )
+                except PermissionError:
+                    pass
         return await asyncio.create_subprocess_exec(
-            helper, *arguments, creationflags=subprocess.CREATE_NO_WINDOW,
+            helper, *arguments, creationflags=flags,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             limit=2048,
         )
@@ -671,13 +697,40 @@ class WindowsDictation(PortableDictation):
             self.picker_load = None
 
     def recent_picker_rows(self):
-        text = self.snapshot()["text"]
+        with self._history_state_lock:
+            last_id, current_text, last_epoch, last_generation = (
+                self.last_id, self.text, self.last_clear_epoch, self.last_generation
+            )
+            pending = last_id is not None and last_id in self.history_pending_ids
+            committed_generation = self.committed_clear_generation
+            max_expected_epoch = self.db_clear_epoch + self.pending_clear_count
+        try:
+            settings, saved = self.history.status(None if pending else last_id, required=True)
+        except HISTORY_ERRORS:
+            return ()
         try:
             recent = self.history.recent_paste_entries(PICKER_LIMIT)
         except HISTORY_ERRORS:
             recent = ()
-        rows = [(self.last_id, text)] if text else []
-        rows.extend((key, value) for key, value in recent if key != self.last_id or not text)
+        if pending:
+            cleared = last_generation < committed_generation or settings["clearEpoch"] > max_expected_epoch
+        else:
+            cleared = last_epoch is None or last_epoch != settings["clearEpoch"]
+        text = current_text if (pending or saved) and not cleared else ""
+        seen = set()
+        rows = []
+        if text:
+            rows.append((last_id, text))
+            if last_id is not None:
+                seen.add(last_id)
+        for key, value in self.pending_paste_entries(settings["clearEpoch"]):
+            if key not in seen:
+                rows.append((key, value))
+                seen.add(key)
+        for key, value in recent:
+            if key not in seen:
+                rows.append((key, value))
+                seen.add(key)
         return tuple((key, value) for key, value in rows if picker_text(value))[:PICKER_LIMIT]
 
     async def load_picker(self, sequence):
@@ -878,8 +931,11 @@ class WindowsDictation(PortableDictation):
         try:
             await self.disable()
         finally:
-            async with self.paste_notice_lock:
-                await self.close_paste_notice()
+            try:
+                await self.drain_history()
+            finally:
+                async with self.paste_notice_lock:
+                    await self.close_paste_notice()
 
 
 def picker_text(text):

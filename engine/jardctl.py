@@ -961,6 +961,20 @@ def build_parser():
     return parser, dictate, annotate, annotation_start
 
 
+def clear_portable_offline_history(root):
+    from desktop_owner import desktop_lock, try_desktop_lock, unlock_desktop
+    from portable_dictation_history import PortableDictationHistory
+
+    with desktop_lock(root, create=True) as lock:
+        if not try_desktop_lock(lock):
+            return None
+        try:
+            removed = PortableDictationHistory(root).remove()
+            return {"removed": removed, "changed": bool(removed), "pasteLastCleared": True}
+        finally:
+            unlock_desktop(lock)
+
+
 def run_history(args):
     if args.action != "clear":
         print(read_history(args))
@@ -972,10 +986,10 @@ def run_history(args):
     )):
         raise ValueError("Clear history removes all entries and does not accept read filters.")
     if sys.platform in ("linux", "win32"):
-        from portable_dictation_history import PortableDictationHistory
-
-        removed = PortableDictationHistory(library_path()).remove()
-        result = {"removed": removed, "changed": bool(removed), "pasteLastCleared": True}
+        root = library_path()
+        result = clear_portable_offline_history(root)
+        if result is None:
+            result = _portable_commands().dispatch_history_clear(root)
     else:
         result = desktop(library_path(), "history-clear", confirm=True)
     if args.json:

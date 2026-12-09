@@ -1,5 +1,13 @@
 # Jaro release notes
 
+## 0.0.20
+
+### Windows 11 x64 beta
+
+- Try system-wide dictation, local transcription, meeting recording, and the Annotate workspace for screen recordings with narration.
+- Dictation gives slower editors more time to read pasted text and restores the previous clipboard when it still owns it. Bluetooth start cues can wait for usable microphone audio.
+- Dictation and command output can complete while History saves in the background. Clear History and new takes are processed in order.
+
 ## 0.0.19 · December 8, 2026
 
 ### Bug fixes

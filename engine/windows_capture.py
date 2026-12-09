@@ -167,7 +167,7 @@ class WindowsRecording(PortableRecording):
         return await asyncio.create_subprocess_exec(
             helper, mode, str(self.seconds), *options, creationflags=subprocess.CREATE_NO_WINDOW,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL if self.dictation else asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
 
     def request_stop(self):
@@ -180,7 +180,9 @@ class WindowsRecording(PortableRecording):
                     or fields[1] not in (b"mic", b"system")):
                 continue
             source = fields[1].decode("ascii")
-            if fields[2] == b"unavailable":
+            if source == "mic" and fields[2] == b"bluetooth":
+                self.bluetooth_microphone = True
+            elif fields[2] == b"unavailable":
                 self.unavailable.add(source)
             elif fields[2] == b"ready":
                 self.unavailable.discard(source)

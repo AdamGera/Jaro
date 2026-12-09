@@ -510,7 +510,7 @@ class PortableDictationHistory:
             settings = self.preferences(db)
             epoch = settings["clearEpoch"]
             if clear_epoch is not None and clear_epoch != epoch:
-                return False, clear_epoch
+                return False, epoch
             now = time()
             self._expire(db, settings, now)
             if not settings["retention"]:
@@ -533,10 +533,10 @@ class PortableDictationHistory:
             db.execute("UPDATE preferences SET revision=revision+1")
             return True, epoch
 
-    def remove(self, ids=None):
+    def _remove_with_epoch(self, ids=None):
         with self.connection(write=True) as db:
             if db is None:
-                return 0
+                return 0, DEFAULT["clearEpoch"]
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 if ids is None:
@@ -547,7 +547,10 @@ class PortableDictationHistory:
                     if removed:
                         db.execute("UPDATE preferences SET revision=revision+1")
                 self._sweep_audio(db, time())
-                return removed
+                return removed, self.preferences(db)["clearEpoch"]
+
+    def remove(self, ids=None):
+        return self._remove_with_epoch(ids)[0]
 
     def vocabulary_entries(self):
         with self.connection() as db:
