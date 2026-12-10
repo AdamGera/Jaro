@@ -13,6 +13,7 @@ import select
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -510,36 +511,129 @@ def transcription_service(root, scope, *, allow_prompt, model=RUMBLE_SELECTION):
     return read_sdk_record(root, PORT)
 
 
-def transcribe_file(root, args):
+class NoSpeechError(RuntimeError):
+    pass
+
+
+def _speaker_label(channel):
+    if type(channel) is not int or channel < 1:
+        return None
+    return f"Speaker {chr(64 + channel) if channel <= 26 else channel}"
+
+
+def _format_turns(segments):
+    turns = []
+    for segment in segments:
+        text = str(segment.get("text") or "").strip()
+        if not text:
+            continue
+        turns.append({
+            "speaker": _speaker_label(segment.get("speaker")),
+            "start": segment.get("start"),
+            "end": segment.get("end"),
+            "text": text,
+        })
+    return turns
+
+
+def _render_turns(turns):
+    lines = []
+    for turn in turns:
+        prefix = []
+        if turn["start"] is not None:
+            prefix.append(f"[{timestamp(turn['start'])}]")
+        if turn["speaker"]:
+            prefix.append(f"{turn['speaker']}:")
+        lines.append((" ".join(prefix) + " " if prefix else "") + turn["text"])
+    return "\n".join(lines)
+
+
+def _prepare_diarize_upload(path, scope):
+    import audio_file
+    from transcription_pieces import validate_file
+
+    resolved = Path(path).expanduser().resolve(strict=True)
+    if not stat.S_ISREG(resolved.stat().st_mode):
+        raise ValueError(audio_file.FILE_ERROR)
+    validate_file(resolved)
+    wav_duration = audio_file._fast_wav_duration(resolved)
+    if wav_duration is not None and wav_duration > audio_file.MAX_AUDIO_SECONDS:
+        raise ValueError(audio_file.DURATION_ERROR)
+    return scope.enter_context(resolved.open("rb"))
+
+
+def transcribe_file_result(
+    root, path, *, languages=(), model=None, diarize=False, allow_prompt=False, progress=False,
+    timeout=None, cancel=None,
+):
     from rumble_model import LANGUAGES, SAMPLE_RATE
-    from sdk_embedded import sdk_transcription
+    from sdk_embedded import TranscriptionCancelled, sdk_transcription
     from transcription_pieces import SAMPLE_BYTES, audio_pieces, has_audible_samples, wav_piece
 
-    if any(code not in LANGUAGES for code in args.language):
+    languages = list(languages)
+    if any(code not in LANGUAGES for code in languages):
         raise ValueError("Choose a language from the list.")
-    explicit = args.model
-    model = explicit or saved_speech_model(SessionStore(root, read_only=True))
+    explicit = model
+    selected = explicit or saved_speech_model(SessionStore(root, read_only=True))
     owned_model = RUMBLE_SELECTION
-    if model in COHERE_MODELS and COHERE_LANGUAGES.issuperset(args.language):
+    if selected in COHERE_MODELS and COHERE_LANGUAGES.issuperset(languages):
         runtime = cohere_binary()
-        if runtime is not None and model in installed_cohere_models(root):
-            owned_model = model
+        if runtime is not None and selected in installed_cohere_models(root):
+            owned_model = selected
         elif explicit:
             if runtime is None:
                 raise RuntimeError("Cohere Transcribe 2 needs the Jaro speech runtime.")
-            raise RuntimeError(f"Install the selected model with `jardctl model install {model}`.")
-    parts, transcript_bytes, samples = [], 0, 0
+            raise RuntimeError(f"Install the selected model with `jardctl model install {selected}`.")
     models = set()
     model_reporting = True
+    if diarize:
+        if progress:
+            print("Transcribing with speaker labels…", end="", file=sys.stderr, flush=True)
+        try:
+            with ExitStack() as scope:
+                audio = _prepare_diarize_upload(path, scope)
+                if cancel is not None and cancel.is_set():
+                    raise TranscriptionCancelled("Transcription cancelled.")
+                service = transcription_service(root, scope, allow_prompt=allow_prompt, model=owned_model)
+                text, used, segments = sdk_transcription(
+                    service, audio, languages, model=selected, diarize=True, timeout=timeout, cancel=cancel,
+                )
+        finally:
+            if progress:
+                print(file=sys.stderr)
+        if used is None:
+            if explicit:
+                raise RuntimeError("Restart Jaro with a version that supports CLI speech model selection.")
+            model_reporting = False
+        else:
+            models.update(used)
+        text = text.strip()
+        if not text:
+            raise NoSpeechError("No speech was detected.")
+        if len(text.encode("utf8")) > 16 * 1024 * 1024:
+            raise ValueError("This recording’s transcript exceeds the command’s output limit.")
+        return {
+            "text": text,
+            "requestedModel": SPEECH_MODEL_IDS[selected],
+            "model": next(iter(models)) if model_reporting and len(models) == 1 else None,
+            "models": sorted(models) if model_reporting else None,
+            "diarization": True,
+            "turns": _format_turns(segments),
+        }
+
+    parts, transcript_bytes, samples = [], 0, 0
     service = None
-    progress = not args.json and sys.stderr.isatty()
     try:
-        with ExitStack() as scope, closing(audio_pieces(args.file)) as pieces:
+        with ExitStack() as scope, closing(audio_pieces(Path(path))) as pieces:
             for pcm in pieces:
+                if cancel is not None and cancel.is_set():
+                    raise TranscriptionCancelled("Transcription cancelled.")
                 if has_audible_samples(pcm):
                     if service is None:
-                        service = transcription_service(root, scope, allow_prompt=not args.json, model=owned_model)
-                    text, used = sdk_transcription(service, wav_piece(pcm), args.language, model=model)
+                        service = transcription_service(root, scope, allow_prompt=allow_prompt, model=owned_model)
+                    text, used = sdk_transcription(
+                        service, wav_piece(pcm), languages, model=selected, timeout=timeout, cancel=cancel,
+                    )
                     if used is None:
                         if explicit:
                             raise RuntimeError("Restart Jaro with a version that supports CLI speech model selection.")
@@ -559,16 +653,32 @@ def transcribe_file(root, args):
         if progress and samples:
             print(file=sys.stderr)
     if not parts:
+        raise NoSpeechError("No speech was detected.")
+    return {
+        "text": " ".join(parts),
+        "requestedModel": SPEECH_MODEL_IDS[selected],
+        "model": next(iter(models)) if model_reporting and len(models) == 1 else None,
+        "models": sorted(models) if model_reporting else None,
+    }
+
+
+def transcribe_file(root, args):
+    progress = not args.json and sys.stderr.isatty()
+    diarize = bool(getattr(args, "diarize", False))
+    try:
+        result = transcribe_file_result(
+            root, args.file, languages=args.language, model=args.model,
+            diarize=diarize, allow_prompt=not args.json, progress=progress,
+        )
+    except NoSpeechError:
         no_speech(args.json)
-    text = " ".join(parts)
     if args.json:
-        print(json.dumps({"text": text, "requestedModel": SPEECH_MODEL_IDS[model],
-                          "model": next(iter(models)) if model_reporting and len(models) == 1 else None,
-                          "models": sorted(models) if model_reporting else None}, ensure_ascii=False))
+        print(json.dumps(result, ensure_ascii=False))
     else:
         if progress:
-            print("Speech models used: " + (", ".join(sorted(models)) if model_reporting else "unknown"), file=sys.stderr)
-        print(text)
+            used = result["models"]
+            print("Speech models used: " + (", ".join(used) if used is not None else "unknown"), file=sys.stderr)
+        print(_render_turns(result["turns"]) if diarize and result.get("turns") else result["text"])
 
 
 def no_speech(json_output):
@@ -866,6 +976,8 @@ def build_parser():
     file_cmd.add_argument("file", type=Path)
     file_cmd.add_argument("--language", action="append", default=[])
     file_cmd.add_argument("--model", choices=SPEECH_MODEL_IDS, help="Override the app’s speech model for this file.")
+    file_cmd.add_argument("--diarize", action=argparse.BooleanOptionalAction, default=False,
+                          help="Enable or disable speaker labels with timestamps.")
 
     dictate = actions.add_parser("dictation", parents=[json_parent], help="Control live system dictation.")
     dictate.add_argument("action", choices=("start", "stop", "toggle", "cancel", "paste-last"))
@@ -1374,6 +1486,7 @@ def main():
                 SessionStore(root, read_only=True),
                 lambda turns=True: live_meeting(root, turns=turns),
                 history_reader=lambda **filters: read_history_snapshot(root, **filters),
+                transcriber=lambda target, **options: transcribe_file_result(root, target, **options),
             )
             return
         if args.command in ("sessions", "meetings") and args.action in ("list", "show", "search", "chapters"):

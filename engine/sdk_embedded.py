@@ -25,7 +25,26 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from sdk_discovery import SDK_VERSION, sdk_identity, sdk_proof
 
 SDK_PATH = "/api/sdk/v1"
+DIARIZE_REQUEST_TIMEOUT = 900.0
 logger = logging.getLogger(__name__)
+
+
+class TranscriptionCancelled(RuntimeError):
+    pass
+
+
+def _sdk_request_timeout(diarize, timeout=None):
+    if timeout is not None:
+        return float(timeout)
+    raw = os.environ.get("JARO_SDK_TRANSCRIBE_TIMEOUT")
+    if raw:
+        try:
+            parsed = float(raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return DIARIZE_REQUEST_TIMEOUT if diarize else 180.0
 
 
 @contextmanager
@@ -85,7 +104,7 @@ async def prepare_embedded_speech(state, source, repair):
 def run_embedded(router, inference_factory, model_factory, *, speech_model, prepare=False, source=None, repair=False):
     from engine_paths import library_path
     from rust_speech import RUMBLE_SELECTION, close_cohere_speech, initialize_cohere_speech
-    from rumble_model import speech_weights_installed
+    from rumble_model import diarization_installed, speech_weights_installed
     from saved_dictations import shared_vocabulary
 
     def build_app(root, record):
@@ -110,10 +129,16 @@ def run_embedded(router, inference_factory, model_factory, *, speech_model, prep
             else:
                 app.state.model = None
                 app.state.model_lazy = speech_weights_installed()
+            app.state.diarizer_lazy = diarization_installed()
             app.state.status = "ready"
             try:
                 yield
             finally:
+                close_diarizer = getattr(getattr(app.state, "diarizer", None), "close", None)
+                app.state.diarizer = None
+                if callable(close_diarizer):
+                    with suppress(Exception):
+                        await asyncio.to_thread(close_diarizer)
                 await close_cohere_speech(app.state)
 
         app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -125,6 +150,8 @@ def run_embedded(router, inference_factory, model_factory, *, speech_model, prep
         app.state.inference = inference_factory()
         app.state.sdk_pending = 0
         app.state.draining = False
+        app.state.diarizer = None
+        app.state.diarizer_lazy = False
         app.state.speech_model = speech_model
         initialize_cohere_speech(app.state, library_path())
         return app
@@ -316,23 +343,48 @@ def sdk_service_status(record):
     return (sdk_service_health(record) or {}).get("status")
 
 
-def sdk_transcription(record, audio, languages, *, model=None):
+def sdk_transcription(record, audio, languages, *, model=None, diarize=False, timeout=None, cancel=None):
     from rust_speech import SPEECH_MODEL_IDS
 
-    connection = HTTPConnection("127.0.0.1", record["port"], timeout=3)
+    if cancel is not None and cancel.is_set():
+        raise TranscriptionCancelled("Transcription cancelled.")
+    read_timeout = _sdk_request_timeout(diarize, timeout)
+    connection = HTTPConnection("127.0.0.1", record["port"], timeout=min(3.0, read_timeout))
+    done = Event()
+
+    def watch_cancel():
+        while not done.is_set():
+            if cancel.wait(0.05):
+                sock = connection.sock
+                if sock is not None:
+                    with suppress(OSError):
+                        sock.shutdown(socket.SHUT_RDWR)
+                    with suppress(OSError):
+                        sock.close()
+                return
+
+    watcher = None
+    if cancel is not None:
+        watcher = Thread(target=watch_cancel, daemon=True)
+        watcher.start()
     try:
         verify_service(connection, record)
-        connection.sock.settimeout(180)
+        if cancel is not None and cancel.is_set():
+            raise TranscriptionCancelled("Transcription cancelled.")
+        connection.sock.settimeout(read_timeout)
         options = {"language": languages, "speech_screen": "true"}
         if model is not None:
             options["model"] = model
+        if diarize:
+            options["diarize"] = "true"
         query = urlencode(options, doseq=True)
         route = SDK_PATH + "/transcriptions?" + query
+        content_type = "application/octet-stream" if diarize else "audio/wav"
         connection.request("POST", route, body=audio, headers={
-            "Authorization": "Bearer " + record["token"], "Content-Type": "audio/wav",
+            "Authorization": "Bearer " + record["token"], "Content-Type": content_type,
         })
         response = connection.getresponse()
-        result = json.loads(response.read(8 * 1024 * 1024))
+        result = json.loads(response.read(32 * 1024 * 1024 if diarize else 8 * 1024 * 1024))
         if response.status != 200:
             detail = result.get("detail", "Local transcription failed.")
             raise RuntimeError(detail.get("message", "Local transcription failed.") if isinstance(detail, dict) else detail)
@@ -343,8 +395,22 @@ def sdk_transcription(record, audio, languages, *, model=None):
         if models is not None and (not isinstance(models, list)
                 or any(item not in SPEECH_MODEL_IDS.values() for item in models) or (text.strip() and not models)):
             raise ValueError("Invalid transcription models.")
+        if diarize:
+            segments = result.get("segments")
+            if result.get("diarization") is not True or not isinstance(segments, list):
+                raise RuntimeError("Restart Jaro with a version that supports CLI speaker diarization.")
+            return text, models, segments
         return text, models
-    except (HTTPProtocolError, ValueError, AttributeError, KeyError) as error:
+    except TimeoutError as error:
+        raise RuntimeError("Local transcription timed out.") from error
+    except (OSError, HTTPProtocolError, ValueError, AttributeError, KeyError) as error:
+        if cancel is not None and cancel.is_set():
+            raise TranscriptionCancelled("Transcription cancelled.") from error
+        if isinstance(error, OSError):
+            raise
         raise RuntimeError("The local Jaro transcription service returned an invalid response.") from error
     finally:
+        done.set()
         connection.close()
+        if watcher is not None:
+            watcher.join(timeout=0.5)

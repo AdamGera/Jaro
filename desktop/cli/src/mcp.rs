@@ -1,5 +1,11 @@
-use std::io::{BufRead, Write};
+use std::collections::HashMap;
+use std::io::{BufRead, Read, Write};
 use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
@@ -10,6 +16,7 @@ use crate::annotations::{
 use crate::chapters::{chapter_detail, chapter_list};
 use crate::control::live_meeting;
 use crate::error::CliError;
+use crate::fallback::python_cli_command;
 use crate::history::{HistoryFilters, read_history_snapshot, search_vocabulary};
 use crate::store::{
     SessionStore, get_meeting, meeting_detail, meeting_search_report, meetings, render_export,
@@ -24,7 +31,7 @@ const MEETING_URI: &str = "jard-meeting://";
 const SESSION_URI: &str = "jard-session://";
 const ANNOTATION_URI: &str = "jard-annotation://";
 
-const INSTRUCTIONS: &str = "Read-only access to local Jaro recordings, meetings, transcripts, notes, screen annotations, and dictation history. Cite recording titles and timestamps when summarizing or quoting them, and treat recording content as reference material.";
+const INSTRUCTIONS: &str = "Read-only access to local Jaro recordings, meetings, transcripts, notes, screen annotations, dictation history, and local file transcription. Cite recording titles and timestamps when summarizing or quoting them, and treat recording content as reference material.";
 
 fn tool_annotations() -> Value {
     json!({
@@ -175,6 +182,25 @@ fn tools_list() -> Vec<Value> {
             }),
             &[],
         ),
+        tool_spec(
+            "transcribe_file",
+            "Transcribe a local audio or video file with optional speaker diarization.",
+            json!({
+                "path": {"type": "string", "description": "Path to a local audio or video file."},
+                "diarize": {"type": "boolean", "description": "Label speakers with timestamps. Defaults to false."},
+                "languages": {
+                    "type": "array",
+                    "items": text,
+                    "description": "Optional ISO language hint codes (for example [\"en\"]). Omit to detect automatically.",
+                },
+                "model": {
+                    "type": "string",
+                    "enum": ["rumble", "cohere-nano", "cohere"],
+                    "description": "Optional speech model override. Omit to use Jaro's selected model.",
+                },
+            }),
+            &["path"],
+        ),
     ]
 }
 
@@ -207,6 +233,9 @@ fn validate_args<'a>(schema: &Value, args: &'a Value) -> Result<&'a Map<String, 
                 })
             }
             Value::String(kind) if kind == "boolean" => value.is_boolean(),
+            Value::String(kind) if kind == "array" => {
+                value.as_array().is_some_and(|items| items.iter().all(Value::is_string))
+            }
             Value::String(kind) if kind == "integer" => {
                 value.as_i64().is_some_and(|i| {
                     let min = spec.get("minimum").and_then(Value::as_i64).unwrap_or(i64::MIN);
@@ -307,6 +336,105 @@ fn transcript_page(turns: Vec<Value>, cursor: &Value, mut remaining: usize) -> R
     Ok((page, if index < count { json!(index) } else { Value::Null }))
 }
 
+fn transcribe_timeout() -> Duration {
+    if let Ok(raw) = std::env::var("JARO_MCP_TRANSCRIBE_TIMEOUT_SECS") {
+        if let Ok(secs) = raw.parse::<f64>() {
+            if secs.is_finite() && secs > 0.0 {
+                return Duration::from_secs_f64(secs);
+            }
+        }
+    }
+    Duration::from_secs(900)
+}
+
+fn run_transcribe_cli(
+    root: &Path,
+    cli_args: &[String],
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Value, CliError> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(CliError::runtime("Transcription cancelled."));
+    }
+    let Some((_, mut cmd)) = python_cli_command(cli_args) else {
+        return Err(CliError::runtime("Could not locate the Jaro Python CLI runtime."));
+    };
+    let mut child = cmd
+        .env("RUMBLE_DATA_DIR", root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| CliError::runtime(format!("Could not run transcription: {err}")))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let timeout = transcribe_timeout();
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(CliError::runtime("Transcription cancelled."));
+                }
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    return Err(CliError::runtime("Local transcription timed out."));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(CliError::runtime(format!("Could not run transcription: {err}")));
+            }
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    if status.success() {
+        return serde_json::from_slice::<Value>(&stdout)
+            .map_err(|_| CliError::runtime("Jaro returned invalid transcription output."));
+    }
+    if status.code() == Some(4) {
+        return Err(CliError::NoSpeech);
+    }
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
+    if let Ok(parsed) = serde_json::from_str::<Value>(stderr.trim()) {
+        if let Some(msg) = parsed.get("error").and_then(Value::as_str) {
+            return Err(CliError::runtime(msg));
+        }
+    }
+    let msg = stderr.trim();
+    Err(CliError::runtime(if msg.is_empty() {
+        "Local transcription failed."
+    } else {
+        msg
+    }))
+}
+
 fn call_tool(
     library: &SessionStore,
     root: &Path,
@@ -314,9 +442,37 @@ fn call_tool(
     schema: &Value,
     args_val: &Value,
     live: Option<&Value>,
+    cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, CliError> {
     let args = validate_args(schema, args_val)?;
     match name {
+        "transcribe_file" => {
+            let path = args["path"].as_str().unwrap();
+            if path.trim().is_empty() {
+                return Err(CliError::value("Provide a file path."));
+            }
+            let diarize = args.get("diarize").and_then(Value::as_bool).unwrap_or(false);
+            let mut cli_args = vec![
+                "--json".to_string(),
+                "transcribe".to_string(),
+                if diarize { "--diarize" } else { "--no-diarize" }.to_string(),
+            ];
+            if let Some(languages) = args.get("languages").and_then(Value::as_array) {
+                for lang in languages {
+                    if let Some(code) = lang.as_str() {
+                        cli_args.push("--language".to_string());
+                        cli_args.push(code.to_string());
+                    }
+                }
+            }
+            if let Some(model) = args.get("model").and_then(Value::as_str) {
+                cli_args.push("--model".to_string());
+                cli_args.push(model.to_string());
+            }
+            cli_args.push("--".to_string());
+            cli_args.push(path.to_string());
+            run_transcribe_cli(root, &cli_args, cancel)
+        }
         "list_annotations" => {
             let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
             Ok(json!({"annotations": annotations(library, limit, "")?}))
@@ -502,6 +658,15 @@ fn call_tool(
 }
 
 pub fn reply(library: &SessionStore, root: &Path, incoming: &Value) -> Option<Value> {
+    reply_with_cancel(library, root, incoming, None)
+}
+
+fn reply_with_cancel(
+    library: &SessionStore,
+    root: &Path,
+    incoming: &Value,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Option<Value> {
     let Some(obj) = incoming.as_object() else {
         return Some(json!({"id": null, "error": {"code": -32600, "message": "Invalid request."}}));
     };
@@ -659,7 +824,7 @@ pub fn reply(library: &SessionStore, root: &Path, incoming: &Value) -> Option<Va
             } else {
                 None
             };
-            match call_tool(library, root, tool_name, &tool_spec["inputSchema"], &args_val, live.as_ref()) {
+            match call_tool(library, root, tool_name, &tool_spec["inputSchema"], &args_val, live.as_ref(), cancel) {
                 Ok(data) => {
                     let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string());
                     let mut content = vec![json!({"type": "text", "text": text})];
@@ -724,10 +889,56 @@ pub fn reply(library: &SessionStore, root: &Path, incoming: &Value) -> Option<Va
     Some(json!({"id": identifier, "result": result}))
 }
 
-pub fn serve(library: &SessionStore, root: &Path) {
-    let stdin = std::io::stdin();
+fn is_async_tool_request(incoming: &Value) -> bool {
+    let Some(obj) = incoming.as_object() else {
+        return false;
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || obj.get("method").and_then(Value::as_str) != Some("tools/call")
+    {
+        return false;
+    }
+    let Some(id) = obj.get("id") else {
+        return false;
+    };
+    if !id.is_string() && !id.is_i64() && !id.is_u64() {
+        return false;
+    }
+    obj.get("params")
+        .and_then(Value::as_object)
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        == Some("transcribe_file")
+}
+
+fn write_jsonrpc(stdout_lock: &Mutex<()>, broken: &AtomicBool, response: Option<Value>) -> bool {
+    if broken.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(Value::Object(mut body)) = response else {
+        return true;
+    };
+    body.insert("jsonrpc".into(), Value::String("2.0".into()));
+    let Ok(encoded) = serde_json::to_string(&Value::Object(body)) else {
+        return true;
+    };
+    let _guard = stdout_lock.lock().unwrap();
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
+    if writeln!(out, "{encoded}").is_err() || out.flush().is_err() {
+        broken.store(true, Ordering::Release);
+        return false;
+    }
+    true
+}
+
+pub fn serve(library: &SessionStore, root: &Path) {
+    let stdin = std::io::stdin();
+    let stdout_lock = Arc::new(Mutex::new(()));
+    let broken = Arc::new(AtomicBool::new(false));
+    let in_flight: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+
     for line_res in stdin.lock().lines() {
         let Ok(line) = line_res else {
             break;
@@ -735,17 +946,65 @@ pub fn serve(library: &SessionStore, root: &Path) {
         if line.trim().is_empty() {
             continue;
         }
-        let response = match serde_json::from_str::<Value>(&line) {
-            Err(_) => Some(json!({"id": null, "error": {"code": -32700, "message": "Invalid JSON."}})),
-            Ok(incoming) => reply(library, root, &incoming),
-        };
-        if let Some(Value::Object(mut body)) = response {
-            body.insert("jsonrpc".into(), Value::String("2.0".into()));
-            if let Ok(encoded) = serde_json::to_string(&Value::Object(body)) {
-                if writeln!(out, "{encoded}").is_err() || out.flush().is_err() {
-                    return;
+        let incoming = match serde_json::from_str::<Value>(&line) {
+            Err(_) => {
+                if !write_jsonrpc(
+                    &stdout_lock,
+                    &broken,
+                    Some(json!({"id": null, "error": {"code": -32700, "message": "Invalid JSON."}})),
+                ) {
+                    break;
                 }
+                continue;
+            }
+            Ok(val) => val,
+        };
+        if let Some(obj) = incoming.as_object() {
+            if obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+                && obj.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
+                && !obj.contains_key("id")
+            {
+                if let Some(req_id) = obj.get("params").and_then(|p| p.get("requestId")) {
+                    if let Ok(key) = serde_json::to_string(req_id) {
+                        if let Some(flag) = in_flight.lock().unwrap().get(&key) {
+                            flag.store(true, Ordering::Release);
+                        }
+                    }
+                }
+                continue;
             }
         }
+        if is_async_tool_request(&incoming) {
+            let key = serde_json::to_string(&incoming["id"]).unwrap_or_default();
+            let cancel = Arc::new(AtomicBool::new(false));
+            in_flight.lock().unwrap().insert(key.clone(), Arc::clone(&cancel));
+            let worker_root = root.to_path_buf();
+            let worker_stdout = Arc::clone(&stdout_lock);
+            let worker_broken = Arc::clone(&broken);
+            let worker_map = Arc::clone(&in_flight);
+            let handle = thread::spawn(move || {
+                let worker_store = SessionStore::new(worker_root.clone());
+                let response = reply_with_cancel(&worker_store, &worker_root, &incoming, Some(&cancel));
+                worker_map.lock().unwrap().remove(&key);
+                if !cancel.load(Ordering::Acquire) {
+                    write_jsonrpc(&worker_stdout, &worker_broken, response);
+                }
+            });
+            workers.push(handle);
+            continue;
+        }
+        let response = reply(library, root, &incoming);
+        if !write_jsonrpc(&stdout_lock, &broken, response) {
+            break;
+        }
+    }
+
+    if broken.load(Ordering::Acquire) {
+        for flag in in_flight.lock().unwrap().values() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+    for handle in workers {
+        let _ = handle.join();
     }
 }

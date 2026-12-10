@@ -1,5 +1,13 @@
 # Jaro release notes
 
+## 0.0.22 · December 10, 2026
+
+### CLI and MCP
+
+- `jardctl transcribe` adds `--diarize` and `--no-diarize` to toggle local Nemotron-3 speaker labels with timestamps, sharing the same stateful diarization pipeline used by Sessions and Meetings across both the running app and the embedded helper.
+- `jardctl mcp` adds a read-only `transcribe_file` tool (with `diarize`, `languages`, and `model` options) across both the native Rust and Python MCP servers. Long transcriptions run off the stdio loop so `ping`, other tools, and `notifications/cancelled` stay responsive, with bounded request timeouts.
+- File transcription uploads now stream directly without the 64 MiB byte cap while enforcing a free-disk-space staging reserve on the library volume and keeping the numeric SDK v1 `maxUploadBytes` capability contract.
+
 ## 0.0.21 · December 10, 2026
 
 ### Dictation

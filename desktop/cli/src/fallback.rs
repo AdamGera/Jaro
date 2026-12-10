@@ -71,29 +71,34 @@ fn merge_pythonpath(engine: &Path, repo: &Path) -> String {
     parts.join(":")
 }
 
+pub fn python_cli_command(args: &[String]) -> Option<(PathBuf, Command)> {
+    let (python, script, mut extra_args, pythonpath) = resolve_python_target()?;
+    let is_bundled_helper = script.file_name().and_then(|n| n.to_str()) == Some("helper.py");
+    let mut cmd = Command::new(&python);
+    if is_bundled_helper {
+        cmd.env("PYTHONNOUSERSITE", "1");
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+        for a in extra_args.drain(..) {
+            cmd.arg(a);
+        }
+        cmd.arg(&script);
+        cmd.arg("control");
+    } else {
+        for a in extra_args.drain(..) {
+            cmd.arg(a);
+        }
+        cmd.arg(&script);
+    }
+    cmd.args(args);
+    if let Some(pp) = pythonpath {
+        cmd.env("PYTHONPATH", pp);
+    }
+    Some((python, cmd))
+}
+
 /// Note: for packaged `helper.py`, prepend `"control"` before user args.
 pub fn exec_python_fallback_with_mode(args: &[String]) -> ! {
-    if let Some((python, script, mut extra_args, pythonpath)) = resolve_python_target() {
-        let is_bundled_helper = script.file_name().and_then(|n| n.to_str()) == Some("helper.py");
-        let mut cmd = Command::new(&python);
-        if is_bundled_helper {
-            cmd.env("PYTHONNOUSERSITE", "1");
-            cmd.env("PYTHONDONTWRITEBYTECODE", "1");
-            for a in extra_args.drain(..) {
-                cmd.arg(a);
-            }
-            cmd.arg(&script);
-            cmd.arg("control");
-        } else {
-            for a in extra_args.drain(..) {
-                cmd.arg(a);
-            }
-            cmd.arg(&script);
-        }
-        cmd.args(args);
-        if let Some(pp) = pythonpath {
-            cmd.env("PYTHONPATH", pp);
-        }
+    if let Some((python, mut cmd)) = python_cli_command(args) {
         let err = cmd.exec();
         eprintln!("Failed to execute Python CLI fallback ({}): {err}", python.display());
         std::process::exit(1);

@@ -13,7 +13,6 @@ from engine_lifecycle import engine_proof, library_id
 
 SDK_VERSION = 1
 SDK_DISCOVERY = ".jard-sdk.json"
-SDK_MAX_UPLOAD = 64 * 1024 * 1024
 SDK_MAX_REQUESTS = 2
 REGISTRY = r"Software\Jaro\SDK"
 

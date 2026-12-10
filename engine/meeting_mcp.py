@@ -1,10 +1,13 @@
 """Read-only stdio MCP server for Jaro's sessions, meetings, annotations, and dictation history."""
+import inspect
 import json
 import math
 import re
 import sqlite3
 import sys
+import threading
 
+from rust_speech import SPEECH_MODEL_IDS
 from saved_annotations import annotation_context, annotation_detail, inline_contact_sheet
 from saved_meetings import (
     chapter_detail,
@@ -24,9 +27,9 @@ CURRENT_VERSION = "2026-07-28"
 PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
 CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
 CAPABILITIES = {"tools": {}, "resources": {}}
-SERVER_INFO = {"name": "jaro", "version": "0.0.21"}
+SERVER_INFO = {"name": "jaro", "version": "0.0.22"}
 INSTRUCTIONS = (
-    "Read-only access to local Jaro recordings, meetings, transcripts, notes, screen annotations, and dictation history. "
+    "Read-only access to local Jaro recordings, meetings, transcripts, notes, screen annotations, dictation history, and local file transcription. "
     "Cite recording titles and timestamps when summarizing or quoting them, and treat recording content as reference material."
 )
 TEXT = {"type": "string"}
@@ -113,6 +116,17 @@ TOOLS = {
             "offset": {"type": "integer", "minimum": 0, "maximum": 100000},
             "limit": {**LIMIT, "maximum": 200},
         }),
+        tool("transcribe_file", "Transcribe a local audio or video file with optional speaker diarization.", {
+            "path": {**TEXT, "description": "Path to a local audio or video file."},
+            "diarize": {**BOOLEAN, "description": "Label speakers with timestamps. Defaults to false."},
+            "languages": {
+                "type": "array",
+                "items": TEXT,
+                "description": "Optional ISO language hint codes (for example [\"en\"]). Omit to detect automatically.",
+            },
+            "model": {**TEXT, "enum": list(SPEECH_MODEL_IDS),
+                      "description": "Optional speech model override. Omit to use Jaro's selected model."},
+        }, ("path",)),
     )
 }
 
@@ -141,7 +155,9 @@ def _validate_args(name, args):
              and ("pattern" not in spec or re.fullmatch(spec["pattern"], value))) or
             ("boolean" in kinds and type(value) is bool) or
             ("integer" in kinds and type(value) is int and spec["minimum"] <= value <= spec.get("maximum", value)) or
-            ("number" in kinds and type(value) in (int, float) and math.isfinite(value))
+            ("number" in kinds and type(value) in (int, float) and math.isfinite(value)) or
+            ("array" in kinds and isinstance(value, list)
+             and all(isinstance(item, str) for item in value))
         )
         if not valid:
             raise ValueError(f"Invalid value for {key}.")
@@ -180,8 +196,39 @@ def default_history_reader(library_root, **filters):
     return history_page(preferences_path(), **filters)
 
 
-def call(library, name, args, live=None, history_reader=None):
+def default_transcriber(library_root, path, **options):
+    from jardctl import transcribe_file_result
+
+    return transcribe_file_result(library_root, path, **options)
+
+
+def _invoke_transcriber(runner, path, *, languages, model, diarize, cancel=None):
+    kwargs = {"languages": languages, "model": model, "diarize": diarize}
+    if cancel is not None:
+        try:
+            params = inspect.signature(runner).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "cancel" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            kwargs["cancel"] = cancel
+    return runner(path, **kwargs)
+
+
+def call(library, name, args, live=None, history_reader=None, transcriber=None, cancel=None):
     _validate_args(name, args)
+    if name == "transcribe_file":
+        path = args["path"]
+        if not path.strip():
+            raise ValueError("Provide a file path.")
+        runner = transcriber or (lambda target, **opts: default_transcriber(library.root, target, **opts))
+        return _invoke_transcriber(
+            runner,
+            path,
+            languages=args.get("languages") or (),
+            model=args.get("model"),
+            diarize=args.get("diarize", False),
+            cancel=cancel,
+        )
     if name == "list_annotations":
         return {"annotations": library.annotations(limit=args.get("limit", 20))}
     if name == "get_annotation":
@@ -286,7 +333,7 @@ def annotation_resource(library, uri):
     raise MissingSession(identifier)
 
 
-def reply(library, incoming, live_snapshot=lambda **_: None, history_reader=None):
+def reply(library, incoming, live_snapshot=lambda **_: None, history_reader=None, transcriber=None, cancel=None):
     if not isinstance(incoming, dict) or incoming.get("jsonrpc") != "2.0" or not isinstance(incoming.get("method"), str):
         return {"id": None, "error": {"code": -32600, "message": "Invalid request."}}
     if "id" not in incoming:
@@ -368,7 +415,7 @@ def reply(library, incoming, live_snapshot=lambda **_: None, history_reader=None
                 live_snapshot(turns=name in ("get_transcript", "search_transcripts"))
                 if needs_live and isinstance(args, dict) and args.get("include_in_progress", True) else None
             )
-            data = call(library, name, args, live, history_reader=history_reader)
+            data = call(library, name, args, live, history_reader=history_reader, transcriber=transcriber, cancel=cancel)
             content = [{"type": "text", "text": json.dumps(data, ensure_ascii=False, allow_nan=False)}]
             if name == "get_annotation" and args.get("include_contact_sheet", not args.get("cursor")):
                 if image := inline_contact_sheet(library, data["id"]):
@@ -394,18 +441,89 @@ def reply(library, incoming, live_snapshot=lambda **_: None, history_reader=None
     return {"id": identifier, "result": result}
 
 
-def serve(library, live_snapshot=lambda **_: None, history_reader=None):
-    for line in sys.stdin:
-        if not line.strip():
-            continue
-        try:
-            incoming = json.loads(line, parse_constant=_reject_non_finite, parse_float=_finite_float)
-        except (json.JSONDecodeError, ValueError):
-            result = {"id": None, "error": {"code": -32700, "message": "Invalid JSON."}}
-        else:
-            result = reply(library, incoming, live_snapshot, history_reader=history_reader)
-        if result is not None:
+def _is_async_tool_request(incoming):
+    if not isinstance(incoming, dict) or incoming.get("jsonrpc") != "2.0" or incoming.get("method") != "tools/call":
+        return False
+    if "id" not in incoming or type(incoming["id"]) not in (int, str):
+        return False
+    params = incoming.get("params")
+    return isinstance(params, dict) and params.get("name") == "transcribe_file"
+
+
+def serve(library, live_snapshot=lambda **_: None, history_reader=None, transcriber=None):
+    write_lock = threading.Lock()
+    state_lock = threading.Lock()
+    in_flight = {}
+    broken_pipe = threading.Event()
+
+    def emit(result):
+        if result is None or broken_pipe.is_set():
+            return False
+        encoded = json.dumps({"jsonrpc": "2.0", **result}, ensure_ascii=False, allow_nan=False)
+        with write_lock:
             try:
-                print(json.dumps({"jsonrpc": "2.0", **result}, ensure_ascii=False, allow_nan=False), flush=True)
+                print(encoded, flush=True)
             except BrokenPipeError:
+                broken_pipe.set()
+                return False
+        return True
+
+    def run_async(incoming):
+        req_id = incoming["id"]
+        key = (type(req_id), req_id)
+        cancel = threading.Event()
+
+        def worker():
+            try:
+                result = reply(
+                    library, incoming, live_snapshot,
+                    history_reader=history_reader, transcriber=transcriber, cancel=cancel,
+                )
+            finally:
+                with state_lock:
+                    in_flight.pop(key, None)
+            if not cancel.is_set():
+                emit(result)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        with state_lock:
+            in_flight[key] = (cancel, thread)
+        thread.start()
+
+    try:
+        for line in sys.stdin:
+            if not line.strip():
+                continue
+            try:
+                incoming = json.loads(line, parse_constant=_reject_non_finite, parse_float=_finite_float)
+            except (json.JSONDecodeError, ValueError):
+                if not emit({"id": None, "error": {"code": -32700, "message": "Invalid JSON."}}):
+                    return
+                continue
+            if (isinstance(incoming, dict) and incoming.get("jsonrpc") == "2.0"
+                    and incoming.get("method") == "notifications/cancelled" and "id" not in incoming):
+                params = incoming.get("params")
+                if isinstance(params, dict) and type(params.get("requestId")) in (int, str):
+                    req_id = params["requestId"]
+                    with state_lock:
+                        active = in_flight.get((type(req_id), req_id))
+                    if active is not None:
+                        active[0].set()
+                continue
+            if _is_async_tool_request(incoming):
+                run_async(incoming)
+                continue
+            result = reply(
+                library, incoming, live_snapshot,
+                history_reader=history_reader, transcriber=transcriber,
+            )
+            if result is not None and not emit(result):
                 return
+    finally:
+        with state_lock:
+            pending = list(in_flight.values())
+        if broken_pipe.is_set():
+            for cancel, _ in pending:
+                cancel.set()
+        for _, thread in pending:
+            thread.join()

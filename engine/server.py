@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -16,6 +17,7 @@ import time
 import wave
 from collections import deque
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,7 +34,7 @@ import annotation_retention
 import annotation_storage
 import meeting_exports
 import meeting_output
-from session_store import SHUTDOWN_INTERRUPTION, MissingSession, SessionStore, open_library
+from session_store import SHUTDOWN_INTERRUPTION, MissingSession, SessionStore, open_library, transcript_from_chunks
 from annotation_assets import MAX_TIMELINE_SECONDS, annotation_movie_info, read_staged_annotation, staged_annotation_paths
 from diagnostics import PROCESS_LOG, compact_logs, log_directory, maintain_logs, open_log
 from native_recordings import capture_active, is_meeting_stage, list_drafts, meeting_title_path, normalize_meeting_title, portable_audio_drafts, read_meeting_title, read_wav_header, recording_marker, recording_metadata, recover_wav, recover_tracks, source_tracks
@@ -52,7 +54,7 @@ from saved_meetings import (
     export_name, get_meeting, latest_transcript, markdown_turns, meeting_detail,
     read_portable_live_meeting, render_export, saved_meeting_clipboard,
 )
-from sdk_discovery import SDK_MAX_REQUESTS, SDK_MAX_UPLOAD, SDK_VERSION, publish_sdk, remove_sdk, sdk_proof
+from sdk_discovery import SDK_MAX_REQUESTS, SDK_VERSION, publish_sdk, remove_sdk, sdk_proof
 from sdk_audio_stream import AudioStream, LEASE_SECONDS, MAX_PACKET_BYTES, StreamError
 
 import httpx
@@ -226,7 +228,7 @@ async def ensure_model(state):
 
 
 def diarization_ready(state):
-    return state.diarizer is not None or bool(getattr(state, "diarizer_lazy", False))
+    return getattr(state, "diarizer", None) is not None or bool(getattr(state, "diarizer_lazy", False))
 
 
 def _close_speakers(speakers):
@@ -243,21 +245,25 @@ def _pop_live_speakers(state, key):
 
 
 async def ensure_diarizer(state):
-    if state.diarizer is not None:
+    if getattr(state, "diarizer", None) is not None:
         state.diarizer_last_used = time.monotonic()
         return state.diarizer
     if not getattr(state, "diarizer_lazy", False) or (
-            getattr(state, "model", None) is None and not getattr(state, "model_lazy", False)):
+            getattr(state, "status", None) != "ready"
+            and getattr(state, "model", None) is None
+            and not getattr(state, "model_lazy", False)):
         return None
     lock = getattr(state, "diarizer_lock", None)
     if lock is None:
         lock = state.diarizer_lock = asyncio.Lock()
     async with lock:
-        if state.diarizer is not None:
+        if getattr(state, "diarizer", None) is not None:
             state.diarizer_last_used = time.monotonic()
             return state.diarizer
         if not getattr(state, "diarizer_lazy", False) or (
-                getattr(state, "model", None) is None and not getattr(state, "model_lazy", False)):
+                getattr(state, "status", None) != "ready"
+                and getattr(state, "model", None) is None
+                and not getattr(state, "model_lazy", False)):
             return None
         try:
             rust = rust_speech_client(state)
@@ -352,7 +358,8 @@ async def maybe_unload_idle_diarizer(state):
     if state.diarizer is None or not getattr(state, "diarizer_lazy", False) or getattr(state, "draining", False):
         return
     if (getattr(state, "jobs", None) or getattr(state, "submitting", None) or getattr(state, "live_speakers", None)
-            or getattr(state, "portable_recording", None)):
+            or getattr(state, "portable_recording", None) or getattr(state, "active_diarizer_sessions", 0)
+            or getattr(state, "sdk_pending", 0)):
         return
     inference = getattr(state, "inference", None)
     if inference is not None and (inference.active or inference.waiting_dictation):
@@ -363,7 +370,8 @@ async def maybe_unload_idle_diarizer(state):
     if lock is None or lock.locked():
         return
     async with lock:
-        if state.diarizer is None or getattr(state, "live_speakers", None) or getattr(state, "jobs", None):
+        if (state.diarizer is None or getattr(state, "live_speakers", None) or getattr(state, "jobs", None)
+                or getattr(state, "active_diarizer_sessions", 0) or getattr(state, "sdk_pending", 0)):
             return
         close_diarizer = getattr(state.diarizer, "close", None)
         state.diarizer = None
@@ -378,7 +386,8 @@ async def maybe_unload_idle_model(state):
             or rust_speech_client(state) is None or getattr(state, "draining", False)):
         return
     if (getattr(state, "jobs", None) or getattr(state, "submitting", None) or getattr(state, "live_speakers", None)
-            or getattr(state, "portable_recording", None) or getattr(state, "diarizer", None) is not None):
+            or getattr(state, "portable_recording", None) or getattr(state, "diarizer", None) is not None
+            or getattr(state, "active_diarizer_sessions", 0) or getattr(state, "sdk_pending", 0)):
         return
     inference = getattr(state, "inference", None)
     if inference is not None and (inference.active or inference.waiting_dictation):
@@ -391,7 +400,8 @@ async def maybe_unload_idle_model(state):
     async with lock:
         if (getattr(state, "model", None) is None or getattr(state, "jobs", None)
                 or getattr(state, "submitting", None) or getattr(state, "live_speakers", None)
-                or getattr(state, "portable_recording", None) or getattr(state, "diarizer", None) is not None):
+                or getattr(state, "portable_recording", None) or getattr(state, "diarizer", None) is not None
+                or getattr(state, "active_diarizer_sessions", 0) or getattr(state, "sdk_pending", 0)):
             return
         if inference is not None and (inference.active or inference.waiting_dictation):
             return
@@ -3433,25 +3443,92 @@ def transcription_languages(request: Request, *, require_ready=True) -> tuple[st
     return languages
 
 
-async def run_inference(state, function, *args, dictation=False, **kwargs):
+STALLED_INFERENCE_RECOVERY_SECONDS = 15.0
+_deferred_workers: ContextVar[list[asyncio.Task] | None] = ContextVar("_deferred_workers", default=None)
+
+
+def _stalled_inference_timeout() -> float:
+    raw = os.environ.get("JARO_STALLED_INFERENCE_TIMEOUT")
+    if raw:
+        try:
+            parsed = float(raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return STALLED_INFERENCE_RECOVERY_SECONDS
+
+
+def _track_deferred_cleanup(state, task: asyncio.Task):
+    bucket = getattr(state, "deferred_cleanups", None)
+    if bucket is None:
+        bucket = state.deferred_cleanups = set()
+    bucket.add(task)
+    task.add_done_callback(bucket.discard)
+
+
+def _run_after_workers(state, workers, cleanup):
+    alive = [worker for worker in workers if not worker.done()]
+    if not alive:
+        cleanup()
+        return
+
+    async def wait_and_cleanup():
+        try:
+            await asyncio.gather(*alive, return_exceptions=True)
+        finally:
+            cleanup()
+
+    _track_deferred_cleanup(state, asyncio.create_task(wait_and_cleanup()))
+
+
+async def _run_tracked_thread(function, *args, **kwargs):
+    worker = asyncio.create_task(run_in_threadpool(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(worker)
+    except BaseException:
+        if not worker.done() and (tracked := _deferred_workers.get()) is not None:
+            tracked.append(worker)
+        raise
+
+
+async def run_inference(state, function, *args, dictation=False, exclusive_model=True, **kwargs):
     await state.inference.acquire(dictation=dictation)
     worker = asyncio.create_task(run_in_threadpool(function, *args, **kwargs))
 
     async def release_when_done():
+        stalled = False
         try:
-            with suppress(BaseException):
-                await worker
+            if exclusive_model:
+                with suppress(BaseException):
+                    await worker
+            else:
+                await asyncio.wait_for(asyncio.shield(worker), timeout=_stalled_inference_timeout())
+        except TimeoutError:
+            stalled = True
+            logger.warning(
+                "Cancelled inference worker stalled after %.1fs; recovering scheduler.",
+                _stalled_inference_timeout(),
+            )
+            if getattr(state, "diarizer", None) is not None and getattr(state, "diarizer_lazy", False):
+                state.diarizer = None
+        except BaseException:
+            pass
         finally:
             await state.inference.release()
-            schedule_cache_trim(state)
+            if not stalled:
+                schedule_cache_trim(state)
 
     try:
         result = await asyncio.shield(worker)
     except BaseException:
         if not worker.done():
+            if (tracked := _deferred_workers.get()) is not None:
+                tracked.append(worker)
             # Caller was cancelled while the threadpool worker is still executing:
-            # keep `state.inference.active` held until the worker actually exits so
-            # no subsequent dictation or finalization runs concurrently on the model.
+            # keep `state.inference.active` held until a shared-model worker exits
+            # so two jobs never overlap on `state.model`, while allowing isolated
+            # diarizer workers to recover after the stall timeout.
             release_task = asyncio.create_task(release_when_done())
             if hasattr(state, "jobs"):
                 state.jobs.add(release_task)
@@ -3582,7 +3659,7 @@ async def _decode_pcm_rust(
             words = native_word_spans(text, reply["words"])
         elapsed = time.monotonic_ns() - started if started is not None else None
         if speakers:
-            segments, word_times = await run_in_threadpool(
+            segments, word_times = await _run_tracked_thread(
                 speakers.label, text, words, offset, duration, include_word_times=not live or timed_output,
             )
             state.diarizer_last_used = time.monotonic()
@@ -3594,7 +3671,7 @@ async def _decode_pcm_rust(
             result["inferenceNs"] = elapsed
             result["speechQueueNs"] = queue_ns
         if speakers and not live:
-            result["activity"] = await run_in_threadpool(speakers.intervals, offset, duration)
+            result["activity"] = await _run_tracked_thread(speakers.intervals, offset, duration)
         return result
 
 
@@ -3645,7 +3722,7 @@ async def decode_pcm(state, pcm: bytes, languages, speakers=None, offset=0, live
         if live and speakers:
             speakers.push(pcm, offset)
             state.diarizer_last_used = time.monotonic()
-        if (screen_nonspeech and getattr(state, "sdk_embedded", False)
+        if ((screen_nonspeech or speakers is not None) and getattr(state, "sdk_embedded", False)
                 and not getattr(state, "speech_screen_prepared", False)):
             state.speech_screen_prepared = True
             try:
@@ -3802,14 +3879,103 @@ async def transcribe(request: Request, session: UUID | None = None, offset: int 
         raise HTTPException(500, "Transcription failed. Try the audio again.") from error
 
 
-async def save_upload(request: Request, source: Path, *, maximum=None):
+SDK_MIN_FREE_BYTES = 1024 * 1024 * 1024
+SDK_DISK_CHECK_STEP = 16 * 1024 * 1024
+INSUFFICIENT_STORAGE = {
+    "code": "insufficient-storage",
+    "message": "Not enough free disk space to stage this file. Free up space or extract the audio track first.",
+}
+
+
+def _disk_free(root: Path) -> int:
+    probe = Path(root)
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        return shutil.disk_usage(probe).free
+    except OSError:
+        return 0
+
+
+class _UploadBudget:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.active = 0
+        self.initial_free = None
+        self.claimed = 0
+        self.unwritten = 0
+
+    def available(self, root: Path) -> int:
+        free = _disk_free(root)
+        if self.active and self.initial_free is not None:
+            effective = min(free - self.unwritten, self.initial_free - self.claimed)
+        else:
+            effective = free - self.unwritten
+        return max(0, effective - SDK_MIN_FREE_BYTES)
+
+    def begin(self, root: Path, declared: int = 0):
+        if declared > self.available(root):
+            raise HTTPException(507, INSUFFICIENT_STORAGE)
+        if self.active == 0:
+            self.initial_free = _disk_free(root)
+        self.active += 1
+        self.claimed += declared
+        self.unwritten += declared
+
+    def release(self, claimed: int, unwritten: int):
+        self.claimed = max(0, self.claimed - claimed)
+        self.unwritten = max(0, self.unwritten - unwritten)
+        self.active = max(0, self.active - 1)
+        if self.active == 0:
+            self.initial_free = None
+            self.claimed = 0
+            self.unwritten = 0
+
+
+def _upload_budget(state) -> _UploadBudget:
+    budget = getattr(state, "sdk_upload_budget_tracker", None)
+    if budget is None:
+        budget = state.sdk_upload_budget_tracker = _UploadBudget()
+    return budget
+
+
+def sdk_upload_budget(root: Path, state=None) -> int:
+    if state is not None:
+        return _upload_budget(state).available(root)
+    return max(0, _disk_free(root) - SDK_MIN_FREE_BYTES)
+
+
+async def save_upload(request: Request, source: Path, *, maximum=None, budget: _UploadBudget | None = None,
+                      reservation: list[int] | None = None):
     size = 0
+    checked_at = 0
     with source.open("wb") as output:
         async for packet in request.stream():
-            size += len(packet)
+            n = len(packet)
+            size += n
             if maximum is not None and size > maximum:
                 raise HTTPException(413, {"code": "audio-too-large", "message": "The audio exceeds the SDK upload limit."})
-            await asyncio.to_thread(output.write, packet)
+            if budget is not None and reservation is not None:
+                async with budget.lock:
+                    extra = max(0, n - reservation[1])
+                    if extra:
+                        if extra > budget.available(source.parent):
+                            raise HTTPException(507, INSUFFICIENT_STORAGE)
+                        budget.claimed += extra
+                        budget.unwritten += extra
+                        reservation[0] += extra
+                        reservation[1] += extra
+                    elif size - checked_at >= SDK_DISK_CHECK_STEP:
+                        checked_at = size
+                        if _disk_free(source.parent) - budget.unwritten < SDK_MIN_FREE_BYTES:
+                            raise HTTPException(507, INSUFFICIENT_STORAGE)
+                await asyncio.to_thread(output.write, packet)
+                async with budget.lock:
+                    used = min(n, reservation[1])
+                    reservation[1] -= used
+                    budget.unwritten = max(0, budget.unwritten - used)
+            else:
+                await asyncio.to_thread(output.write, packet)
 
 
 @app.post("/api/playback")
@@ -5959,13 +6125,104 @@ async def meeting_recognition_audio(state, pcm, microphone, voice):
     return fallback, None
 
 
+async def _await_with_disconnect(coro, disconnected):
+    if disconnected is None:
+        return await coro
+    task = asyncio.create_task(coro)
+
+    async def watch():
+        while not task.done():
+            if await disconnected():
+                return
+            await asyncio.sleep(0.05)
+
+    watcher = asyncio.create_task(watch())
+    try:
+        done, _ = await asyncio.wait({task, watcher}, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            return task.result()
+        task.cancel()
+        with suppress(asyncio.CancelledError, Exception):
+            await task
+        raise ClientDisconnect()
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            with suppress(BaseException):
+                await task
+        raise
+    finally:
+        if not watcher.done():
+            watcher.cancel()
+            with suppress(asyncio.CancelledError):
+                await watcher
+
+
+async def _transcribe_audio_blocks(
+    state, source, languages, *, speakers, pause_aware, limit_seconds, on_block,
+    resume_at=0, prepare_block=None, disconnected=None, fast_wav=False,
+    deferred_workers=None, close_speakers=True,
+):
+    pending = deque()
+    samples = 0
+    tracked = deferred_workers if deferred_workers is not None else []
+    token = _deferred_workers.set(tracked)
+    try:
+        async with aclosing(audio_blocks(source, multilingual=len(languages) > 1,
+                                         pause_aware=pause_aware, fast_wav=fast_wav)) as blocks:
+            async for pcm in blocks:
+                if disconnected is not None and await disconnected():
+                    raise ClientDisconnect()
+                offset = samples
+                samples += len(pcm) // 4
+                if samples > limit_seconds * SAMPLE_RATE:
+                    raise ValueError(DURATION_ERROR)
+                if offset < resume_at < samples:
+                    raise ValueError("The recorded audio does not match its saved transcript checkpoint.")
+                fallback = None
+                if prepare_block is not None:
+                    pcm, fallback = await prepare_block(pcm, offset, samples)
+                if speakers:
+                    await _await_with_disconnect(
+                        run_inference(state, speakers.push, pcm, exclusive_model=False), disconnected,
+                    )
+                if samples <= resume_at:
+                    # A local diarizer still sees the prefix to reconstruct its speaker identities.
+                    continue
+                if speakers:
+                    pending.append((pcm, offset, fallback))
+                    while pending and speakers.covers(pending[0][1] + len(pending[0][0]) // 4):
+                        if disconnected is not None and await disconnected():
+                            raise ClientDisconnect()
+                        await _await_with_disconnect(on_block(*pending.popleft()), disconnected)
+                else:
+                    await _await_with_disconnect(on_block(pcm, offset, fallback), disconnected)
+        if not samples:
+            raise ValueError(FILE_ERROR)
+        if samples < resume_at:
+            raise ValueError("The recorded audio ends before its saved transcript checkpoint.")
+        if speakers and pending:
+            if disconnected is not None and await disconnected():
+                raise ClientDisconnect()
+            await _await_with_disconnect(
+                run_inference(state, speakers.push, b"", final=True, exclusive_model=False), disconnected,
+            )
+            for block in pending:
+                if disconnected is not None and await disconnected():
+                    raise ClientDisconnect()
+                await _await_with_disconnect(on_block(*block), disconnected)
+        return samples
+    finally:
+        _deferred_workers.reset(token)
+        if close_speakers:
+            _run_after_workers(state, tracked, lambda: _close_speakers(speakers))
+
+
 async def process_mixed_audio(state, key, source, options, duration, *, checkpoint, progress_only, emit, vocabulary):
     languages = options["languageHints"]
     meeting = options.get("meeting", options.get("sourceSpeakerTurns", False))
     diarizer = await ensure_diarizer(state) if options["diarization"] else None
     speakers = await run_in_threadpool(diarizer.session) if options["diarization"] and diarizer else None
-    pending = deque()
-    samples = 0
     conversion = MEETING_RATE // SAMPLE_RATE
     resume_at = checkpoint // conversion
     voice = (options.get("meetingVoiceInput") or {}) if meeting else {}
@@ -6004,65 +6261,42 @@ async def process_mixed_audio(state, key, source, options, duration, *, checkpoi
     if checkpoint % conversion:
         _close_speakers(speakers)
         raise ValueError("The saved mixed-audio checkpoint is invalid.")
-    try:
-        emit(seconds=resume_at / SAMPLE_RATE, duration=duration)
-        limit = MAX_AUDIO_SECONDS + int(options["recording"])
-        # Checkpoints from earlier mixed meetings refer to the original fixed-window
-        # decoder (including its multilingual pause split).
-        pause_aware = not meeting or options.get("audioChunking") == PAUSE_AWARE_CHUNKING
-        async with AsyncExitStack() as streams:
-            blocks = await streams.enter_async_context(
-                aclosing(audio_blocks(source, multilingual=len(languages) > 1, pause_aware=pause_aware))
-            )
-            microphone_stream = None
-            if (voice.get("noiseCleanup") is True or voice.get("boostMicrophone") is True) and mic_path.is_file():
-                with suppress(OSError):
-                    microphone_stream = (await streams.enter_async_context(open_audio_pcm(mic_path))).stdout
-            async for pcm in blocks:
-                offset = samples
-                samples += len(pcm) // 4
-                if samples > limit * SAMPLE_RATE:
-                    raise ValueError(DURATION_ERROR)
-                if offset < resume_at < samples:
-                    raise ValueError("The recorded audio does not match its saved transcript checkpoint.")
-                fallback = None
-                echo_mic = None
-                if echo_rate and (speakers or samples > resume_at):
-                    pcm, echo_mic = await run_in_threadpool(
-                        reduce_mixed_echo, pcm, retained_tracks,
-                        offset * echo_rate // SAMPLE_RATE, echo_rate,
-                    )
-                if microphone_stream is not None:
-                    try:
-                        microphone = await microphone_stream.readexactly(len(pcm))
-                    except asyncio.IncompleteReadError:
-                        # Keep transcribing the saved mix if the optional mic track ends early.
-                        microphone_stream = None
-                    else:
-                        if speakers or samples > resume_at:
-                            pcm, fallback = await meeting_recognition_audio(state, pcm, echo_mic or microphone, voice)
-                if speakers:
-                    await run_inference(state, speakers.push, pcm)
-                if samples <= resume_at:
-                    # A local diarizer still sees the prefix to reconstruct its speaker identities.
-                    continue
-                if speakers:
-                    pending.append((pcm, offset, fallback))
-                    while pending and speakers.covers(pending[0][1] + len(pending[0][0]) // 4):
-                        await transcript(*pending.popleft())
+    emit(seconds=resume_at / SAMPLE_RATE, duration=duration)
+    limit = MAX_AUDIO_SECONDS + int(options["recording"])
+    # Checkpoints from earlier mixed meetings refer to the original fixed-window
+    # decoder (including its multilingual pause split).
+    pause_aware = not meeting or options.get("audioChunking") == PAUSE_AWARE_CHUNKING
+    async with AsyncExitStack() as streams:
+        microphone_stream = None
+        if (voice.get("noiseCleanup") is True or voice.get("boostMicrophone") is True) and mic_path.is_file():
+            with suppress(OSError):
+                microphone_stream = (await streams.enter_async_context(open_audio_pcm(mic_path))).stdout
+
+        async def prepare_block(pcm, offset, samples):
+            nonlocal microphone_stream
+            fallback = None
+            echo_mic = None
+            if echo_rate and (speakers or samples > resume_at):
+                pcm, echo_mic = await run_in_threadpool(
+                    reduce_mixed_echo, pcm, retained_tracks,
+                    offset * echo_rate // SAMPLE_RATE, echo_rate,
+                )
+            if microphone_stream is not None:
+                try:
+                    microphone = await microphone_stream.readexactly(len(pcm))
+                except asyncio.IncompleteReadError:
+                    # Keep transcribing the saved mix if the optional mic track ends early.
+                    microphone_stream = None
                 else:
-                    await transcript(pcm, offset, fallback)
-        if not samples:
-            raise ValueError(FILE_ERROR)
-        if samples < resume_at:
-            raise ValueError("The recorded audio ends before its saved transcript checkpoint.")
-        if speakers and pending:
-            await run_inference(state, speakers.push, b"", final=True)
-            for block in pending:
-                await transcript(*block)
-        return samples
-    finally:
-        _close_speakers(speakers)
+                    if speakers or samples > resume_at:
+                        pcm, fallback = await meeting_recognition_audio(state, pcm, echo_mic or microphone, voice)
+            return pcm, fallback
+
+        return await _transcribe_audio_blocks(
+            state, source, languages, speakers=speakers, pause_aware=pause_aware,
+            limit_seconds=limit, on_block=transcript, resume_at=resume_at,
+            prepare_block=prepare_block if (echo_rate or microphone_stream is not None) else None,
+        )
 
 
 def check_native(request):
@@ -6836,9 +7070,12 @@ async def sdk_capabilities(request: Request):
         available = await sdk_desktop_request(request.app.state, "sdk-available", timeout=.5)
     except HTTPException:
         available = False
+    state = request.app.state
+    root = (state.sdk_upload_root if getattr(state, "sdk_embedded", False)
+            else getattr(getattr(state, "library", None), "root", None) or library_path())
     return {"apiVersion": SDK_VERSION, "transcription": True, "serviceCapture": available is True,
-            "streams": not getattr(request.app.state, "sdk_embedded", False),
-            "maxUploadBytes": SDK_MAX_UPLOAD, "maxAudioSeconds": MAX_AUDIO_SECONDS}
+            "streams": not getattr(state, "sdk_embedded", False),
+            "maxUploadBytes": sdk_upload_budget(root, state), "maxAudioSeconds": MAX_AUDIO_SECONDS}
 
 
 @sdk_router.get("/models")
@@ -7022,8 +7259,89 @@ async def sdk_control_stream(request: Request, key: UUID, action: str, after: in
     return {}
 
 
+DIARIZATION_UNAVAILABLE = {
+    "code": "diarization-unavailable",
+    "message": "Speaker labeling models are not installed. Run `jardctl model install --all` or open Jaro to set them up.",
+}
+
+
+async def transcribe_diarized(state, source, languages, *, speech_model=None, screen_recording=False, disconnected=None):
+    state.active_diarizer_sessions = getattr(state, "active_diarizer_sessions", 0) + 1
+    speakers = None
+    chunks, models = [], set()
+    deferred_workers = []
+    cleaned_up = False
+
+    def finish_speakers():
+        nonlocal cleaned_up
+        if cleaned_up:
+            return
+        cleaned_up = True
+        _close_speakers(speakers)
+        state.diarizer_last_used = time.monotonic()
+        state.active_diarizer_sessions = max(0, getattr(state, "active_diarizer_sessions", 1) - 1)
+
+    try:
+        diarizer = await ensure_diarizer(state)
+        if diarizer is None:
+            raise HTTPException(503, DIARIZATION_UNAVAILABLE)
+        if screen_recording and not await run_in_threadpool(dictation_has_signal, source):
+            with wave.open(str(source), "rb") as wave_file:
+                seconds = wave_file.getnframes() / wave_file.getframerate()
+            if seconds > MAX_AUDIO_SECONDS:
+                raise ValueError(DURATION_ERROR)
+            response = {
+                "transcript": "",
+                "segments": [],
+                "durationMs": round(seconds * 1000),
+                "diarization": True,
+            }
+            if speech_model is not None:
+                response["models"] = []
+            return response
+        speakers = await run_in_threadpool(diarizer.session)
+        vocabulary = await speech_vocabulary(state)
+        audio_priority = nullcontext() if getattr(state, "sdk_embedded", False) else state.insights.model.audio_priority()
+
+        async def on_block(pcm, offset, _fallback):
+            result = await decode_pcm(state, pcm, languages, speakers, offset,
+                                      vocabulary=vocabulary, screen_nonspeech=screen_recording,
+                                      speech_model=speech_model)
+            if speech_model is not None and result["text"].strip():
+                models.add(result["model"])
+            chunks.append(result)
+
+        async with audio_priority:
+            samples = await _transcribe_audio_blocks(
+                state, source, languages, speakers=speakers, pause_aware=True,
+                limit_seconds=MAX_AUDIO_SECONDS, on_block=on_block,
+                disconnected=disconnected, fast_wav=True,
+                deferred_workers=deferred_workers, close_speakers=False,
+            )
+    except (HTTPException, ClientDisconnect):
+        raise
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+    except Exception as error:
+        logger.exception("Diarized transcription failed.")
+        raise HTTPException(500, "Could not transcribe audio. Try again.") from error
+    finally:
+        _run_after_workers(state, deferred_workers, finish_speakers)
+    merged = transcript_from_chunks(chunks, samples / SAMPLE_RATE, True)
+    response = {
+        "transcript": merged["text"],
+        "segments": merged["segments"],
+        "durationMs": round(samples * 1000 / SAMPLE_RATE),
+        "diarization": True,
+    }
+    if speech_model is not None:
+        response["models"] = sorted(models)
+    return response
+
+
 @sdk_router.post("/transcriptions")
-async def sdk_transcribe(request: Request, speech_screen: bool = False, model: SpeechModel | None = None):
+async def sdk_transcribe(request: Request, speech_screen: bool = False, model: SpeechModel | None = None,
+                         diarize: bool = False):
     sdk_record(request)
     state = request.app.state
     if state.draining:
@@ -7032,15 +7350,26 @@ async def sdk_transcribe(request: Request, speech_screen: bool = False, model: S
         raise HTTPException(429, {"code": "queue-full", "message": "Jard is busy with other SDK requests."})
     if request.headers.get("content-type") not in ("application/octet-stream", "audio/wav"):
         raise HTTPException(415, "Expected audio bytes.")
-    if request.headers.get("content-length", "").isdigit() and int(request.headers["content-length"]) > SDK_MAX_UPLOAD:
-        raise HTTPException(413, {"code": "audio-too-large", "message": "The audio exceeds the SDK upload limit."})
     languages = transcription_languages(request)
-    state.sdk_pending += 1
+    if diarize and not diarization_ready(state):
+        raise HTTPException(503, DIARIZATION_UNAVAILABLE)
+    root = state.sdk_upload_root if getattr(state, "sdk_embedded", False) else state.library.root
+    declared = int(request.headers["content-length"]) if request.headers.get("content-length", "").isdigit() else 0
+    budget = _upload_budget(state)
+    async with budget.lock:
+        if state.sdk_pending >= SDK_MAX_REQUESTS:
+            raise HTTPException(429, {"code": "queue-full", "message": "Jard is busy with other SDK requests."})
+        budget.begin(root, declared)
+        state.sdk_pending += 1
+    reservation = [declared, declared]
     try:
-        root = state.sdk_upload_root if getattr(state, "sdk_embedded", False) else state.library.root
         with tempfile.TemporaryDirectory(prefix=".upload-", dir=root) as folder:
             source = Path(folder) / "dictation"
-            await save_upload(request, source, maximum=SDK_MAX_UPLOAD)
+            await save_upload(request, source, budget=budget, reservation=reservation)
+            if diarize:
+                return await transcribe_diarized(state, source, languages, speech_model=model,
+                                                 screen_recording=speech_screen,
+                                                 disconnected=request.is_disconnected)
             result = await dictate_audio(request, source, languages, sdk=True, screen_recording=speech_screen, speech_model=model)
             response = {"transcript": result["text"], "durationMs": result["durationMs"]}
             if model is not None:
@@ -7049,6 +7378,8 @@ async def sdk_transcribe(request: Request, speech_screen: bool = False, model: S
     except ClientDisconnect as error:
         raise HTTPException(499, "The SDK client disconnected.") from error
     finally:
+        async with budget.lock:
+            budget.release(reservation[0], reservation[1])
         state.sdk_pending -= 1
 
 

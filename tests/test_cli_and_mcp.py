@@ -591,3 +591,122 @@ class CliAndMcpTests(unittest.TestCase):
         with patch("portable_login.installed_launcher", return_value=None):
             fallback = server.portable_agent_setup(request)
         self.assertEqual(json.loads(fallback.body), {"cli": "jardctl"})
+
+    def test_mcp_transcribe_file_toggles_diarization_and_validates_args(self):
+        store = SessionStore(self.library_root, read_only=True)
+        calls = []
+
+        def fake_transcriber(target, **options):
+            calls.append((target, options))
+            if options["diarize"]:
+                return {
+                    "text": "Hi. Hello.",
+                    "requestedModel": "Reson8/Rumble-2-Flash",
+                    "model": "Reson8/Rumble-2-Flash",
+                    "models": ["Reson8/Rumble-2-Flash"],
+                    "diarization": True,
+                    "turns": [
+                        {"speaker": "Speaker A", "start": 0.0, "end": 1.0, "text": "Hi."},
+                        {"speaker": "Speaker B", "start": 1.2, "end": 2.0, "text": "Hello."},
+                    ],
+                }
+            return {
+                "text": "Hi. Hello.",
+                "requestedModel": "Reson8/Rumble-2-Flash",
+                "model": "Reson8/Rumble-2-Flash",
+                "models": ["Reson8/Rumble-2-Flash"],
+            }
+
+        on = meeting_mcp.reply(
+            store,
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "transcribe_file", "arguments": {"path": "/tmp/a.wav", "diarize": True, "languages": ["en"], "model": "cohere-nano"}}},
+            transcriber=fake_transcriber,
+        )
+        off = meeting_mcp.reply(
+            store,
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+             "params": {"name": "transcribe_file", "arguments": {"path": "/tmp/b.wav", "diarize": False}}},
+            transcriber=fake_transcriber,
+        )
+        bad_diarize = meeting_mcp.reply(
+            store,
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+             "params": {"name": "transcribe_file", "arguments": {"path": "/tmp/a.wav", "diarize": "yes"}}},
+            transcriber=fake_transcriber,
+        )
+        bad_langs = meeting_mcp.reply(
+            store,
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+             "params": {"name": "transcribe_file", "arguments": {"path": "/tmp/a.wav", "languages": [123]}}},
+            transcriber=fake_transcriber,
+        )
+        empty_path = meeting_mcp.reply(
+            store,
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+             "params": {"name": "transcribe_file", "arguments": {"path": "   "}}},
+            transcriber=fake_transcriber,
+        )
+
+        self.assertEqual(calls, [
+            ("/tmp/a.wav", {"languages": ["en"], "model": "cohere-nano", "diarize": True}),
+            ("/tmp/b.wav", {"languages": (), "model": None, "diarize": False}),
+        ])
+        self.assertTrue(json.loads(on["result"]["content"][0]["text"])["diarization"])
+        self.assertNotIn("diarization", json.loads(off["result"]["content"][0]["text"]))
+        self.assertTrue(bad_diarize["result"]["isError"])
+        self.assertTrue(bad_langs["result"]["isError"])
+        self.assertTrue(empty_path["result"]["isError"])
+
+    def test_python_mcp_stays_responsive_during_transcribe_and_cancels(self):
+        import threading
+
+        store = SessionStore(self.library_root, read_only=True)
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        def slow_transcriber(_target, *, cancel=None, **_opts):
+            started.set()
+            assert cancel is not None
+            if cancel.wait(5.0):
+                cancelled.set()
+                raise RuntimeError("Transcription cancelled.")
+            return {"text": "late"}
+
+        read_fd, write_fd = os.pipe()
+        out_r, out_w = os.pipe()
+        stdin_stream = os.fdopen(read_fd, "r", encoding="utf-8", buffering=1)
+        stdout_stream = os.fdopen(out_w, "w", encoding="utf-8", buffering=1)
+
+        def run_server():
+            with patch.object(meeting_mcp.sys, "stdin", stdin_stream), patch.object(meeting_mcp.sys, "stdout", stdout_stream):
+                meeting_mcp.serve(store, transcriber=slow_transcriber)
+            stdout_stream.close()
+            stdin_stream.close()
+
+        server_thread = threading.Thread(target=run_server, daemon=True)
+        server_thread.start()
+        try:
+            with os.fdopen(write_fd, "w", encoding="utf-8", buffering=1) as client_in, \
+                    os.fdopen(out_r, "r", encoding="utf-8", buffering=1) as client_out:
+                client_in.write(json.dumps({
+                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                    "params": {"name": "transcribe_file", "arguments": {"path": "/tmp/slow.wav", "diarize": True}},
+                }) + "\n")
+                self.assertTrue(started.wait(3.0))
+                # Ping must succeed immediately while transcribe_file is in flight.
+                client_in.write(json.dumps({"jsonrpc": "2.0", "id": 11, "method": "ping"}) + "\n")
+                ping_reply = json.loads(client_out.readline())
+                self.assertEqual(ping_reply["id"], 11)
+                self.assertEqual(ping_reply["result"], {})
+                # Cancel the slow transcription; no response should be emitted for id 10.
+                client_in.write(json.dumps({
+                    "jsonrpc": "2.0", "method": "notifications/cancelled",
+                    "params": {"requestId": 10},
+                }) + "\n")
+                self.assertTrue(cancelled.wait(3.0))
+            remaining = ""
+        finally:
+            server_thread.join(timeout=5.0)
+        self.assertFalse(server_thread.is_alive())
+        self.assertEqual(remaining, "")

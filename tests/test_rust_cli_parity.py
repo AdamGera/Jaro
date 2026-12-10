@@ -462,7 +462,7 @@ class RustCliParityTests(unittest.TestCase):
                     self.assertEqual(row["result"]["resultType"], "complete")
                     self.assertEqual(row["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "jaro")
                 self.assertEqual(catalog["result"]["tools"], legacy_catalog["result"]["tools"])
-                self.assertEqual(len(catalog["result"]["tools"]), 9)
+                self.assertEqual(len(catalog["result"]["tools"]), 10)
                 self.assertEqual(json.loads(call["result"]["content"][0]["text"])["sessions"][0]["id"], session_id)
                 self.assertEqual(resources["result"]["resources"], [])
                 self.assertEqual(templates["result"]["cacheScope"], "public")
@@ -610,6 +610,96 @@ class RustCliParityTests(unittest.TestCase):
             )
             self.assertEqual(fb.returncode, 0, fb.stderr)
             self.assertEqual(json.loads(fb.stdout), ["control", "model", "status", "--json"])
+
+            # 3. MCP transcribe_file delegates to helper.py with explicit --diarize / --no-diarize and `--`
+            mcp_req = "\n".join([
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                    "name": "transcribe_file",
+                    "arguments": {"path": "-weird.wav", "diarize": True, "languages": ["en"], "model": "cohere-nano"},
+                }}),
+                json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                    "name": "transcribe_file",
+                    "arguments": {"path": "plain.wav", "diarize": False},
+                }}),
+                json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+                    "name": "transcribe_file",
+                    "arguments": {"path": "plain.wav", "diarize": "yes"},
+                }}),
+            ]) + "\n"
+            mcp_proc = subprocess.run(
+                [str(bundled_cli), "mcp"],
+                input=mcp_req,
+                cwd=base,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(mcp_proc.returncode, 0, mcp_proc.stderr)
+            by_id = {item["id"]: item for item in (json.loads(line) for line in mcp_proc.stdout.splitlines())}
+            r1, r2, r3 = by_id[1], by_id[2], by_id[3]
+            self.assertEqual(
+                json.loads(r1["result"]["content"][0]["text"]),
+                ["control", "--json", "transcribe", "--diarize", "--language", "en", "--model", "cohere-nano", "--", "-weird.wav"],
+            )
+            self.assertEqual(
+                json.loads(r2["result"]["content"][0]["text"]),
+                ["control", "--json", "transcribe", "--no-diarize", "--", "plain.wav"],
+            )
+            self.assertTrue(r3["result"]["isError"])
+
+            # 4. Rust MCP stays responsive to ping while transcribe_file stalls, supports cancellation and bounded timeout.
+            (helper_dir / "helper.py").write_text(
+                "import json, sys, time\n"
+                "if '--sleep' in sys.argv or any(a.endswith('sleep.wav') for a in sys.argv):\n"
+                "    time.sleep(30)\n"
+                "print(json.dumps(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            timeout_env = {**env, "JARO_MCP_TRANSCRIBE_TIMEOUT_SECS": "0.4"}
+            proc = subprocess.Popen(
+                [str(bundled_cli), "mcp"],
+                cwd=base,
+                env=timeout_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+            )
+            try:
+                # Start a stalled transcription, verify ping replies immediately, then cancel it.
+                proc.stdin.write(json.dumps({
+                    "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+                    "params": {"name": "transcribe_file", "arguments": {"path": "sleep.wav", "diarize": True}},
+                }) + "\n")
+                proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 102, "method": "ping"}) + "\n")
+                proc.stdin.flush()
+                ping_resp = json.loads(proc.stdout.readline())
+                self.assertEqual(ping_resp["id"], 102)
+                self.assertEqual(ping_resp["result"], {})
+
+                proc.stdin.write(json.dumps({
+                    "jsonrpc": "2.0", "method": "notifications/cancelled",
+                    "params": {"requestId": 101},
+                }) + "\n")
+                # Start a second stalled transcription and let bounded timeout fire.
+                proc.stdin.write(json.dumps({
+                    "jsonrpc": "2.0", "id": 103, "method": "tools/call",
+                    "params": {"name": "transcribe_file", "arguments": {"path": "sleep.wav", "diarize": True}},
+                }) + "\n")
+                proc.stdin.close()
+                lines = [json.loads(line) for line in proc.stdout.read().splitlines() if line.strip()]
+                proc.wait(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            self.assertEqual(proc.returncode, 0)
+            # Request 101 was cancelled (no response), request 103 timed out cleanly.
+            self.assertEqual([item["id"] for item in lines], [103])
+            self.assertTrue(lines[0]["result"]["isError"])
+            self.assertIn("timed out", lines[0]["result"]["content"][0]["text"])
 
 
 if __name__ == "__main__":
