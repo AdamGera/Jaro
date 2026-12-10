@@ -6,9 +6,9 @@
 
 # Jaro — By Jard
 
-Jaro is a local audio app for macOS and Linux. Dictate into the app you’re already using, record meetings, or transcribe an audio file. Transcription runs on your computer.
+Jaro is a local audio app for macOS, Linux, and Windows (beta). Dictate into the app you’re already using, record meetings, or transcribe an audio file. Transcription runs on your computer.
 
-**[Download for Mac](https://github.com/AdamGera/Jaro/releases/latest/download/Jaro-arm64.dmg)** · **[Download for Linux](https://github.com/AdamGera/Jaro/releases)**
+**[Download for Mac](https://github.com/AdamGera/Jaro/releases/latest/download/Jaro-arm64.dmg)** · **[Download for Linux](https://github.com/AdamGera/Jaro/releases)** · **[Windows beta setup guide](desktop/portable/windows/README.md)**
 
 ## Meetings
 
@@ -47,6 +47,10 @@ To use the same session library in your browser, choose **File → Open in Brows
 ### Linux x64
 
 On Debian 13 or Ubuntu 24.04 LTS, download the matching `.deb` from [GitHub Releases](https://github.com/AdamGera/Jaro/releases). Install it with `sudo apt install ./filename.deb`, open Jaro, and choose **Download models**. Debian 13 also has a per-user install with **Restart to Update**. See the [Linux setup guide](desktop/portable/linux/README.md) for the installer, desktop shortcuts, and audio permissions.
+
+### Windows 11 x64 (Beta)
+
+The Windows 11 x64 beta is in installer validation. Jaro installs per-user and uses Microsoft Edge WebView2 and the Microsoft Visual C++ x64 Redistributable. See the [Windows setup guide](desktop/portable/windows/README.md) for build instructions, system requirements, permissions, and shortcuts.
 
 ## Mobile previews
 

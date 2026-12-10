@@ -426,6 +426,90 @@ class RustCliParityTests(unittest.TestCase):
                 else:
                     self.assertEqual(r, p, f"MCP mismatch at resp #{idx} (id={p.get('id')})")
 
+    def test_current_mcp_discovery_tools_and_resources_preserve_legacy_requests(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "lib"
+            _, session_id, annotation_id = seed_library(root)
+            env = self._env(base / "home", root, base / "logs")
+            version = "2026-07-28"
+            meta = {"io.modelcontextprotocol/protocolVersion": version,
+                    "io.modelcontextprotocol/clientCapabilities": {}}
+            messages = [
+                ("server/discover", {"_meta": meta}),
+                ("tools/list", {"_meta": meta}),
+                ("tools/call", {"_meta": meta, "name": "list_sessions", "arguments": {"kind": "session"}}),
+                ("resources/list", {"_meta": meta}),
+                ("resources/templates/list", {"_meta": meta}),
+                ("resources/read", {"_meta": meta, "uri": f"jard-session://{session_id}"}),
+                ("resources/read", {"_meta": meta, "uri": f"jard-annotation://{annotation_id}/contact-sheet"}),
+                ("server/discover", {"_meta": {**meta, "io.modelcontextprotocol/protocolVersion": "2099-01-01"}}),
+                ("tools/list", {"_meta": {"io.modelcontextprotocol/protocolVersion": version}}),
+                ("initialize", {"protocolVersion": "2025-11-25"}),
+                ("tools/list", {}),
+            ]
+            requests = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"
+                               for i, (method, params) in enumerate(messages))
+            discoveries = []
+            for output in self.run_both(["mcp"], env, stdin_text=requests):
+                self.assertEqual(output.returncode, 0, output.stderr)
+                rows = [json.loads(line) for line in output.stdout.splitlines()]
+                discovery, catalog, call, resources, templates, read, image, unsupported, invalid, legacy, legacy_catalog = rows
+                discoveries.append(discovery)
+                self.assertEqual(discovery["result"]["supportedVersions"], [version])
+                self.assertEqual(discovery["result"]["capabilities"], {"tools": {}, "resources": {}})
+                for row in rows[:7]:
+                    self.assertEqual(row["result"]["resultType"], "complete")
+                    self.assertEqual(row["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "jaro")
+                self.assertEqual(catalog["result"]["tools"], legacy_catalog["result"]["tools"])
+                self.assertEqual(len(catalog["result"]["tools"]), 9)
+                self.assertEqual(json.loads(call["result"]["content"][0]["text"])["sessions"][0]["id"], session_id)
+                self.assertEqual(resources["result"]["resources"], [])
+                self.assertEqual(templates["result"]["cacheScope"], "public")
+                self.assertEqual(read["result"]["cacheScope"], "private")
+                self.assertEqual(read["result"]["ttlMs"], 0)
+                self.assertEqual(image["result"]["contents"][0]["mimeType"], "image/png")
+                self.assertEqual(unsupported["error"]["code"], -32022)
+                self.assertEqual(unsupported["error"]["data"]["supported"], [version])
+                self.assertEqual(invalid["error"]["code"], -32602)
+                self.assertEqual(legacy["result"]["protocolVersion"], "2025-11-25")
+                self.assertNotIn("resultType", legacy_catalog["result"])
+            self.assertEqual(*discoveries)
+
+    def test_mcp_resumes_inside_an_oversized_unicode_turn(self):
+        from session_store import SessionStore
+
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "lib"
+            store = SessionStore(root)
+            source = base / "long.wav"
+            source.write_bytes(b"RIFF" + b"\x00" * 40)
+            session_id, _ = store.create(source, "Long-form recording", "audio/wav",
+                                         {"recording": True, "diarization": False}, 3800)
+            text = "音é🙂" * 833 + "!"
+            store.append(session_id, {"text": text, "language": "English", "segments": [], "words": [], "activity": []}, 3800)
+            store.finish(session_id)
+            env = self._env(base / "home", root, base / "logs")
+
+            def page(max_chars, **params):
+                arguments = {"session_id": session_id, "max_chars": max_chars, **params}
+                request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                           "params": {"name": "get_transcript", "arguments": arguments}}
+                results = []
+                for output in self.run_both(["mcp"], env, stdin_text=json.dumps(request) + "\n"):
+                    self.assertEqual(output.returncode, 0, output.stderr)
+                    results.append(json.loads(json.loads(output.stdout)["result"]["content"][0]["text"]))
+                self.assertEqual(*results)
+                return results[0]
+
+            first = page(1000, cursor=0)
+            self.assertEqual(first["next_cursor"], "0:1000")
+            last = page(1700, cursor=first["next_cursor"])
+            self.assertIsNone(last["next_cursor"])
+            self.assertEqual(first["turns"][0]["text"], text[:1000])
+            self.assertEqual(last["turns"][0]["text"], text[1000:])
+
     def test_python_fallback_works_for_unhandled_commands_and_override(self):
         with TemporaryDirectory() as tmp:
             base = Path(tmp)

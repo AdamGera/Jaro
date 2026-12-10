@@ -15,13 +15,14 @@ PORTABLE_COLUMNS = {
     "dictation.audioWhileDictating": "otherAudio",
     "dictation.lowerAudioPercent": "otherAudioPercent",
     "dictation.noiseCleanup": "noiseCleanup",
+    "dictation.speechCleanup": "speechCleanup",
     "dictation.boostMicrophone": "boostMicrophone",
     "dictation.retention": "retention",
     "dictation.terminalPaste": "terminal",
     "dictation.inputDevice": "microphone",
 }
-PORTABLE_BOOLEANS = frozenset({"dictation.sound", "dictation.noiseCleanup", "dictation.boostMicrophone",
-                               "dictation.terminalPaste"})
+PORTABLE_BOOLEANS = frozenset({"dictation.sound", "dictation.noiseCleanup", "dictation.speechCleanup",
+                               "dictation.boostMicrophone", "dictation.terminalPaste"})
 
 
 def validate_changes(changes):

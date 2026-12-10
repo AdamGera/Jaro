@@ -90,9 +90,10 @@ class PortableDictationHistoryTests(unittest.TestCase):
         old_schema = old_schema.replace(",\n    soundVolume INTEGER NOT NULL DEFAULT 70 CHECK (soundVolume BETWEEN 0 AND 100)", "")
         old_schema = old_schema.replace(",\n    otherAudio TEXT NOT NULL DEFAULT 'none'", "")
         old_schema = old_schema.replace(",\n    otherAudioPercent INTEGER NOT NULL DEFAULT 20 CHECK (otherAudioPercent BETWEEN 0 AND 100)", "")
-        for column in ("shortcutEnabled", "portalShortcutEnabled", "noiseCleanup", "boostMicrophone", "virtualPasteEnabled",
+        for column in ("shortcutEnabled", "portalShortcutEnabled", "noiseCleanup", "speechCleanup", "boostMicrophone", "virtualPasteEnabled",
                        "x11AnnotationEnabled", "windowsAnnotationEnabled", "portalRawShortcut"):
             old_schema = old_schema.replace(f",\n    {column} INTEGER NOT NULL DEFAULT 0 CHECK ({column} IN (0,1))", "")
+        old_schema = old_schema.replace(", raw TEXT NOT NULL DEFAULT ''", "")
         old_schema = old_schema.replace(",\n    kind TEXT NOT NULL DEFAULT 'dictation' CHECK (kind IN ('dictation','raw','printed'))", "")
         key = str(uuid4())
         with self.history.connection(write=True, create=True) as existing, existing:
@@ -117,7 +118,7 @@ class PortableDictationHistoryTests(unittest.TestCase):
         self.assertEqual(self.history.indicator_position(), "top")
         self.assertEqual(self.history.sound_preferences(), SoundPreferences())
         self.assertEqual(self.history.audio_preferences(), AudioPreferences())
-        self.assertEqual(self.history.voice_input(), {"noiseCleanup": False, "boostMicrophone": False})
+        self.assertEqual(self.history.voice_input(), {"noiseCleanup": False, "speechCleanup": False, "boostMicrophone": False})
         self.history.configure(commands=True, language="fr", windows_shortcut_mode="holdDouble", linux_shortcut_mode="doubleTap",
                                indicator_position="bottom")
         self.history.save_shortcut_enabled(True)
@@ -135,7 +136,7 @@ class PortableDictationHistoryTests(unittest.TestCase):
         self.assertEqual(self.history.indicator_position(), "bottom")
         self.assertEqual(self.history.sound_preferences(), SoundPreferences(False, "signature", 34))
         self.assertEqual(self.history.audio_preferences(), AudioPreferences("lower", 35))
-        self.assertEqual(self.history.voice_input(), {"noiseCleanup": True, "boostMicrophone": False})
+        self.assertEqual(self.history.voice_input(), {"noiseCleanup": True, "speechCleanup": False, "boostMicrophone": False})
         self.assertEqual(self.history.windows_shortcut_mode(), "holdDouble")
         self.assertEqual(self.history.linux_shortcut_mode(), "doubleTap")
         self.assertTrue(self.history.shortcut_enabled())
@@ -234,3 +235,27 @@ class PortableDictationHistoryTests(unittest.TestCase):
         row, = self.history.page(legacy=True, include_audio=True)["entries"]
         self.assertEqual(row["id"], key)
         self.assertNotIn("audioExpiresAt", row)
+
+    def test_record_returns_current_clear_epoch_when_rejected_by_stale_epoch(self):
+        self.history.initialize()
+        _, _, initial_epoch = self.record("Before clear")
+        self.history.remove()
+        settings, _ = self.history.status()
+        self.assertGreater(settings["clearEpoch"], initial_epoch)
+        stored, returned_epoch = self.history.record({
+            "id": str(uuid4()), "time": time(), "text": "Stale take", "app": "Editor",
+            "seconds": 1.0, "inferenceMs": 40, "totalMs": 80, "kind": "dictation",
+        }, clear_epoch=initial_epoch)
+        self.assertFalse(stored)
+        self.assertEqual(returned_epoch, settings["clearEpoch"])
+        self.assertEqual(self.history.page(legacy=True)["entries"], [])
+
+    def test_remove_with_epoch_returns_removed_count_and_updated_epoch_atomically(self):
+        self.history.initialize()
+        self.record("One")
+        self.record("Two")
+        removed, epoch1 = self.history._remove_with_epoch(None)
+        self.assertEqual((removed, epoch1), (2, 1))
+        removed2, epoch2 = self.history._remove_with_epoch(None)
+        self.assertEqual((removed2, epoch2), (0, 2))
+        self.assertEqual(self.history.status()[0]["clearEpoch"], 2)

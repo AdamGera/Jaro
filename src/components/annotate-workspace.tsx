@@ -17,6 +17,13 @@ export type AnnotateWorkspaceOptions = {
   allowConcurrentCapture: boolean
 }
 
+export type PortableAnnotateOptions = {
+  headerAction: ReactNode
+  phase: string
+  shortcutLabel?: string
+  savedKey: string
+}
+
 const captureSources: { source: DesktopAnnotationSource; icon: LucideIcon; title: string }[] = [
   { source: "display", icon: ScreenShare, title: "Display" },
   { source: "window", icon: AppWindow, title: "Window" },
@@ -31,6 +38,7 @@ function midnight(date: Date) {
 export function AnnotateWorkspace({
   native,
   options,
+  portable,
   busy,
   currentId,
   query,
@@ -43,6 +51,7 @@ export function AnnotateWorkspace({
 }: {
   native?: DesktopBridge
   options?: AnnotateWorkspaceOptions
+  portable?: PortableAnnotateOptions
   busy: boolean
   currentId?: string
   query: string
@@ -99,7 +108,11 @@ export function AnnotateWorkspace({
     }
   }
 
-  const list = useSessionList(activeTab === "annotations", query, [currentId, annotation?.phase].join(":"))
+  const list = useSessionList(
+    activeTab === "annotations",
+    query,
+    [currentId, annotation?.phase, portable?.phase, portable?.savedKey].join(":"),
+  )
   const rows = list.rows.filter(row => row.annotation)
   const [actionPending, setActionPending] = useState("")
   const [copied, setCopied] = useState("")
@@ -186,7 +199,7 @@ export function AnnotateWorkspace({
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root> : null
-  ) : null
+  ) : portable?.headerAction ?? null
 
   return <Tabs value={activeTab} onValueChange={setTab} className="workspace-pane-shell">
     <header className="workspace-pane-header">
@@ -226,6 +239,11 @@ export function AnnotateWorkspace({
                 <p>{query.trim() ? t("No annotations match.") : t("No annotations yet.")}</p>
                 {!query.trim() && native && enabled && !annotation?.managed && <p className="annotate-empty-hint">
                   {t("Press {shortcut} or start a new annotation above to record a screen with narration.", { shortcut: shortcutLabel })}
+                </p>}
+                {!query.trim() && !native && portable && <p className="annotate-empty-hint">
+                  {portable.shortcutLabel
+                    ? t("Press {shortcut} or start a new annotation above to record a screen with narration.", { shortcut: portable.shortcutLabel })
+                    : t("Start a new annotation above to record a screen with narration.")}
                 </p>}
               </div> : null}
             {Array.from(groups, ([day, items]) => <section key={day}>

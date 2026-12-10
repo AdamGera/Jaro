@@ -38,8 +38,9 @@ from diagnostics import PROCESS_LOG, compact_logs, log_directory, maintain_logs,
 from native_recordings import capture_active, is_meeting_stage, list_drafts, meeting_title_path, normalize_meeting_title, portable_audio_drafts, read_meeting_title, read_wav_header, recording_marker, recording_metadata, recover_wav, recover_tracks, source_tracks
 from managed_preferences import (ManagedFeatureError, annotate_managed, meetings_managed, opencode_managed,
                                  require_annotation, require_meetings, require_opencode)
+from cleanup_v3 import SpeechCleanupManager
 from dictation_output import (MAX_PROFILE_CORRECTIONS, MAX_PROFILE_DOCUMENT, MAX_REWRITE_DEADLINE, MAX_VOCABULARY, correction_rules,
-                              parse_portable_profiles, profile_for, rewrite_deadline, rewrite_locally, validate_dictation_vocabulary,
+                              numbers_only, parse_portable_profiles, profile_for, rewrite_deadline, rewrite_locally, validate_dictation_vocabulary,
                               vocabulary_terms)
 from dictation_settings import portable_catalog, validate_portable_changes
 from meeting_rolling import MIXED_SPEAKERS, SOURCE_LABELS, append_rolling, read_rolling, rolling_path
@@ -72,9 +73,10 @@ from live_preview import (
     CommitAction, LiveWindowPlanner, SkipAction, TentativeAction, finish_live_preview, read_wav_i16_slice, trim_boundary_overlap,
 )
 from rust_speech import (
-    COHERE_LANGUAGES, COHERE_MODELS, RUMBLE_GGUF_NAME, RUMBLE_SELECTION,
-    RustDiarizer, RustSpeechClient, cohere_filename, discover_speech_binary, download_cohere_gguf, start_bundled_speech,
-    start_speech_process, stop_speech_process,
+    COHERE_LANGUAGES, COHERE_MODELS, RUMBLE_GGUF_NAME, RUMBLE_SELECTION, SPEECH_MODEL_IDS, SpeechModel,
+    RustDiarizer, RustSpeechClient, close_cohere_speech, cohere_binary, cohere_filename, discover_speech_binary,
+    download_cohere_gguf, initialize_cohere_speech, installed_cohere_models, saved_speech_model,
+    start_bundled_speech, start_speech_process, stop_speech_process,
 )
 from insights import Insights
 from local_qwen import writing_model_installed
@@ -218,7 +220,8 @@ async def ensure_model(state):
                 logger.exception("Word timing could not start. Run Setup Jaro to install alignment weights.")
         state.model_last_used = time.monotonic()
         state.model = model
-        await load_speaker_tools(state)
+        if not getattr(state, "sdk_embedded", False):
+            await load_speaker_tools(state)
         return state.model
 
 
@@ -437,14 +440,10 @@ def rust_speech_client(state) -> RustSpeechClient | None:
     return client
 
 
-def cohere_selection(state, languages):
-    model = getattr(state, "speech_model", RUMBLE_SELECTION)
+def cohere_selection(state, languages, model=None):
+    if model is None:
+        model = getattr(state, "speech_model", RUMBLE_SELECTION)
     return model if model in COHERE_MODELS and COHERE_LANGUAGES.issuperset(languages or ()) else None
-
-
-def cohere_binary():
-    bundled = Path(__file__).resolve().parents[2] / "Helpers/jaro-speech"
-    return bundled if bundled.is_file() else discover_speech_binary(WORKSPACE_ROOT)
 
 
 async def ensure_cohere_speech(state, selection, *, install=False):
@@ -454,7 +453,7 @@ async def ensure_cohere_speech(state, selection, *, install=False):
         if previous and previous[1].returncode is None:
             return previous[0]
         binary = cohere_binary()
-        folder = state.library.root / "speech-models"
+        folder = state.speech_model_root / "speech-models"
         if binary is None:
             raise RuntimeError("The selected Cohere model is unavailable.")
         if previous:
@@ -467,9 +466,9 @@ async def ensure_cohere_speech(state, selection, *, install=False):
         return client
 
 
-async def selected_cohere_speech(state, languages):
-    selection = cohere_selection(state, languages)
-    if selection is None or state.speech_model_error == selection:
+async def selected_cohere_speech(state, languages, *, model=None):
+    selection = cohere_selection(state, languages, model)
+    if selection is None or (model is None and state.speech_model_error == selection):
         return None
     try:
         return await ensure_cohere_speech(state, selection)
@@ -745,6 +744,7 @@ async def lifespan(app: FastAPI):
     app.state.schedule_prewarm = lambda: schedule_prewarm(app.state)
     app.state.cache_trim_handle = None
     app.state.stupase_cleanup = None
+    app.state.speech_cleanup = None
     app.state.portable_screencast = None
     app.state.portable_annotation_shortcut = None
     app.state.desktop_annotation = None
@@ -792,12 +792,9 @@ async def lifespan(app: FastAPI):
             windows_screen = windows_screen_helper() is not None
     with open_library(root) as library:
         app.state.library = library
-        with library.connection() as db:
-            saved_model = db.execute("SELECT model FROM speech_model_preference WHERE id=1").fetchone()
-        app.state.speech_model = saved_model[0] if saved_model and saved_model[0] in COHERE_MODELS else RUMBLE_SELECTION
-        app.state.cohere_speech_locks = {selection: asyncio.Lock() for selection in COHERE_MODELS}
-        app.state.cohere_speech = {}
-        app.state.speech_model_setup = app.state.speech_model_error = None
+        app.state.speech_model = saved_speech_model(library)
+        initialize_cohere_speech(app.state, root)
+        app.state.speech_model_setup = None
         app.state.screen_draft_dir = None
         app.state.portable_recorder = recorder
         app.state.portable_meeting_recorder = meeting_recorder
@@ -989,7 +986,8 @@ async def lifespan(app: FastAPI):
                                                     login=lambda enabled: run_linux_login_command(state, enabled),
                                                     quit_workspace=lambda force: run_linux_quit_command(state, force=force),
                                                     window_command=lambda payload: run_linux_window_command(state, payload),
-                                                    settings_command=lambda payload: run_linux_settings_command(state, payload))
+                                                    settings_command=lambda payload: run_linux_settings_command(state, payload),
+                                                    history_clear=lambda: run_linux_history_clear_command(state))
                     if dictation and dictation.platform == "wayland":
                         await dictation.restore_command_preference(command_prefix(root), root)
                 except OSError:
@@ -1071,11 +1069,11 @@ async def lifespan(app: FastAPI):
                 await speech.close()
             if process := getattr(state, "rust_speech_process", None):
                 await stop_speech_process(process)
-            for speech, process in state.cohere_speech.values():
-                await speech.close()
-                await stop_speech_process(process)
+            await close_cohere_speech(state)
             if cleanup := getattr(state, "stupase_cleanup", None):
                 await cleanup.close()
+            if speech_cleanup := getattr(state, "speech_cleanup", None):
+                await speech_cleanup.close()
             await app.state.insights.close()
             await loading
 
@@ -1284,12 +1282,8 @@ async def status(request: Request, challenge: str = Query("", max_length=64)):
 
 
 def speech_model_settings(state):
-    installed = []
+    installed = installed_cohere_models(state.library.root)
     folder = state.library.root / "speech-models"
-    for model, (_, _, size, _) in COHERE_MODELS.items():
-        with suppress(OSError):
-            if (folder / cohere_filename(model)).stat().st_size == size:
-                installed.append(model)
     pending = state.speech_model_setup
     progress = 0
     if pending in COHERE_MODELS and pending not in installed:
@@ -1330,7 +1324,7 @@ async def get_speech_model(request: Request):
 
 
 @app.put("/api/settings/speech-model")
-async def set_speech_model(request: Request, model: Annotated[Literal["rumble", "cohere-nano", "cohere"], Body(embed=True)]):
+async def set_speech_model(request: Request, model: Annotated[SpeechModel, Body(embed=True)]):
     if request.headers.get("origin") != URL:
         raise HTTPException(403, "Open Jaro on this computer.")
     state = request.app.state
@@ -3606,16 +3600,18 @@ async def _decode_pcm_rust(
 
 async def decode_pcm(state, pcm: bytes, languages, speakers=None, offset=0, live=False, vocabulary=(), *,
                      timed_output=False, dictation=False, measure_inference=False, screen_nonspeech=False,
-                     speech_prefix_samples=None):
+                     speech_prefix_samples=None, speech_model=None):
     queued_at = time.monotonic_ns() if measure_inference else None
-    if cohere := await selected_cohere_speech(state, languages):
+    selection = cohere_selection(state, languages, speech_model)
+    if cohere := await selected_cohere_speech(state, languages, model=speech_model):
         try:
-            return await _decode_pcm_rust(
+            result = await _decode_pcm_rust(
                 state, cohere, pcm, languages, speakers=speakers, offset=offset, live=live,
                 vocabulary=vocabulary, timed_output=timed_output, dictation=dictation,
                 measure_inference=measure_inference, screen_nonspeech=screen_nonspeech,
                 speech_prefix_samples=speech_prefix_samples, queued_at=queued_at, native_timing=True,
             )
+            return {**result, "model": SPEECH_MODEL_IDS[selection]}
         except httpx.HTTPError:
             logger.warning("Cohere speech failed. Falling back to the default speech path.", exc_info=True)
     rust = rust_speech_client(state)
@@ -3623,12 +3619,13 @@ async def decode_pcm(state, pcm: bytes, languages, speakers=None, offset=0, live
             and not os.environ.get("JARD_FORCE_PYTORCH_ASR")):
         for attempt in range(2):
             try:
-                return await _decode_pcm_rust(
+                result = await _decode_pcm_rust(
                     state, rust, pcm, languages, speakers=speakers, offset=offset, live=live,
                     vocabulary=vocabulary, timed_output=timed_output, dictation=dictation,
                     measure_inference=measure_inference, screen_nonspeech=screen_nonspeech,
                     speech_prefix_samples=speech_prefix_samples, queued_at=queued_at,
                 )
+                return {**result, "model": MODEL_ID}
             except ValueError:
                 raise
             except Exception:
@@ -3693,7 +3690,7 @@ async def decode_pcm(state, pcm: bytes, languages, speakers=None, offset=0, live
             from speaker_alignment import word_records
 
             word_times = word_records(text, words, offset / SAMPLE_RATE, duration)
-        result = {"text": text, "language": language, "segments": segments, "words": word_times}
+        result = {"text": text, "language": language, "segments": segments, "words": word_times, "model": MODEL_ID}
         if elapsed is not None:
             result["inferenceNs"] = elapsed
             result["speechQueueNs"] = queue_ns
@@ -4693,7 +4690,8 @@ async def run_portable_settings_command(state, command):
             except (OSError, ValueError, sqlite3.Error) as error:
                 raise HTTPException(503, "Could not save dictation settings.") from error
             for key, attribute in (("placement", "indicator_position"), ("noiseCleanup", "noise_cleanup"),
-                                   ("boostMicrophone", "boost_microphone"), ("terminalPaste", "terminal")):
+                                   ("speechCleanup", "speech_cleanup"), ("boostMicrophone", "boost_microphone"),
+                                   ("terminalPaste", "terminal")):
                 if (field := "dictation." + key) in changes:
                     setattr(dictation, attribute, changes[field])
             if (languages := changes.get("dictation.languages")) is not None:
@@ -4707,6 +4705,12 @@ async def run_portable_settings_command(state, command):
                                                   percent=changes.get("dictation.lowerAudioPercent", audio.percent))
             if changes.get("dictation.noiseCleanup") is True:
                 stupase_cleanup(state).prepare(retry=True)
+            if "dictation.speechCleanup" in changes:
+                manager = speech_cleanup_manager(state)
+                if changes["dictation.speechCleanup"] is True:
+                    manager.prepare(retry=True)
+                else:
+                    await manager.release()
             if dictation.sound != sound and (not dictation.sound.enabled or not dictation.sound.volume):
                 await dictation.sounds.stop()
         return changes
@@ -4726,6 +4730,37 @@ async def run_linux_settings_command(state, payload):
         return await run_portable_settings_command(state, PortableSettingsCommand.model_validate(payload))
     except ValidationError as error:
         raise CaptureError("Choose settings list, get, or apply.") from error
+    except HTTPException as error:
+        raise CaptureError(error.detail) from error
+
+
+async def run_portable_history_clear_command(state):
+    dictation = getattr(state, "portable_dictation", None)
+    if dictation is None:
+        from portable_dictation_history import PortableDictationHistory
+
+        try:
+            removed = await run_in_threadpool(PortableDictationHistory(state.library.root).remove)
+        except (OSError, ValueError, sqlite3.Error) as failure:
+            raise HTTPException(503, "Could not clear dictation history.") from failure
+        return {"removed": removed, "changed": bool(removed), "pasteLastCleared": True}
+    try:
+        removed = await dictation.clear_history()
+    except (OSError, ValueError, sqlite3.Error) as failure:
+        raise HTTPException(503, "Could not clear dictation history.") from failure
+    return {"removed": removed, "changed": bool(removed), "pasteLastCleared": True}
+
+
+@app.post(windows_dictation_commands.HISTORY_CLEAR_ROUTE)
+async def windows_history_clear_command(request: Request):
+    return await run_portable_history_clear_command(windows_desktop_command_state(request))
+
+
+async def run_linux_history_clear_command(state):
+    from portable_capture import CaptureError
+
+    try:
+        return await run_portable_history_clear_command(state)
     except HTTPException as error:
         raise CaptureError(error.detail) from error
 
@@ -5208,7 +5243,7 @@ async def preview_portable_profiles(request: Request, change: PortableProfilePre
 class PortableVoiceInputChange(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    setting: Literal["noiseCleanup", "boostMicrophone"]
+    setting: Literal["noiseCleanup", "speechCleanup", "boostMicrophone"]
     enabled: bool
 
 
@@ -5237,7 +5272,11 @@ async def change_portable_indicator(request: Request, change: PortableIndicatorP
 @app.post("/api/portable/dictation/voice-input")
 async def change_portable_voice_input(request: Request, change: PortableVoiceInputChange):
     dictation = portable_dictation(request)
-    field = "noise_cleanup" if change.setting == "noiseCleanup" else "boost_microphone"
+    field = {
+        "noiseCleanup": "noise_cleanup",
+        "speechCleanup": "speech_cleanup",
+        "boostMicrophone": "boost_microphone",
+    }[change.setting]
     async with dictation.control:
         if dictation.state.draining:
             raise HTTPException(409, "Jaro is preparing to restart.")
@@ -5250,6 +5289,12 @@ async def change_portable_voice_input(request: Request, change: PortableVoiceInp
         setattr(dictation, field, change.enabled)
         if change.setting == "noiseCleanup" and change.enabled:
             stupase_cleanup(dictation.state).prepare(retry=True)
+        elif change.setting == "speechCleanup":
+            manager = speech_cleanup_manager(dictation.state)
+            if change.enabled:
+                manager.prepare(retry=True)
+            else:
+                await manager.release()
         return dictation.snapshot()
 
 
@@ -5494,18 +5539,20 @@ def portable_history_audio(request: Request, key: UUID):
 
 
 @app.post("/api/portable/dictation/history")
-def change_portable_history(request: Request, change: PortableHistoryChange):
+async def change_portable_history(request: Request, change: PortableHistoryChange):
     dictation = portable_dictation(request)
     if (change.action == "retention" and change.retention is None) or (change.action == "delete" and not change.ids):
         raise HTTPException(400, "Choose a retention period or select which dictations to delete.")
     try:
         if change.action == "retention":
-            dictation.history.configure(retention=change.retention)
+            await run_in_threadpool(dictation.history.configure, retention=change.retention)
+        elif change.action == "delete":
+            await run_in_threadpool(dictation.history.remove, [str(key) for key in change.ids])
         else:
-            dictation.history.remove([str(key) for key in change.ids] if change.action == "delete" else None)
+            await dictation.clear_history()
     except (OSError, ValueError, sqlite3.Error) as failure:
         raise HTTPException(503, "Could not change dictation history.") from failure
-    return dictation.snapshot()
+    return await run_in_threadpool(dictation.snapshot)
 
 
 @app.post("/api/portable/dictation/{action}")
@@ -6567,11 +6614,11 @@ def clear_recording_stage(path):
 
 
 async def dictate_audio(request, source, languages, vocabulary=None, *, sdk=False, measure_inference=False,
-                        screen_recording=False, release_frame=None):
+                        screen_recording=False, release_frame=None, speech_model=None):
     return await transcribe_dictation(request.app.state, source, languages, vocabulary, sdk=sdk,
                                      disconnected=request.is_disconnected if sdk else None,
                                      measure_inference=measure_inference, screen_recording=screen_recording,
-                                     release_frame=release_frame)
+                                     release_frame=release_frame, speech_model=speech_model)
 
 
 async def transcribe_portable_dictation(state, source, languages=(), *, vocabulary=None, noise_cleanup=False, boost=False):
@@ -6585,8 +6632,10 @@ async def transcribe_with_voice_input(state, source, languages, vocabulary=None,
 
 
 async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk=False, disconnected=None,
-                               measure_inference=False, screen_recording=False, release_frame=None, cleanup=None, boost=False):
+                               measure_inference=False, screen_recording=False, release_frame=None, cleanup=None, boost=False,
+                               speech_model=None):
     parts = []
+    models = set()
     samples = 0
     inference_ns = 0
     speech_queue_ns = 0
@@ -6600,7 +6649,7 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
         if boost:
             pcm = boost_microphone(pcm)
         rust = rust_speech_client(state)
-        if rust is not None and not cohere_selection(state, languages) and "speech_prefix_samples" not in options:
+        if rust is not None and not cohere_selection(state, languages, speech_model) and "speech_prefix_samples" not in options:
             for attempt in range(2):
                 try:
                     started = time.monotonic_ns()
@@ -6615,6 +6664,8 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
                     if measure_inference:
                         inference_ns += int(res.get("inferenceMs", 0)) * 1_000_000 or (time.monotonic_ns() - started)
                     used_rust = True
+                    if speech_model is not None:
+                        models.add(MODEL_ID)
                     return str(res.get("text", "")).strip()
                 except Exception:
                     if attempt == 0:
@@ -6624,8 +6675,12 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
                             continue
                     logger.warning("Rust speech engine request failed; falling back to decode_pcm.", exc_info=True)
                     break
+        if speech_model is not None:
+            options = {**options, "speech_model": speech_model}
         result = await decode_pcm(state, pcm, languages, live=True, vocabulary=vocabulary, dictation=not sdk,
                                   measure_inference=measure_inference, screen_nonspeech=screen_recording, **options)
+        if speech_model is not None:
+            models.add(result["model"])
         if measure_inference:
             inference_ns += result["inferenceNs"]
             speech_queue_ns += result["speechQueueNs"]
@@ -6639,7 +6694,10 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
                     seconds = wave_file.getnframes() / wave_file.getframerate()
                 if seconds > MAX_AUDIO_SECONDS:
                     raise ValueError(DURATION_ERROR)
-                return {"text": "", "durationMs": round(seconds * 1000)}
+                result = {"text": "", "durationMs": round(seconds * 1000)}
+                if speech_model is not None:
+                    result["models"] = []
+                return result
             return {"text": "", "inferenceMs": 0}
         if vocabulary is None:
             vocabulary = await speech_vocabulary(state)
@@ -6697,6 +6755,8 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
     result = {"text": " ".join(parts)}
     if sdk:
         result["durationMs"] = round(samples * 1000 / SAMPLE_RATE)
+    if speech_model is not None:
+        result["models"] = sorted(models)
     if measure_inference:
         result["inferenceMs"] = round(inference_ns / 1_000_000)
         result["speechTiming"] = {"audioReadMs": round(audio_read_ns / 1_000_000),
@@ -6963,7 +7023,7 @@ async def sdk_control_stream(request: Request, key: UUID, action: str, after: in
 
 
 @sdk_router.post("/transcriptions")
-async def sdk_transcribe(request: Request, speech_screen: bool = False):
+async def sdk_transcribe(request: Request, speech_screen: bool = False, model: SpeechModel | None = None):
     sdk_record(request)
     state = request.app.state
     if state.draining:
@@ -6981,8 +7041,11 @@ async def sdk_transcribe(request: Request, speech_screen: bool = False):
         with tempfile.TemporaryDirectory(prefix=".upload-", dir=root) as folder:
             source = Path(folder) / "dictation"
             await save_upload(request, source, maximum=SDK_MAX_UPLOAD)
-            result = await dictate_audio(request, source, languages, sdk=True, screen_recording=speech_screen)
-            return {"transcript": result["text"], "durationMs": result["durationMs"]}
+            result = await dictate_audio(request, source, languages, sdk=True, screen_recording=speech_screen, speech_model=model)
+            response = {"transcript": result["text"], "durationMs": result["durationMs"]}
+            if model is not None:
+                response["models"] = result["models"]
+            return response
     except ClientDisconnect as error:
         raise HTTPException(499, "The SDK client disconnected.") from error
     finally:
@@ -6996,6 +7059,21 @@ def stupase_cleanup(state):
     if (cleanup := getattr(state, "stupase_cleanup", None)) is None:
         cleanup = state.stupase_cleanup = StuPASECleanup(state.library.root)
     return cleanup
+
+
+def speech_cleanup_manager(state):
+    if (manager := getattr(state, "speech_cleanup", None)) is None:
+        manager = state.speech_cleanup = SpeechCleanupManager(state.library.root)
+    return manager
+
+
+class SpeechCleanupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str = Field(max_length=65_536)
+    languages: list[str] = Field(default_factory=list, max_length=25)
+    vocabulary: list[str] = Field(default_factory=list, max_length=64)
+    asr: Literal["qwen3", "parakeet", "apple"] = "qwen3"
 
 
 @app.post("/api/native/prewarm", status_code=202)
@@ -7014,6 +7092,44 @@ async def native_dictation_cleanup(request: Request, action: Literal["status", "
             cleanup.warm()
         return {"status": status}
     return {"status": cleanup.status()}
+
+
+@app.post("/api/native/speech-cleanup")
+async def native_speech_cleanup(request: Request, action: Literal["status", "prepare", "warm", "release"] = "status"):
+    check_native(request)
+    manager = speech_cleanup_manager(request.app.state)
+    if action == "prepare":
+        status = manager.prepare(retry=True)
+        if status == "ready":
+            manager.warm()
+        return {"status": status}
+    if action == "warm":
+        manager.warm()
+        return {"status": manager.status()}
+    if action == "release":
+        await manager.release()
+        return {"status": manager.status()}
+    return {"status": manager.status()}
+
+
+@app.post("/api/native/speech-cleanup/clean")
+async def native_speech_cleanup_clean(request: Request, body: SpeechCleanupRequest):
+    check_native(request)
+    manager = speech_cleanup_manager(request.app.state)
+    result = await manager.clean(
+        body.text,
+        languages=body.languages,
+        vocabulary=body.vocabulary,
+        asr=body.asr,
+        is_numbers_only=numbers_only(body.text),
+    )
+    return {
+        "text": result.text,
+        "applied": result.applied,
+        "latencyMs": result.latency_ms,
+        "fallback": result.fallback,
+        "changed": result.changed,
+    }
 
 
 @app.post("/api/native/staging/{key}/dictate")
@@ -7291,6 +7407,7 @@ def main():
     parser.add_argument("--background", action="store_true", help="Start a detached server and open the browser.")
     parser.add_argument("--serve", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--embedded", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--embedded-speech-model", choices=SPEECH_MODEL_IDS, default=RUMBLE_SELECTION, help=argparse.SUPPRESS)
     parser.add_argument("--prepare-speech-model", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--speech-model-source", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--repair-speech-model", action="store_true", help=argparse.SUPPRESS)
@@ -7315,7 +7432,8 @@ def main():
         try:
             with embedded_installation_lock(WORKSPACE_ROOT):
                 raise SystemExit(run_embedded(sdk_router, SpeechInference, RumbleModel, prepare=args.prepare_speech_model,
-                                              source=args.speech_model_source, repair=args.repair_speech_model))
+                                              source=args.speech_model_source, repair=args.repair_speech_model,
+                                              speech_model=args.embedded_speech_model))
         except (OSError, RuntimeError, ValueError) as error:
             parser.exit(1, str(error) + "\n")
     if args.portable_workspace:

@@ -127,6 +127,7 @@ class OutputProcessing:
     latency_ms: int
     rewrite_attempted: bool
     fallbacks: tuple[str, ...]
+    cleanup_attempted: bool = False
 
 
 @dataclass(frozen=True)
@@ -756,23 +757,33 @@ async def _script_output(process, reader, text, deadline):
         await process.wait()
 
 
-def _output_stages(steps):
+def _output_stages(steps, *, split_custom=False):
     transforms = []
     for step in steps:
-        if step == "rewrite":
+        if step == "rewrite" or (split_custom and is_script_step(step)):
             if transforms:
-                yield transforms
+                yield tuple(transforms)
                 transforms = []
-            yield ("rewrite",)
+            yield (step,)
         else:
             transforms.append(step)
     if transforms:
-        yield transforms
+        yield tuple(transforms)
+
+
+def _insert_speech_cleanup(stages):
+    """Place model-based speech cleanup after configured corrections/builtins and before any custom step (script/local:<id>/rewrite)."""
+    insert_at = next(
+        (idx for idx, st in enumerate(stages) if any(is_script_step(step) or step == "rewrite" for step in st)),
+        len(stages),
+    )
+    stages.insert(insert_at, ("__speech_cleanup__",))
+    return stages
 
 
 async def process(text, steps, replacements="", script=None, preview=False, rewrite=None, *, corrections="", global_corrections="",
                   builtins_only=False, aliases=(), script_digest=None, script_allowed=None, script_context=None, script_runtime=None,
-                  script_grants=None, languages=(), cleanup_terms=()):
+                  script_grants=None, languages=(), cleanup_terms=(), speech_cleanup=None):
     warnings = []
     fallbacks = []
     latency_ns = 0
@@ -786,10 +797,44 @@ async def process(text, steps, replacements="", script=None, preview=False, rewr
         warnings.append(str(error))
     if "cleanup-speech" in steps and not (preview or builtins_only or english_dictation(languages)):
         steps = tuple(step for step in steps if step != "cleanup-speech")
-    stages = _output_stages(steps)
+    run_speech_cleanup = (
+        speech_cleanup is not None
+        and not preview
+        and not builtins_only
+        and current_policy() != TransformPolicy.DISABLED
+    )
+    stages = list(_output_stages(steps, split_custom=run_speech_cleanup))
     if (corrections or global_corrections) and "replace" not in steps:
-        stages = chain((("replace",),), stages)
+        stages.insert(0, ("replace",))
+    if run_speech_cleanup:
+        _insert_speech_cleanup(stages)
     for stage in stages:
+        if stage == ("__speech_cleanup__",):
+            if current_policy() == TransformPolicy.DISABLED:
+                continue
+            started = time.perf_counter_ns()
+            try:
+                outcome = await speech_cleanup(text)
+            except Exception as error:
+                reason = str(error) or "The cleanup step did not finish."
+                if reason not in warnings:
+                    warnings.append(reason)
+                if "cleanup" not in fallbacks:
+                    fallbacks.append("cleanup")
+                observed.add("cleanup")
+                latency_ns += time.perf_counter_ns() - started
+                continue
+            cleaned_text = outcome.get("text", text) if isinstance(outcome, dict) else outcome.text
+            applied = outcome.get("applied", False) if isinstance(outcome, dict) else outcome.applied
+            fallback = outcome.get("fallback") if isinstance(outcome, dict) else outcome.fallback
+            if isinstance(cleaned_text, str) and len(cleaned_text) <= max(MAX_TEXT, len(text)):
+                text = cleaned_text
+            if applied or fallback:
+                observed.add("cleanup")
+                latency_ns += time.perf_counter_ns() - started
+            if fallback and "cleanup" not in fallbacks:
+                fallbacks.append("cleanup")
+            continue
         attempted = set()
         started = time.perf_counter_ns()
         try:
@@ -807,7 +852,8 @@ async def process(text, steps, replacements="", script=None, preview=False, rewr
             latency_ns += time.perf_counter_ns() - started
             observed.update(attempted)
     processing = OutputProcessing(
-        (latency_ns + 500_000) // 1_000_000, "rewrite" in observed, tuple(fallbacks)
+        (latency_ns + 500_000) // 1_000_000, "rewrite" in observed, tuple(fallbacks),
+        cleanup_attempted="cleanup" in observed,
     ) if observed else None
     return OutputResult(text.strip(), tuple(warnings), processing)
 

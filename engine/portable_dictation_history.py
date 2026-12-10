@@ -24,10 +24,10 @@ SECONDS_PER_DAY = 86_400
 MAX_CLIP_BYTES = 4 * 1024 * 1024
 logger = logging.getLogger(__name__)
 DICTATION_KIND = "TEXT NOT NULL DEFAULT 'dictation' CHECK (kind IN ('dictation','raw','printed'))"
-DICTATION_COLUMNS = "id,time,text,app,seconds,inferenceMs,totalMs,kind"
+DICTATION_COLUMNS = "id,time,text,raw,app,seconds,inferenceMs,totalMs,kind"
 DICTATION_FIELDS = f"""(
-    id TEXT PRIMARY KEY, time REAL NOT NULL, text TEXT NOT NULL, app TEXT NOT NULL,
-    seconds REAL NOT NULL, inferenceMs INTEGER NOT NULL, totalMs INTEGER NOT NULL,
+    id TEXT PRIMARY KEY, time REAL NOT NULL, text TEXT NOT NULL, raw TEXT NOT NULL DEFAULT '',
+    app TEXT NOT NULL, seconds REAL NOT NULL, inferenceMs INTEGER NOT NULL, totalMs INTEGER NOT NULL,
     kind {DICTATION_KIND}
 )"""
 SCHEMA = f"""
@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS preferences (
     otherAudio TEXT NOT NULL DEFAULT 'none',
     otherAudioPercent INTEGER NOT NULL DEFAULT 20 CHECK (otherAudioPercent BETWEEN 0 AND 100),
     noiseCleanup INTEGER NOT NULL DEFAULT 0 CHECK (noiseCleanup IN (0,1)),
+    speechCleanup INTEGER NOT NULL DEFAULT 0 CHECK (speechCleanup IN (0,1)),
     boostMicrophone INTEGER NOT NULL DEFAULT 0 CHECK (boostMicrophone IN (0,1)),
     virtualPasteEnabled INTEGER NOT NULL DEFAULT 0 CHECK (virtualPasteEnabled IN (0,1))
 );
@@ -160,7 +161,7 @@ class PortableDictationHistory:
             if "otherAudioPercent" not in columns:
                 db.execute("ALTER TABLE preferences ADD COLUMN otherAudioPercent INTEGER NOT NULL DEFAULT 20 "
                            "CHECK (otherAudioPercent BETWEEN 0 AND 100)")
-            for column in ("shortcutEnabled", "portalShortcutEnabled", "portalRawShortcut", "noiseCleanup", "boostMicrophone", "virtualPasteEnabled",
+            for column in ("shortcutEnabled", "portalShortcutEnabled", "portalRawShortcut", "noiseCleanup", "speechCleanup", "boostMicrophone", "virtualPasteEnabled",
                            "x11AnnotationEnabled", "windowsAnnotationEnabled"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE preferences ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0 CHECK ({column} IN (0,1))")
@@ -169,7 +170,10 @@ class PortableDictationHistory:
 
     @staticmethod
     def migrate_dictation_kind(db):
-        if "kind" not in {row["name"] for row in db.execute("PRAGMA table_info(dictations)")}:
+        dictation_columns = {row["name"] for row in db.execute("PRAGMA table_info(dictations)")}
+        if "raw" not in dictation_columns:
+            db.execute("ALTER TABLE dictations ADD COLUMN raw TEXT NOT NULL DEFAULT ''")
+        if "kind" not in dictation_columns:
             db.execute(f"ALTER TABLE dictations ADD COLUMN kind {DICTATION_KIND}")
             return
         sql = db.execute("SELECT sql FROM sqlite_schema WHERE name='dictations'").fetchone()[0]
@@ -400,7 +404,7 @@ class PortableDictationHistory:
 
     def voice_input(self):
         with self.connection(required=True) as db:
-            row = db.execute("SELECT noiseCleanup, boostMicrophone FROM preferences").fetchone()
+            row = db.execute("SELECT noiseCleanup, speechCleanup, boostMicrophone FROM preferences").fetchone()
             return {key: bool(row[key]) for key in row.keys()}
 
     def indicator_position(self):
@@ -477,8 +481,8 @@ class PortableDictationHistory:
         self._expire(db, self.preferences(db), time())
 
     def configure(self, *, retention=None, terminal=None, commands=None, microphone=None, language=None,
-                  windows_shortcut_mode=None, linux_shortcut_mode=None, noise_cleanup=None, boost_microphone=None,
-                  indicator_position=None):
+                  windows_shortcut_mode=None, linux_shortcut_mode=None, noise_cleanup=None, speech_cleanup=None,
+                  boost_microphone=None, indicator_position=None):
         if retention is not None and retention not in RETENTION_LABELS:
             raise ValueError("Choose History off, 1 day, 7 days, or 30 days.")
         with self.connection(write=True, required=True) as db, db:
@@ -499,6 +503,8 @@ class PortableDictationHistory:
                 db.execute("UPDATE preferences SET linuxShortcutMode=?", (linux_shortcut_mode,))
             if noise_cleanup is not None:
                 db.execute("UPDATE preferences SET noiseCleanup=?", (int(noise_cleanup),))
+            if speech_cleanup is not None:
+                db.execute("UPDATE preferences SET speechCleanup=?", (int(speech_cleanup),))
             if boost_microphone is not None:
                 db.execute("UPDATE preferences SET boostMicrophone=?", (int(boost_microphone),))
             if indicator_position is not None:
@@ -510,17 +516,17 @@ class PortableDictationHistory:
             settings = self.preferences(db)
             epoch = settings["clearEpoch"]
             if clear_epoch is not None and clear_epoch != epoch:
-                return False, clear_epoch
+                return False, epoch
             now = time()
             self._expire(db, settings, now)
             if not settings["retention"]:
                 return False, epoch
-            db.execute("""INSERT INTO dictations(id,time,text,app,seconds,inferenceMs,totalMs,kind)
-                VALUES(:id,:time,:text,:app,:seconds,:inferenceMs,:totalMs,:kind)""", {"kind": "dictation", **entry})
+            db.execute("""INSERT INTO dictations(id,time,text,raw,app,seconds,inferenceMs,totalMs,kind)
+                VALUES(:id,:time,:text,:raw,:app,:seconds,:inferenceMs,:totalMs,:kind)""", {"kind": "dictation", "raw": "", **entry})
             trimmed = db.execute("""DELETE FROM dictations WHERE id IN (
                 SELECT id FROM (
                     SELECT id, row_number() OVER ordered AS sequence,
-                        sum(length(CAST(text AS BLOB))) OVER ordered AS bytes
+                        sum(length(CAST(text AS BLOB)) + length(CAST(raw AS BLOB))) OVER ordered AS bytes
                     FROM dictations
                     WINDOW ordered AS (ORDER BY time DESC, id DESC ROWS UNBOUNDED PRECEDING)
                 ) WHERE sequence > ? OR bytes > ?
@@ -533,10 +539,10 @@ class PortableDictationHistory:
             db.execute("UPDATE preferences SET revision=revision+1")
             return True, epoch
 
-    def remove(self, ids=None):
+    def _remove_with_epoch(self, ids=None):
         with self.connection(write=True) as db:
             if db is None:
-                return 0
+                return 0, DEFAULT["clearEpoch"]
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 if ids is None:
@@ -547,7 +553,10 @@ class PortableDictationHistory:
                     if removed:
                         db.execute("UPDATE preferences SET revision=revision+1")
                 self._sweep_audio(db, time())
-                return removed
+                return removed, self.preferences(db)["clearEpoch"]
+
+    def remove(self, ids=None):
+        return self._remove_with_epoch(ids)[0]
 
     def vocabulary_entries(self):
         with self.connection() as db:
@@ -586,7 +595,11 @@ class PortableDictationHistory:
         if include_timing:
             details = {entry["id"]: entry for entry in entries}
             for entry in result["entries"]:
-                entry.update(inferenceMs=details[entry["id"]]["inferenceMs"], totalMs=details[entry["id"]]["totalMs"], raw="")
+                entry.update(
+                    inferenceMs=details[entry["id"]]["inferenceMs"],
+                    totalMs=details[entry["id"]]["totalMs"],
+                    raw=details[entry["id"]].get("raw", ""),
+                )
         if include_audio:
             self._add_audio_availability(result["entries"], now)
         return result

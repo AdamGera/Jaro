@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type Poin
 import { Activity, ArrowLeft, ArrowRight, Bluetooth, BookOpen, Check, ChevronLeft, ChevronRight, CircleAlert, Clipboard, Clock, Copy, FileText, Keyboard, Languages, LockKeyhole, Mic, Play, Search, ShieldCheck, SlidersHorizontal, Sparkles, Square, Trash2, Type, Volume2, Zap } from "lucide-react"
 import { AlertDialog, Dialog } from "radix-ui"
 import type { DesktopBridge, DesktopInputDevices } from "@/desktop"
-import { profileName, useNoiseCleanup, type DictationHistory, type DictationHistoryEntry, type DictationHistoryStats, type DictationPreferences, type DictationShortcutSide, type DictationStatus, type DictationStep, type SystemDictationControls } from "@/system-dictation"
+import { profileName, useNoiseCleanup, useSpeechCleanup, type DictationHistory, type DictationHistoryEntry, type DictationHistoryStats, type DictationPreferences, type DictationShortcutSide, type DictationStatus, type DictationStep, type SystemDictationControls } from "@/system-dictation"
 import { OutputOverview, OutputProfiles } from "./dictation-output-profiles"
 import { DictationSoundPicker } from "./dictation-sound-picker"
 import { VocabularySetting } from "./dictation-vocabulary"
@@ -314,6 +314,7 @@ export function SystemDictationSettings({ openVocabulary, controls, native, lang
   const [devices, setDevices] = useState<DesktopInputDevices>()
   const refreshDevices = useRef<(() => void) | null>(null)
   const cleanupStatus = useNoiseCleanup(native, visible && status?.noiseCleanup === true)
+  const speechCleanupStatus = useSpeechCleanup(native, visible && status?.speechCleanup === true)
   const stopSoundPreview = useCallback(() => {
     void native.request("systemDictation", { action: "stopSoundPreview" }).catch(() => {})
   }, [native])
@@ -494,6 +495,26 @@ export function SystemDictationSettings({ openVocabulary, controls, native, lang
           </select>
         )}
       </SettingRow>
+      {(() => {
+        const lang = status.languages[0] || ""
+        const isDetect = !lang
+        const isEnglish = status.languages.length === 1 && lang.toLowerCase().split(/[-_]/)[0] === "en"
+        const detail = status.speechCleanup && speechCleanupStatus === "downloading"
+          ? t("Downloading 30 MB cleanup model. Dictation works normally during setup.")
+          : status.speechCleanup && speechCleanupStatus === "error"
+            ? t("Cleanup model is unavailable. Turn this setting off and on to retry.")
+            : status.speechCleanup && speechCleanupStatus === "unavailable"
+              ? t("On-device speech cleanup is unavailable on this platform.")
+              : status.speechCleanup && isDetect
+                ? t("Paused: dictation language is Detect automatically. Choose English to use cleanup.")
+                : status.speechCleanup && !isEnglish
+                  ? t("English only — paused for the current dictation language.")
+                  : t("Removes ums, restarts, and spoken corrections, and formats numbers, emails, and links (English only).")
+        return <SettingRow icon={Sparkles} title={t("Clean up what I say")} detail={detail}>
+          {labels => <input {...labels} type="checkbox" role="switch" checked={status.speechCleanup ?? false} disabled={pending}
+            onChange={event => void set("speechCleanup", event.target.checked)} />}
+        </SettingRow>
+      })()}
       <VocabularySetting saved={status.vocabularyEntries} onOpen={() => openVocabulary(false)} />
       <SettingRow icon={Mic} title={t("Microphone")} anchor="dictation-microphone"
         detail={fallbackMicrophone ? t("Using {microphone} for dictation.", { microphone: fallbackMicrophone })
@@ -820,6 +841,7 @@ function HistoryProcessing({ processing }: Pick<DictationHistoryEntry, "processi
   const summary = [
     typeof processing.model === "string" ? processing.model : "",
     milliseconds.format(processing.latencyMs),
+    fallbacks.includes("cleanup") && t("Cleanup fell back"),
     fallbacks.includes("rewrite") && t("Rewrite fell back"),
     fallbacks.includes("transformations") && t("Transformations fell back"),
   ].filter(Boolean).join(" · ")

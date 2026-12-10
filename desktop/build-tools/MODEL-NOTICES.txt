@@ -28,3 +28,8 @@ https://huggingface.co/cisco-ai/stupase/tree/539963f425ae201ac8c379b6480e3b182a4
 Rumble2 Flash for the bundled macOS Rust dictation helper
 Apache License 2.0. Q8_0 GGUF conversion by nicolamanzini. The bundle includes the conversion's LICENSE and NOTICE.
 https://huggingface.co/nicolamanzini/Rumble-2-Flash-transcribe-cpp-GGUF/tree/16579a78af16f526b0a949f8616d6038901686b0
+
+Hex Cleanup Tagger v3.1 (optional English dictation cleanup)
+Apache License 2.0. Fine-tuned from Answer.AI ModernBERT-base (Apache License 2.0). Downloaded on demand when enabled (Core ML package on macOS; INT8 ONNX model on Windows and Linux).
+https://github.com/anomalyco/hex/releases/tag/model-cleanup-tagger-3
+https://huggingface.co/answerdotai/ModernBERT-base

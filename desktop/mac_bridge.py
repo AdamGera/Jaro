@@ -1021,6 +1021,14 @@ class MacBridge:
                 stage_options["separate_tracks"] = "true"
             elif dictation and args.get("noiseCleanup") is True:
                 stage_options["noise_cleanup"] = "true"
+            if dictation and args.get("speechCleanup") is True:
+                langs = settings.get("language", ())
+                if len(langs) == 1 and str(langs[0]).strip().replace("_", "-").partition("-")[0].lower() in ("en", "english"):
+                    async def _warm_speech_cleanup():
+                        with contextlib.suppress(Exception):
+                            await self.api("POST", "native/speech-cleanup", params={"action": "warm"})
+
+                    asyncio.create_task(_warm_speech_cleanup())
             calendar = args.get("meetingCalendar") if meeting else None
             title = normalize_meeting_title(args["meetingTitle"]) if meeting and "meetingTitle" in args else None
             stage = await self.api("POST", "native/staging", params=stage_options, **({"json": calendar} if calendar else {}))
@@ -2641,6 +2649,8 @@ class MacBridge:
             return None
         if command == "jard.dictationCleanup":
             return await self.api("POST", "native/dictation-cleanup", params={"action": args.get("action", "status")})
+        if command == "jard.speechCleanup":
+            return await self.api("POST", "native/speech-cleanup", params={"action": args.get("action", "status")})
         if command == "jard.dictation":
             action = args.get("action")
             key = str(UUID(args["id"]))
@@ -2695,6 +2705,29 @@ class MacBridge:
                     result["speechRequestMs"] = speech_request_ms
                     if profile:
                         result["profile"] = profile.target
+                    speech_cleanup_enabled = args.get("speechCleanup") is True
+                    speech_cleanup_hook = None
+                    if speech_cleanup_enabled:
+                        async def speech_cleanup_hook(value):
+                            clean_started = monotonic()
+                            try:
+                                return await self.api(
+                                    "POST", "native/speech-cleanup/clean",
+                                    json={
+                                        "text": value,
+                                        "languages": list(params["language"]),
+                                        "vocabulary": list(vocabulary),
+                                        "asr": "qwen3",
+                                    },
+                                    timeout=2.0,
+                                )
+                            except Exception as exc:
+                                return {
+                                    "text": value,
+                                    "applied": False,
+                                    "latencyMs": round((monotonic() - clean_started) * 1000),
+                                    "fallback": str(exc) or "cleanup unavailable",
+                                }
                     if profile and (profile.steps or profile.corrections):
                         instruction = profile.instruction or settings.get("instruction", "")
                         script = settings.get("script") or ""
@@ -2723,6 +2756,7 @@ class MacBridge:
                             script_grants={key: key in allowed for key in CAPABILITIES},
                             script_runtime=self.helpers / "jaro-transforms",
                             script_context=script_context, languages=params["language"], cleanup_terms=vocabulary,
+                            speech_cleanup=speech_cleanup_hook,
                         )
                         result["processed"] = processed.text
                         if observation := processed.processing:
@@ -2731,6 +2765,25 @@ class MacBridge:
                             }
                             if observation.rewrite_attempted:
                                 result["processing"]["model"] = REWRITE_MODEL_NAME
+                        warning = " ".join(processed.warnings)
+                    elif speech_cleanup_enabled:
+                        default_steps = []
+                        if settings.get("fillerWords") is True:
+                            default_steps.append("fillers")
+                        if settings.get("spokenFormatting") is True:
+                            default_steps.append("format")
+                        if settings.get("replacements"):
+                            default_steps.append("replace")
+                        processed = await process_output(
+                            result["text"], tuple(default_steps), settings.get("replacements", ""),
+                            aliases=settings.get("aliases", ()), languages=params["language"],
+                            cleanup_terms=vocabulary, speech_cleanup=speech_cleanup_hook,
+                        )
+                        result["processed"] = processed.text
+                        if observation := processed.processing:
+                            result["processing"] = {
+                                "latencyMs": observation.latency_ms, "fallbacks": observation.fallbacks,
+                            }
                         warning = " ".join(processed.warnings)
                     if warning:
                         result["outputWarning"] = warning

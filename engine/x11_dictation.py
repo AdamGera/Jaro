@@ -617,16 +617,19 @@ class X11Dictation(LinuxDictation):
         await self.close_field()
 
     async def close(self):
-        await self.disable()
-        if self.paste is not None:
-            with suppress(OSError, error.DisplayError, error.ConnectionClosedError, error.XError):
-                await self.paste.hand_off()
-        if self.listener is not None:
-            self.listener.cancel()
-            await asyncio.gather(self.listener, return_exceptions=True)
-            self.listener = None
-        if self.display is not None:
-            with suppress(OSError, error.DisplayError, error.ConnectionClosedError):
-                self.display.close()
-            self.display = None
-        self.paste = None
+        try:
+            await self.disable()
+            if self.paste is not None:
+                with suppress(OSError, error.DisplayError, error.ConnectionClosedError, error.XError):
+                    await self.paste.hand_off()
+        finally:
+            await self.drain_history()
+            if self.listener is not None:
+                self.listener.cancel()
+                await asyncio.gather(self.listener, return_exceptions=True)
+                self.listener = None
+            if self.display is not None:
+                with suppress(OSError, error.DisplayError, error.ConnectionClosedError):
+                    self.display.close()
+                self.display = None
+            self.paste = None

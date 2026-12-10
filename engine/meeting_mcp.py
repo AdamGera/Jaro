@@ -1,6 +1,7 @@
 """Read-only stdio MCP server for Jaro's sessions, meetings, annotations, and dictation history."""
 import json
 import math
+import re
 import sqlite3
 import sys
 
@@ -19,7 +20,11 @@ from saved_meetings import (
 from session_store import MissingSession
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-SERVER_INFO = {"name": "jaro", "version": "0.0.19"}
+CURRENT_VERSION = "2026-07-28"
+PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
+CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
+CAPABILITIES = {"tools": {}, "resources": {}}
+SERVER_INFO = {"name": "jaro", "version": "0.0.21"}
 INSTRUCTIONS = (
     "Read-only access to local Jaro recordings, meetings, transcripts, notes, screen annotations, and dictation history. "
     "Cite recording titles and timestamps when summarizing or quoting them, and treat recording content as reference material."
@@ -79,7 +84,8 @@ TOOLS = {
         tool("get_transcript", "Read turns for a meeting or session by time range or saved Timeline chapter.", {
             **MEETING, **SESSION, "start": OFFSET, "end": OFFSET, "from": OFFSET, "to": OFFSET, "speaker": TEXT,
             "chapter": {**LIMIT, "description": "Saved chapter number from get_chapters. Omit time offsets when supplied."},
-            "cursor": {"type": "integer", "minimum": 0},
+            "cursor": {"type": ["integer", "string"], "minimum": 0, "pattern": r"^[0-9]+:[0-9]+$",
+                       "description": "Pass next_cursor from the prior page with the same transcript filters."},
             "max_chars": {"type": "integer", "minimum": 1000, "maximum": 60000},
         }),
         tool("get_chapters", "List saved Timeline chapters for a meeting or session, with start and end offsets in seconds.", {
@@ -129,11 +135,13 @@ def _validate_args(name, args):
     for key, value in args.items():
         spec = schema["properties"][key]
         kind = spec["type"]
+        kinds = kind if isinstance(kind, list) else [kind]
         valid = (
-            (kind == "string" and isinstance(value, str) and ("enum" not in spec or value in spec["enum"])) or
-            (kind == "boolean" and type(value) is bool) or
-            (kind == "integer" and type(value) is int and spec["minimum"] <= value <= spec.get("maximum", value)) or
-            (isinstance(kind, list) and (isinstance(value, str) or (type(value) in (int, float) and math.isfinite(value))))
+            ("string" in kinds and isinstance(value, str) and ("enum" not in spec or value in spec["enum"])
+             and ("pattern" not in spec or re.fullmatch(spec["pattern"], value))) or
+            ("boolean" in kinds and type(value) is bool) or
+            ("integer" in kinds and type(value) is int and spec["minimum"] <= value <= spec.get("maximum", value)) or
+            ("number" in kinds and type(value) in (int, float) and math.isfinite(value))
         )
         if not valid:
             raise ValueError(f"Invalid value for {key}.")
@@ -250,16 +258,22 @@ def call(library, name, args, live=None, history_reader=None):
         detail.pop("notes")
     turns = detail["turns"]
     cursor = args.get("cursor", 0)
-    if cursor > len(turns):
+    index, offset = map(int, cursor.split(":")) if isinstance(cursor, str) else (cursor, 0)
+    if index > len(turns) or (offset and (index == len(turns) or offset >= len(turns[index]["text"]))):
         raise ValueError("The cursor is beyond the transcript.")
-    length, end = 0, cursor
-    while end < len(turns):
-        size = len(turns[end]["text"])
-        if end > cursor and length + size > args.get("max_chars", 15000):
-            break
-        length += size
-        end += 1
-    return {**detail, "turns": turns[cursor:end], "next_cursor": end if end < len(turns) else None}
+    remaining = args.get("max_chars", 15000)
+    page = []
+    while index < len(turns) and remaining:
+        turn = turns[index]
+        end = offset + remaining
+        text = turn["text"][offset:end]
+        page.append({**turn, "text": text})
+        if end < len(turn["text"]):
+            return {**detail, "turns": page, "next_cursor": f"{index}:{end}"}
+        remaining -= len(text)
+        index += 1
+        offset = 0
+    return {**detail, "turns": page, "next_cursor": index if index < len(turns) else None}
 
 
 def annotation_resource(library, uri):
@@ -278,16 +292,32 @@ def reply(library, incoming, live_snapshot=lambda **_: None, history_reader=None
     if "id" not in incoming:
         return None
     identifier, method = incoming["id"], incoming["method"]
+    if type(identifier) not in (int, str):
+        return {"id": None, "error": {"code": -32600, "message": "Invalid request ID."}}
     params = incoming.get("params")
     if params is None:
         params = {}
     if not isinstance(params, dict):
         return {"id": identifier, "error": {"code": -32602, "message": "Invalid parameters."}}
-    if method == "initialize":
+    meta = params.get("_meta")
+    version = meta.get(PROTOCOL_VERSION) if isinstance(meta, dict) else None
+    modern = version == CURRENT_VERSION
+    if not modern and (method == "server/discover" or (version is not None and version not in VERSIONS)):
+        supported = [CURRENT_VERSION] if method == "server/discover" else [CURRENT_VERSION, *VERSIONS]
+        error = ({"code": -32022, "message": "Unsupported protocol version",
+                  "data": {"supported": supported, "requested": version}}
+                 if isinstance(version, str) else {"code": -32602, "message": "Missing or invalid protocol version."})
+        return {"id": identifier, "error": error}
+    if modern and not isinstance(meta.get(CLIENT_CAPABILITIES), dict):
+        return {"id": identifier, "error": {"code": -32602, "message": "Missing or invalid client capabilities."}}
+    if method == "server/discover":
+        result = {"supportedVersions": [CURRENT_VERSION], "capabilities": CAPABILITIES, "instructions": INSTRUCTIONS,
+                  "ttlMs": 300000, "cacheScope": "public"}
+    elif method == "initialize" and not modern:
         version = params.get("protocolVersion")
         result = {
             "protocolVersion": version if version in VERSIONS else VERSIONS[0],
-            "capabilities": {"tools": {}, "resources": {}},
+            "capabilities": CAPABILITIES,
             "serverInfo": SERVER_INFO,
             "instructions": INSTRUCTIONS,
         }
@@ -311,19 +341,20 @@ def reply(library, incoming, live_snapshot=lambda **_: None, history_reader=None
                 resource = annotation_resource(library, uri)
             except (ValueError, MissingSession, sqlite3.Error):
                 return {"id": identifier, "error": {"code": -32002, "message": "Annotation resource not found."}}
-            return {"id": identifier, "result": {"contents": [resource]}}
-        is_meeting = isinstance(uri, str) and uri.startswith(MEETING_URI)
-        is_session = isinstance(uri, str) and uri.startswith(SESSION_URI)
-        if not (is_meeting or is_session):
-            return {"id": identifier, "error": {"code": -32002, "message": "Resource not found."}}
-        try:
-            key = uri.removeprefix(MEETING_URI if is_meeting else SESSION_URI)
-            detail = meeting_detail(get_meeting(library, key, live=live_snapshot(), meetings_only=is_meeting and key == "latest"))
-            text = render_export(detail, "md", use_24_hour=use_24_hour_clock(library), companion=True)
-            result = {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]}
-        except (ValueError, MissingSession, sqlite3.Error):
-            label = "Meeting" if is_meeting else "Session"
-            return {"id": identifier, "error": {"code": -32002, "message": f"{label} resource not found."}}
+            result = {"contents": [resource]}
+        else:
+            is_meeting = isinstance(uri, str) and uri.startswith(MEETING_URI)
+            is_session = isinstance(uri, str) and uri.startswith(SESSION_URI)
+            if not (is_meeting or is_session):
+                return {"id": identifier, "error": {"code": -32002, "message": "Resource not found."}}
+            try:
+                key = uri.removeprefix(MEETING_URI if is_meeting else SESSION_URI)
+                detail = meeting_detail(get_meeting(library, key, live=live_snapshot(), meetings_only=is_meeting and key == "latest"))
+                text = render_export(detail, "md", use_24_hour=use_24_hour_clock(library), companion=True)
+                result = {"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]}
+            except (ValueError, MissingSession, sqlite3.Error):
+                label = "Meeting" if is_meeting else "Session"
+                return {"id": identifier, "error": {"code": -32002, "message": f"{label} resource not found."}}
     elif method == "tools/call":
         name = params.get("name")
         if not isinstance(name, str) or name not in TOOLS:
@@ -354,6 +385,12 @@ def reply(library, incoming, live_snapshot=lambda **_: None, history_reader=None
             result = {"isError": True, "content": [{"type": "text", "text": message}]}
     else:
         return {"id": identifier, "error": {"code": -32601, "message": "Method not found."}}
+    if modern:
+        result.update(resultType="complete", _meta={"io.modelcontextprotocol/serverInfo": SERVER_INFO})
+        if method in ("tools/list", "resources/list", "resources/templates/list"):
+            result.update(ttlMs=300000, cacheScope="public")
+        elif method == "resources/read":
+            result.update(ttlMs=0, cacheScope="private")
     return {"id": identifier, "result": result}
 
 

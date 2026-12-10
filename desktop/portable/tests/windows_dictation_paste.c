@@ -86,10 +86,11 @@ bool dictation_activity_name(const char *token, char name[64]) {
 }
 
 static int attempt_with_activity(PasteClipboard *clipboard, DictationTarget target, const volatile LONG *activity) {
-    HGLOBAL text = transcript_data("fixture dictation", sizeof("fixture dictation") - 1);
+    size_t chars = 0;
+    WCHAR *text = decode_transcript("fixture dictation", sizeof("fixture dictation") - 1, &chars);
     assert(text);
-    int result = paste_dictation(clipboard, &text, target, false, activity, 0);
-    if (text) GlobalFree(text);
+    int result = paste_dictation(clipboard, &text, chars, target, false, activity, 0);
+    free(text);
     return result;
 }
 
@@ -116,25 +117,145 @@ static void put_large_clipboard(HWND owner, UINT format) {
     assert(CloseClipboard());
 }
 
+typedef struct {
+    HANDLE opened;
+    DWORD hold_ms;
+    bool read_text;
+    WCHAR received[64];
+} ContentionReader;
+
+static DWORD WINAPI hold_clipboard_reader(void *context) {
+    ContentionReader *reader = context;
+    assert(OpenClipboard(NULL));
+    SetEvent(reader->opened);
+    Sleep(reader->hold_ms);
+    if (reader->read_text) {
+        HGLOBAL data = GetClipboardData(CF_UNICODETEXT);
+        assert(data);
+        const WCHAR *text = GlobalLock(data);
+        assert(text);
+        wcsncpy(reader->received, text, ARRAYSIZE(reader->received) - 1);
+        reader->received[ARRAYSIZE(reader->received) - 1] = 0;
+        GlobalUnlock(data);
+    }
+    assert(CloseClipboard());
+    return 0;
+}
+
+static void test_delayed_render_and_restore_contention(PasteClipboard *clipboard) {
+    // 1. Late reader triggers WM_RENDERFORMAT while try_restore_clipboard is waiting to open the clipboard.
+    put_text(external_owner, L"previous clipboard");
+    assert(attempt(clipboard, frontend) == 0);
+    assert(clipboard->delayed && !clipboard->rendered && clipboard->pending_text != NULL);
+
+    ContentionReader late_reader = {
+        .opened = CreateEventW(NULL, TRUE, FALSE, NULL),
+        .hold_ms = 25,
+        .read_text = true,
+    };
+    assert(late_reader.opened);
+    HANDLE thread = CreateThread(NULL, 0, hold_clipboard_reader, &late_reader, 0, NULL);
+    assert(thread);
+    assert(WaitForSingleObject(late_reader.opened, 2000) == WAIT_OBJECT_0);
+    // Must pump WM_RENDERFORMAT during OpenClipboard contention and preserve the original clipboard.
+    assert(!try_restore_clipboard(clipboard));
+    assert(WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0);
+    CloseHandle(thread);
+    CloseHandle(late_reader.opened);
+    assert(!wcscmp(late_reader.received, L"fixture dictation"));
+    assert(clipboard->rendered && clipboard->original.length > 0 && clipboard->restore_at > 0);
+    clipboard->restore_at = 1;
+    assert(try_restore_clipboard(clipboard));
+    expect_text(external_owner, L"previous clipboard");
+
+    // 2. Contention longer than open_clipboard retries preserves both pending text and original clipboard.
+    put_text(external_owner, L"keep across contention");
+    assert(attempt(clipboard, frontend) == 0);
+    assert(clipboard->delayed && !clipboard->rendered && clipboard->pending_text != NULL);
+
+    ContentionReader holder = {
+        .opened = CreateEventW(NULL, TRUE, FALSE, NULL),
+        .hold_ms = 220,
+        .read_text = false,
+    };
+    assert(holder.opened);
+    thread = CreateThread(NULL, 0, hold_clipboard_reader, &holder, 0, NULL);
+    assert(thread);
+    assert(WaitForSingleObject(holder.opened, 2000) == WAIT_OBJECT_0);
+    assert(!try_restore_clipboard(clipboard));
+    assert(clipboard->original.length > 0 && clipboard->pending_text != NULL && clipboard->restore_at > 0);
+    assert(WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0);
+    CloseHandle(thread);
+    CloseHandle(holder.opened);
+    expect_text(external_owner, L"fixture dictation");
+    assert(clipboard->rendered);
+    clipboard->restore_at = 1;
+    assert(try_restore_clipboard(clipboard));
+    expect_text(external_owner, L"keep across contention");
+
+    // 3. Worker shutdown while a reader holds the clipboard past 500 ms and reads delayed text.
+    put_text(external_owner, L"saved across reader quit");
+    assert(attempt(clipboard, frontend) == 0);
+    assert(clipboard->delayed && !clipboard->rendered && clipboard->pending_text != NULL);
+    ContentionReader shutdown_reader = {
+        .opened = CreateEventW(NULL, TRUE, FALSE, NULL),
+        .hold_ms = 700,
+        .read_text = true,
+    };
+    assert(shutdown_reader.opened);
+    thread = CreateThread(NULL, 0, hold_clipboard_reader, &shutdown_reader, 0, NULL);
+    assert(thread);
+    assert(WaitForSingleObject(shutdown_reader.opened, 2000) == WAIT_OBJECT_0);
+    finish_clipboard_shutdown(clipboard);
+    assert(WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0);
+    CloseHandle(thread);
+    CloseHandle(shutdown_reader.opened);
+    assert(!wcscmp(shutdown_reader.received, L"fixture dictation"));
+    assert(!clipboard->restore_at && !clipboard->original.length && !clipboard->pending_text);
+    expect_text(external_owner, L"saved across reader quit");
+
+    // 4. Worker shutdown while another app holds the clipboard past 500 ms without reading.
+    put_text(external_owner, L"saved across silent quit");
+    assert(attempt(clipboard, frontend) == 0);
+    ContentionReader shutdown_holder = {
+        .opened = CreateEventW(NULL, TRUE, FALSE, NULL),
+        .hold_ms = 700,
+        .read_text = false,
+    };
+    assert(shutdown_holder.opened);
+    thread = CreateThread(NULL, 0, hold_clipboard_reader, &shutdown_holder, 0, NULL);
+    assert(thread);
+    assert(WaitForSingleObject(shutdown_holder.opened, 2000) == WAIT_OBJECT_0);
+    finish_clipboard_shutdown(clipboard);
+    assert(WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0);
+    CloseHandle(thread);
+    CloseHandle(shutdown_holder.opened);
+    assert(!clipboard->restore_at && !clipboard->original.length && !clipboard->pending_text);
+    expect_text(external_owner, L"saved across silent quit");
+}
+
 int main(void) {
     assert(SUCCEEDED(OleInitialize(NULL)));
     const HINSTANCE instance = GetModuleHandleW(NULL);
-    HWND owner = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, instance, NULL);
+    PasteClipboard clipboard = {0};
+    HWND owner = clipboard.owner = create_clipboard_owner(&clipboard);
     external_owner = CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, instance, NULL);
     assert(owner && external_owner);
     frontend = (DictationTarget){owner, owner, GetCurrentProcessId()};
-    PasteClipboard clipboard = {.owner = owner};
 
     put_text(external_owner, L"previous clipboard");
     assert(attempt(&clipboard, frontend) == 0);
-    expect_text(owner, L"fixture dictation");
-    assert(clipboard.restore_at);
+    assert(clipboard.delayed && !clipboard.rendered && clipboard.pending_text != NULL);
+    expect_text(external_owner, L"fixture dictation");
+    assert(clipboard.rendered && clipboard.restore_at);
     restore_clipboard(&clipboard);
     expect_text(owner, L"previous clipboard");
 
+    test_delayed_render_and_restore_contention(&clipboard);
+
     block_input = true;
     assert(attempt(&clipboard, frontend) == PASTE_COPIED);
-    assert(!clipboard.restore_at && !clipboard.original.length);
+    assert(!clipboard.restore_at && !clipboard.original.length && !clipboard.pending_text);
     restore_clipboard(&clipboard);
     expect_text(owner, L"fixture dictation");
 
@@ -189,6 +310,7 @@ int main(void) {
         assert(!IsClipboardFormatAvailable(large_format));
         assert_private_copy(owner, L"CanIncludeInClipboardHistory");
         assert_private_copy(owner, L"CanUploadToCloudClipboard");
+        assert_private_copy(owner, L"ExcludeClipboardContentFromMonitorProcessing");
 
         HWND editor = CreateWindowExW(0, L"Edit", L"", WS_CHILD, 0, 0, 10, 10, shell_window, NULL, instance, NULL);
         assert(editor);
@@ -230,12 +352,13 @@ int main(void) {
     expect_text(owner, L"take without a window");
     assert_private_copy(owner, L"CanIncludeInClipboardHistory");
     assert_private_copy(owner, L"CanUploadToCloudClipboard");
+    assert_private_copy(owner, L"ExcludeClipboardContentFromMonitorProcessing");
     UnmapViewOfFile(activity);
     CloseHandle(activity_mapping);
 
     DestroyWindow(external_owner);
     DestroyWindow(owner);
     OleUninitialize();
-    puts("Windows paste restores the prior clipboard and copies privately for blocked targets and shell surfaces.");
+    puts("Windows paste supports delayed rendering, survives restore contention, and copies privately for blocked targets.");
     return 0;
 }

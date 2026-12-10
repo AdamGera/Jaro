@@ -11,18 +11,20 @@ import re
 import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
+import threading
 from time import monotonic, time
 from uuid import uuid4
 
 from starlette.concurrency import run_in_threadpool
 
+from cleanup_v3 import SpeechCleanupManager, english_only_language, platform_backend
 from desktop_clipboard import copy_text
 from profile_applications import profile_aliases
-from dictation_output import (dictation_vocabulary_aliases, merge_vocabulary, parse_portable_profiles, process,
+from dictation_output import (dictation_vocabulary_aliases, merge_vocabulary, numbers_only, parse_portable_profiles, process,
                               profile_for, rewrite_locally)
 from portable_audio_control import AudioPreferences, DictationAudio
 from recording_power import keep_awake_until
-from portable_capture import SAMPLE_RATE, CaptureEndedBeforeAudio, CaptureError
+from portable_capture import BLUETOOTH_CUE_TIMEOUT, SAMPLE_RATE, CaptureEndedBeforeAudio, CaptureError
 from portable_dictation_history import DEFAULT
 from portable_dictation_sounds import DONE_STYLES, DictationSounds, SoundPreferences
 from rumble_model import LANGUAGES
@@ -34,6 +36,9 @@ MICROPHONE_RETRY_DELAY = .15
 DONE_DELAY = 2
 PASTE_SENT = "Paste shortcut sent."
 MAX_PENDING = 8
+HISTORY_LANE_LIMIT = 16
+HISTORY_RETRY_LIMIT = 2
+HISTORY_RETRY_DELAY = .05
 QUEUE_FULL = "Finish the queued dictations before starting another."
 SENTENCE_WORDS = frozenset("a an and as because but for if nor or so the then though to when while yet".split())
 
@@ -63,6 +68,22 @@ class OutputContext:
 
 
 @dataclass
+class _PendingHistoryWrite:
+    key: str
+    entry: dict
+    folder: TemporaryDirectory | None
+    path: Path | None
+    printed: bool
+    generation: int
+
+
+@dataclass
+class _PendingHistoryClear:
+    generation: int
+    done: asyncio.Future
+
+
+@dataclass
 class DictationJob:
     folder: TemporaryDirectory
     path: Path
@@ -80,6 +101,7 @@ class DictationJob:
     captured_at: float
     done: asyncio.Event
     raw: bool = False
+    speech_cleanup: bool = False
     printed: asyncio.Future | None = None
     browser_host: str = ""
 
@@ -109,17 +131,30 @@ def output_vocabulary(entries, profile):
 
 
 async def transform_output(state, text, entries, replacements, profile, *, application="", browser_host="", preview=False,
-                           languages=()):
+                           languages=(), speech_cleanup=False):
     rewrite = None
     if profile and "rewrite" in profile.steps and not preview:
         async def rewrite(value):
             return await rewrite_locally(state.insights, value, profile.instruction, output_vocabulary(entries, profile),
                                          profile.deadline, application=application, browser_host=browser_host)
 
+    cleanup_hook = None
+    if speech_cleanup and not preview:
+        manager = getattr(state, "speech_cleanup", None)
+        if manager is None and getattr(state, "library", None) is not None:
+            manager = state.speech_cleanup = SpeechCleanupManager(state.library.root)
+        if manager is not None:
+            vocab = output_vocabulary(entries, profile)
+            async def cleanup_hook(value):
+                return await manager.clean(
+                    value, languages=languages, vocabulary=vocab, is_numbers_only=numbers_only(value),
+                )
+
     return await process(text, profile.steps if profile else (), rewrite=rewrite, builtins_only=preview,
                          global_corrections=replacements, corrections=profile.corrections if profile else "",
                          aliases=dictation_vocabulary_aliases(entries), languages=languages,
-                         cleanup_terms=output_vocabulary(entries, profile) if profile and "cleanup-speech" in profile.steps else ())
+                         cleanup_terms=output_vocabulary(entries, profile) if profile and "cleanup-speech" in profile.steps else (),
+                         speech_cleanup=cleanup_hook)
 
 
 class PortableDictation:
@@ -139,6 +174,14 @@ class PortableDictation:
         self.folder = None
         self.jobs = deque()
         self.output_task = None
+        self.history_queue = deque()
+        self.history_pending_ids = set()
+        self.history_task = None
+        self.history_error = ""
+        self.history_error_key = None
+        self.last_take_key = None
+        self._history_state_lock = threading.Lock()
+        self._cue_wait_task = None
         self.committing = False
         self.canceling = False
         self.capture_idle = asyncio.Event()
@@ -148,12 +191,18 @@ class PortableDictation:
         self.last_raw = False
         self.last_id = None
         self.last_clear_epoch = DEFAULT["clearEpoch"]
+        self.db_clear_epoch = DEFAULT["clearEpoch"]
+        self.clear_generation = 0
+        self.committed_clear_generation = 0
+        self.last_generation = 0
+        self.pending_clear_count = 0
         self.microphone = ""
         self.microphone_fallback = False
         self.language = ""
         self.capture_languages = ()
         self.capture_raw = False
         self.noise_cleanup = False
+        self.speech_cleanup = False
         self.boost_microphone = False
         self.capture_voice_input = {}
         self.capture_output = ([], "", [], {})
@@ -182,6 +231,7 @@ class PortableDictation:
             preferences, _ = history.status()
             self.terminal = bool(preferences["terminal"])
             self.last_clear_epoch = preferences["clearEpoch"]
+            self.db_clear_epoch = preferences["clearEpoch"]
         except HISTORY_ERRORS:
             self.terminal = False
         try:
@@ -197,6 +247,7 @@ class PortableDictation:
         try:
             voice = history.voice_input()
             self.noise_cleanup = voice["noiseCleanup"]
+            self.speech_cleanup = voice.get("speechCleanup", False)
             self.boost_microphone = voice["boostMicrophone"]
         except HISTORY_ERRORS:
             logger.warning("Could not read the dictation voice input preferences.", exc_info=True)
@@ -265,16 +316,37 @@ class PortableDictation:
                                        or (not self.jobs and self.phase == "idle" and action is not None and not action.done()))
 
     def snapshot(self):
-        text, key, epoch = self.text, self.last_id, self.last_clear_epoch
+        with self._history_state_lock:
+            text, key, epoch, generation = self.text, self.last_id, self.last_clear_epoch, self.last_generation
+            pending = key is not None and key in self.history_pending_ids
+            committed_generation = self.committed_clear_generation
+            max_expected_epoch = self.db_clear_epoch + self.pending_clear_count
         try:
-            settings, saved = self.history.status(key, required=True)
-            if not saved or epoch != settings["clearEpoch"]:
+            settings, saved = self.history.status(None if pending else key, required=True)
+            with self._history_state_lock:
+                if not self.pending_clear_count and settings["clearEpoch"] > self.db_clear_epoch:
+                    self.db_clear_epoch = settings["clearEpoch"]
+            if pending:
+                cleared = generation < committed_generation or settings["clearEpoch"] > max_expected_epoch
+            else:
+                cleared = epoch is None or epoch != settings["clearEpoch"]
+            if (not pending and not saved) or cleared:
                 text = ""
             history_available = True
         except HISTORY_ERRORS:
             settings, history_available = DEFAULT, False
             text = ""
         cleanup = getattr(self.state, "stupase_cleanup", None)
+        try:
+            speech_cleanup = self._speech_cleanup_manager()
+            speech_cleanup_status = (
+                speech_cleanup.status()
+                if speech_cleanup is not None
+                else ("unavailable" if platform_backend() is None else "notInstalled")
+            )
+        except Exception:
+            logger.debug("Could not read speech cleanup status.", exc_info=True)
+            speech_cleanup_status = "error"
         return {"enabled": self.enabled, "platform": self.platform, "shortcut": self.shortcut,
                 "shortcutRequested": self.shortcut_requested,
                 "authorizing": self.authorizing, "configurable": self.configurable,
@@ -289,10 +361,18 @@ class PortableDictation:
                 "soundAvailable": self.sounds.available,
                 "otherAudio": self.audio_preferences.behavior, "otherAudioPercent": self.audio_preferences.percent,
                 "otherAudioModes": self.audio_control.modes,
-                "noiseCleanup": self.noise_cleanup, "boostMicrophone": self.boost_microphone,
+                "noiseCleanup": self.noise_cleanup, "speechCleanup": self.speech_cleanup,
+                "boostMicrophone": self.boost_microphone,
                 "cleanupStatus": cleanup.status() if self.noise_cleanup and cleanup is not None else "notInstalled",
+                "speechCleanupStatus": speech_cleanup_status,
                 "text": text, "terminal": self.terminal, "retention": settings["retention"],
                 "historyRevision": settings["revision"], "historyAvailable": history_available}
+
+    def _speech_cleanup_manager(self):
+        manager = getattr(self.state, "speech_cleanup", None)
+        if manager is None and getattr(self.state, "library", None) is not None:
+            manager = self.state.speech_cleanup = SpeechCleanupManager(self.state.library.root)
+        return manager
 
     async def remember_shortcut(self, enabled):
         if self.shortcut_requested is enabled:
@@ -312,29 +392,161 @@ class PortableDictation:
     async def output_context(self, read_site, *, annotation=False):
         return OutputContext(self.application)
 
-    async def retain(self, result, job):
+    def pending_paste_entries(self, clear_epoch):
+        with self._history_state_lock:
+            items = list(self.history_queue)
+            committed_generation = self.committed_clear_generation
+            max_expected_epoch = self.db_clear_epoch + self.pending_clear_count
+        if clear_epoch > max_expected_epoch:
+            return []
+        return [
+            (item.key, item.entry["text"])
+            for item in reversed(items)
+            if isinstance(item, _PendingHistoryWrite)
+            and not item.printed
+            and item.entry["text"]
+            and item.generation >= committed_generation
+        ]
+
+    async def admit_history(self, result, job):
         text = result["text"]
+        raw = result.get("raw", "")
         key = str(uuid4())
-        entry = {"id": key, "time": job.captured_at, "text": text, "app": job.application,
+        entry = {"id": key, "time": job.captured_at, "text": text, "raw": raw, "app": job.application,
                  "kind": "printed" if job.printed is not None else "raw" if job.raw else "dictation",
                  "seconds": job.frames / SAMPLE_RATE, "inferenceMs": result["inferenceMs"],
                  "totalMs": round((monotonic() - job.started) * 1000)}
+        if len(self.history_queue) >= HISTORY_LANE_LIMIT:
+            await self.drain_history()
+        folder = getattr(job, "folder", None)
+        if folder is not None:
+            job.folder = None
+        with self._history_state_lock:
+            generation = self.clear_generation
+            self.last_take_key = key
+            if job.printed is None:
+                self.text, self.last_id = text, key
+                self.last_generation, self.last_clear_epoch = generation, None
+                self.last_raw = job.raw
+            item = _PendingHistoryWrite(key, entry, folder, job.path, job.printed is not None, generation)
+            self.history_queue.append(item)
+            self.history_pending_ids.add(key)
+        if self.history_task is None or self.history_task.done():
+            self.history_task = asyncio.create_task(self.run_history_lane())
+        return key
 
-        def save():
-            epoch = self.last_clear_epoch
+    async def clear_history(self):
+        done = asyncio.get_running_loop().create_future()
+        with self._history_state_lock:
+            self.clear_generation += 1
+            generation = self.clear_generation
+            self.pending_clear_count += 1
+            self.history_queue.append(_PendingHistoryClear(generation, done))
+        if self.history_task is None or self.history_task.done():
+            self.history_task = asyncio.create_task(self.run_history_lane())
+        return await asyncio.shield(done)
+
+    def _execute_clear(self):
+        clear_with_epoch = getattr(self.history, "_remove_with_epoch", None)
+        if callable(clear_with_epoch):
+            return clear_with_epoch(None)
+        removed = self.history.remove()
+        settings, _ = self.history.status(required=True)
+        return removed, settings["clearEpoch"]
+
+    async def _commit_history_clear(self, item):
+        for attempt in range(HISTORY_RETRY_LIMIT + 1):
             try:
-                epoch = self.history.status(required=True)[0]["clearEpoch"]
-                saved, epoch = self.history.record(entry, job.path, clear_epoch=epoch)
-                return saved, epoch, ""
-            except HISTORY_ERRORS:
-                logger.warning("Could not retain the dictation.", exc_info=True)
-                return False, epoch, "Could not save dictation history."
+                removed, epoch = await run_in_threadpool(self._execute_clear)
+            except HISTORY_ERRORS as failure:
+                if attempt < HISTORY_RETRY_LIMIT:
+                    await asyncio.sleep(HISTORY_RETRY_DELAY)
+                    continue
+                if not item.done.done():
+                    item.done.set_exception(failure)
+                return
+            with self._history_state_lock:
+                if item.generation > self.committed_clear_generation:
+                    self.committed_clear_generation = item.generation
+                if epoch > self.db_clear_epoch:
+                    self.db_clear_epoch = epoch
+                if self.last_generation < item.generation:
+                    self.text, self.last_id, self.last_clear_epoch = "", None, epoch
+                    self.last_generation = item.generation
+            if not item.done.done():
+                item.done.set_result(removed)
+            return
 
-        saved, epoch, warning = await run_in_threadpool(save)
-        if job.printed is None:
-            self.text, self.last_id, self.last_clear_epoch = text, key if saved else None, epoch
-            self.last_raw = job.raw
-        return warning
+    async def _commit_history_item(self, item):
+        with self._history_state_lock:
+            expected_epoch = self.db_clear_epoch
+        for attempt in range(HISTORY_RETRY_LIMIT + 1):
+            try:
+                saved, epoch = await run_in_threadpool(
+                    self.history.record, item.entry, item.path, clear_epoch=expected_epoch,
+                )
+            except HISTORY_ERRORS:
+                if attempt < HISTORY_RETRY_LIMIT:
+                    await asyncio.sleep(HISTORY_RETRY_DELAY)
+                    continue
+                logger.warning("Could not retain dictation %s.", item.key, exc_info=True)
+                with self._history_state_lock:
+                    self.history_error = "Could not save dictation history."
+                    self.history_error_key = item.key
+                    if not item.printed and self.last_id == item.key:
+                        self.last_id = None
+                        self.last_clear_epoch = expected_epoch
+                    should_append = (self.last_take_key == item.key and not self.committing
+                                     and self.history_error not in self.feedback)
+                if should_append:
+                    self.feedback = " ".join(filter(None, (self.feedback, self.history_error)))
+                return
+            cleared = not saved and epoch != expected_epoch
+            with self._history_state_lock:
+                if epoch > self.db_clear_epoch:
+                    self.db_clear_epoch = epoch
+                if not item.printed and self.last_id == item.key:
+                    if cleared or item.generation < self.committed_clear_generation:
+                        self.text, self.last_id, self.last_clear_epoch = "", None, epoch
+                    else:
+                        self.last_id = item.key if saved else None
+                        self.last_clear_epoch = epoch
+                if saved and (self.history_error_key == item.key or self.last_take_key == item.key):
+                    self.history_error = ""
+                    self.history_error_key = None
+            return
+
+    async def run_history_lane(self):
+        while self.history_queue:
+            item = self.history_queue[0]
+            if isinstance(item, _PendingHistoryClear):
+                try:
+                    await self._commit_history_clear(item)
+                finally:
+                    with self._history_state_lock:
+                        self.history_queue.popleft()
+                        self.pending_clear_count -= 1
+                continue
+            try:
+                await self._commit_history_item(item)
+            finally:
+                with self._history_state_lock:
+                    self.history_queue.popleft()
+                    self.history_pending_ids.discard(item.key)
+                if item.folder is not None:
+                    item.folder.cleanup()
+
+    async def drain_history(self):
+        while self.history_task is not None and not self.history_task.done():
+            await asyncio.shield(self.history_task)
+
+    async def retain(self, result, job):
+        key = await self.admit_history(result, job)
+        await self.drain_history()
+        return self.history_error if self.history_error_key == key else ""
+
+    async def close(self):
+        await self.drain_history()
 
     def recording_ended(self, worker):
         if self.capture is not None and self.capture.worker is worker and self.phase == "recording":
@@ -450,11 +662,35 @@ class PortableDictation:
             return (self.capture is capture and self.phase == "recording"
                     and (while_valid is None or while_valid()))
 
-        ready = None if recording_system_audio(self.state) else self.audio_control.begin(
+        audio_ready = None if recording_system_audio(self.state) else self.audio_control.begin(
             self.audio_preferences, delay=delay,
             while_valid=lambda: active() and not recording_system_audio(self.state))
         if capture is not None and (self.wake_guard is None or self.wake_guard.done()):
             self.wake_guard = keep_awake_until(capture.worker, "Jaro is taking dictation", delay=delay, while_valid=active)
+        if self._cue_wait_task is not None and not self._cue_wait_task.done():
+            self._cue_wait_task.cancel()
+        ready = audio_ready
+        usable = getattr(capture, "usable_audio", None)
+        if (capture is not None and getattr(capture, "bluetooth_microphone", False)
+                and usable is not None and not usable.is_set()):
+            cue_ready = asyncio.Event()
+
+            async def wait_bluetooth_cue():
+                try:
+                    if audio_ready is not None:
+                        await audio_ready.wait()
+                    elif delay:
+                        await asyncio.sleep(delay)
+                    if not active():
+                        return
+                    if not usable.is_set():
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(usable.wait(), BLUETOOTH_CUE_TIMEOUT)
+                finally:
+                    cue_ready.set()
+
+            self._cue_wait_task = asyncio.create_task(wait_bluetooth_cue())
+            ready = cue_ready
         self.sounds.play("start", self.capture_sound, delay=delay, while_valid=active, ready=ready)
 
     async def toggle(self, *, released_at=None, raw=False, printed=None):
@@ -488,6 +724,10 @@ class PortableDictation:
             self.capture_raw = raw
             self.capture_voice_input = {"noise_cleanup": self.noise_cleanup, "boost": self.boost_microphone}
             self.capture_output = self.vocabulary_entries, self.replacements, self.profiles, self.app_aliases
+            self.capture_speech_cleanup = self.speech_cleanup
+            if self.speech_cleanup and not raw and english_only_language(self.capture_languages):
+                if (mgr := self._speech_cleanup_manager()) is not None:
+                    mgr.warm()
             self.microphone_fallback = False
             try:
                 await self.start_microphone("speech.wav", microphone, meter=meter)
@@ -563,7 +803,8 @@ class PortableDictation:
             self.copy_interrupted_text if capture.interrupted else self.prepare_delivery(raw=self.capture_raw),
             self.capture_sound,
             capture.interrupted, self.microphone_fallback, started, monotonic(), captured_at, asyncio.Event(),
-            raw=self.capture_raw, printed=printed, browser_host=host,
+            raw=self.capture_raw, speech_cleanup=getattr(self, "capture_speech_cleanup", False),
+            printed=printed, browser_host=host,
         )
         self.folder = None
         try:
@@ -590,7 +831,8 @@ class PortableDictation:
                 self.committing = False
                 self.jobs.popleft()
                 self.update_cancel_shortcut()
-                job.folder.cleanup()
+                if job.folder is not None:
+                    job.folder.cleanup()
                 try:
                     if not self.jobs and self._capture_phase == "idle" and self.capture is None:
                         self.clear_focus()
@@ -604,20 +846,24 @@ class PortableDictation:
         # None asks the decoder to use the library vocabulary. Raw must explicitly use no terms.
         terms = () if job.raw else (output_vocabulary(vocabulary, profile) or None)
         result = await self.transcribe(self.state, job.path, job.languages, vocabulary=terms, **job.voice)
-        text = result["text"]
+        raw_text = result["text"]
+        text = raw_text
         warnings = ()
         if job.raw:
             text = text.strip()
-            result = {**result, "text": text}
-        elif text and (vocabulary or replacements or profile):
+            result = {**result, "text": text, "raw": raw_text.strip()}
+        elif text and (vocabulary or replacements or profile or job.speech_cleanup):
             output = await transform_output(self.state, text, vocabulary, replacements, profile,
-                                            application=job.application, browser_host=job.browser_host, languages=job.languages)
+                                            application=job.application, browser_host=job.browser_host, languages=job.languages,
+                                            speech_cleanup=job.speech_cleanup)
             text, warnings = output.text, output.warnings
             if not text:
                 self.feedback = "Nothing left to paste after applying the output settings."
                 resolve_print(job.printed, {"error": self.feedback})
                 return
-            result = {**result, "text": text}
+            result = {**result, "text": text, "raw": raw_text.strip()}
+        else:
+            result = {**result, "raw": raw_text.strip()}
         # Do not send paste shortcuts or play completion cues into a newer capture.
         while self._capture_phase != "idle":
             await self.capture_idle.wait()
@@ -625,15 +871,19 @@ class PortableDictation:
         if text:
             self.committing = True
             self.update_cancel_shortcut()
-            history_error = await self.retain(result, job)
-            if job.printed is not None:
-                self.feedback = "Returned dictation to the command."
-                resolve_print(job.printed, {"status": "transcript", "text": text})
-            else:
-                self.feedback = await job.delivery(text)
-            if self.feedback == PASTE_SENT and job.sound.style in DONE_STYLES and monotonic() - job.stopped >= DONE_DELAY:
-                final_cue = "done"
-            self.feedback = " ".join(filter(None, (self.feedback, history_error, *warnings)))
+            try:
+                take_key = await self.admit_history(result, job)
+                if job.printed is not None:
+                    self.feedback = "Returned dictation to the command."
+                    resolve_print(job.printed, {"status": "transcript", "text": text})
+                else:
+                    self.feedback = await job.delivery(text)
+                if self.feedback == PASTE_SENT and job.sound.style in DONE_STYLES and monotonic() - job.stopped >= DONE_DELAY:
+                    final_cue = "done"
+                history_error = self.history_error if take_key is not None and self.history_error_key == take_key else ""
+                self.feedback = " ".join(filter(None, (self.feedback, history_error, *warnings)))
+            finally:
+                self.committing = False
         else:
             self.feedback = ("Microphone interrupted before Jaro could recover any speech."
                              if job.interrupted else "No speech detected.")
@@ -662,6 +912,9 @@ class PortableDictation:
             capture, self.capture = self.capture, None
             with suppress(OSError):
                 await capture.stop()
+        if self._cue_wait_task is not None and not self._cue_wait_task.done():
+            self._cue_wait_task.cancel()
+        self._cue_wait_task = None
         self.audio_control.release()
         self.wake_guard = None
         if self.folder is not None:
@@ -708,7 +961,8 @@ class PortableDictation:
 
     @staticmethod
     def drop_job(job):
-        job.folder.cleanup()
+        if job.folder is not None:
+            job.folder.cleanup()
         resolve_print(job.printed, {"error": "Dictation canceled."})
         job.done.set()
 

@@ -1,6 +1,6 @@
 # Roadmap
 
-Jaro is a macOS and Linux desktop app with local transcription, system-wide dictation, searchable dictation history, meeting recordings and notes, and a local TypeScript SDK. The desktop builds also include annotated screen capture and a signed updater. See the [user and developer guides](docs/README.md) for current entry points.
+Jaro is a macOS, Linux, and Windows (beta) desktop app with local transcription, system-wide dictation, searchable dictation history, meeting recordings and notes, and a local TypeScript SDK. The desktop builds also include annotated screen capture and a signed updater. See the [user and developer guides](docs/README.md) for current entry points.
 
 ## Verify core macOS workflows
 
@@ -20,4 +20,4 @@ controls, and additional meeting and capture workflows with Jaro's local models.
 - Verify iOS signing and the App Group. Verify Android release signing and upgrading in place.
 - Track Rumble2 Flash integration per mobile platform through device memory, latency, battery, and offline checks. See the [mobile build and release guides](mobile/README.md) for the current speech engines.
 
-Published desktop builds cover Apple Silicon macOS, Debian 13 x64, and Ubuntu 24.04 LTS x64. The Windows 11 x64 build is in validation.
+Published desktop builds cover Apple Silicon macOS, Debian 13 x64, and Ubuntu 24.04 LTS x64, with Windows 11 x64 preparing for beta release (pending final signed installer and native Windows 11 hardware smoke checks).

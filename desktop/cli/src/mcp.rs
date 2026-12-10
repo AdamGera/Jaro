@@ -17,6 +17,9 @@ use crate::store::{
 };
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const CURRENT_VERSION: &str = "2026-07-28";
+const PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
 const MEETING_URI: &str = "jard-meeting://";
 const SESSION_URI: &str = "jard-session://";
 const ANNOTATION_URI: &str = "jard-annotation://";
@@ -115,7 +118,8 @@ fn tools_list() -> Vec<Value> {
                 "to": offset,
                 "speaker": text,
                 "chapter": {"type": "integer", "minimum": 1, "description": "Saved chapter number from get_chapters. Omit time offsets when supplied."},
-                "cursor": {"type": "integer", "minimum": 0},
+                "cursor": {"type": ["integer", "string"], "minimum": 0, "pattern": "^[0-9]+:[0-9]+$",
+                           "description": "Pass next_cursor from the prior page with the same transcript filters."},
                 "max_chars": {"type": "integer", "minimum": 1000, "maximum": 60000},
             }),
             &[],
@@ -210,10 +214,14 @@ fn validate_args<'a>(schema: &Value, args: &'a Value) -> Result<&'a Map<String, 
                     i >= min && i <= max
                 })
             }
-            Value::Array(_) => {
-                value.is_string()
-                    || (value.is_number() && value.as_f64().is_some_and(f64::is_finite))
+            Value::Array(kinds) if kinds.iter().any(|kind| kind == "integer") => {
+                value.as_u64().is_some() || value.as_str().is_some_and(|cursor| {
+                    cursor.split_once(':').is_some_and(|(index, offset)| {
+                        [index, offset].iter().all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+                    })
+                })
             }
+            Value::Array(_) => value.is_string() || value.as_f64().is_some_and(f64::is_finite),
             _ => false,
         };
         if !valid {
@@ -257,6 +265,46 @@ fn offset_to_string(v: Option<&Value>) -> Option<String> {
         Some(Value::Number(n)) => Some(n.to_string()),
         _ => None,
     }
+}
+
+fn transcript_page(turns: Vec<Value>, cursor: &Value, mut remaining: usize) -> Result<(Vec<Value>, Value), CliError> {
+    let beyond = || CliError::value("The cursor is beyond the transcript.");
+    let (mut index, mut offset) = if let Some(cursor) = cursor.as_str() {
+        let (turn, offset) = cursor.split_once(':').ok_or_else(beyond)?;
+        (turn.parse().map_err(|_| beyond())?, offset.parse().map_err(|_| beyond())?)
+    } else {
+        (usize::try_from(cursor.as_u64().unwrap_or(0)).map_err(|_| beyond())?, 0)
+    };
+    if index > turns.len() || (index == turns.len() && offset != 0) {
+        return Err(beyond());
+    }
+    let count = turns.len();
+    let mut page = Vec::new();
+    for mut turn in turns.into_iter().skip(index) {
+        if remaining == 0 {
+            break;
+        }
+        let text = turn["text"].as_str().unwrap_or("");
+        let tail = if offset == 0 {
+            text
+        } else {
+            let start = text.char_indices().nth(offset).ok_or_else(beyond)?.0;
+            &text[start..]
+        };
+        if let Some((end, _)) = tail.char_indices().nth(remaining) {
+            turn["text"] = json!(&tail[..end]);
+            page.push(turn);
+            return Ok((page, json!(format!("{index}:{}", offset + remaining))));
+        }
+        remaining -= tail.chars().count();
+        if offset != 0 {
+            turn["text"] = json!(tail);
+        }
+        page.push(turn);
+        index += 1;
+        offset = 0;
+    }
+    Ok((page, if index < count { json!(index) } else { Value::Null }))
 }
 
 fn call_tool(
@@ -440,36 +488,12 @@ fn call_tool(
             };
             let obj = detail.as_object_mut().unwrap();
             obj.remove("notes");
-            let turns = obj
-                .get("turns")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
-            if cursor > turns.len() {
-                return Err(CliError::value("The cursor is beyond the transcript."));
-            }
-            let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(15000) as usize;
-            let mut length = 0usize;
-            let mut slice_end = cursor;
-            while slice_end < turns.len() {
-                let size = turns[slice_end]
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(|s| s.chars().count())
-                    .unwrap_or(0);
-                if slice_end > cursor && length + size > max_chars {
-                    break;
-                }
-                length += size;
-                slice_end += 1;
-            }
-            let next_cursor = if slice_end < turns.len() {
-                json!(slice_end)
-            } else {
-                Value::Null
+            let Some(Value::Array(turns)) = obj.remove("turns") else {
+                return Err(CliError::value("The transcript has no turns."));
             };
-            obj.insert("turns".into(), Value::Array(turns[cursor..slice_end].to_vec()));
+            let max_chars = args.get("max_chars").and_then(Value::as_u64).unwrap_or(15000) as usize;
+            let (page, next_cursor) = transcript_page(turns, args.get("cursor").unwrap_or(&Value::Null), max_chars)?;
+            obj.insert("turns".into(), Value::Array(page));
             obj.insert("next_cursor".into(), next_cursor);
             Ok(detail)
         }
@@ -490,6 +514,9 @@ pub fn reply(library: &SessionStore, root: &Path, incoming: &Value) -> Option<Va
         return None;
     }
     let identifier = obj["id"].clone();
+    if !identifier.is_string() && !identifier.is_i64() && !identifier.is_u64() {
+        return Some(json!({"id": null, "error": {"code": -32600, "message": "Invalid request ID."}}));
+    }
     let method = obj["method"].as_str().unwrap();
     let params_val = obj.get("params").cloned().unwrap_or_else(|| json!({}));
     let params_obj = if params_val.is_null() {
@@ -500,16 +527,41 @@ pub fn reply(library: &SessionStore, root: &Path, incoming: &Value) -> Option<Va
         return Some(json!({"id": identifier, "error": {"code": -32602, "message": "Invalid parameters."}}));
     };
 
-    let result = match method {
-        "initialize" => {
+    let version = params_obj.get("_meta").and_then(|meta| meta.get(PROTOCOL_VERSION));
+    let modern = version.and_then(Value::as_str) == Some(CURRENT_VERSION);
+    if !modern && (method == "server/discover" || version.is_some_and(|version| !version.is_null()
+        && !version.as_str().is_some_and(|value| VERSIONS.contains(&value)))) {
+        let error = if let Some(requested) = version.and_then(Value::as_str) {
+            let supported: Vec<&str> = if method == "server/discover" {
+                vec![CURRENT_VERSION]
+            } else {
+                std::iter::once(CURRENT_VERSION).chain(VERSIONS).collect()
+            };
+            json!({"code": -32022, "message": "Unsupported protocol version",
+                   "data": {"supported": supported, "requested": requested}})
+        } else {
+            json!({"code": -32602, "message": "Missing or invalid protocol version."})
+        };
+        return Some(json!({"id": identifier, "error": error}));
+    }
+    if modern && !params_obj["_meta"].get(CLIENT_CAPABILITIES).is_some_and(Value::is_object) {
+        return Some(json!({"id": identifier, "error": {"code": -32602, "message": "Missing or invalid client capabilities."}}));
+    }
+
+    let server_info = json!({"name": "jaro", "version": env!("CARGO_PKG_VERSION")});
+    let capabilities = json!({"tools": {}, "resources": {}});
+    let mut result = match method {
+        "server/discover" => json!({"supportedVersions": [CURRENT_VERSION], "capabilities": capabilities,
+                                     "instructions": INSTRUCTIONS, "ttlMs": 300000, "cacheScope": "public"}),
+        "initialize" if !modern => {
             let requested = params_obj.get("protocolVersion").and_then(Value::as_str);
             let chosen = requested
                 .filter(|v| VERSIONS.contains(v))
                 .unwrap_or(VERSIONS[0]);
             json!({
                 "protocolVersion": chosen,
-                "capabilities": {"tools": {}, "resources": {}},
-                "serverInfo": {"name": "jaro", "version": "0.0.19"},
+                "capabilities": capabilities,
+                "serverInfo": server_info,
                 "instructions": INSTRUCTIONS,
             })
         }
@@ -556,32 +608,28 @@ pub fn reply(library: &SessionStore, root: &Path, incoming: &Value) -> Option<Va
                         Some(_) => Err(CliError::missing(ident)),
                     }
                 });
-                return Some(match res {
-                    Ok(resource) => json!({"id": identifier, "result": {"contents": [resource]}}),
-                    Err(_) => json!({"id": identifier, "error": {"code": -32002, "message": "Annotation resource not found."}}),
-                });
-            }
-            let is_meeting = uri.starts_with(MEETING_URI);
-            let is_session = uri.starts_with(SESSION_URI);
-            if !is_meeting && !is_session {
-                return Some(json!({"id": identifier, "error": {"code": -32002, "message": "Resource not found."}}));
-            }
-            let key = if is_meeting {
-                uri.strip_prefix(MEETING_URI).unwrap()
-            } else {
-                uri.strip_prefix(SESSION_URI).unwrap()
-            };
-            let live = live_meeting(root, true);
-            let res = get_meeting(library, key, true, live.as_ref(), true, is_meeting && key == "latest")
-                .and_then(|s| meeting_detail(&s, None, None, None));
-            match res {
-                Ok(detail) => {
-                    let text = render_export(&detail, "md", library.use_24_hour_clock(), true, true);
-                    json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]})
+                match res {
+                    Ok(resource) => json!({"contents": [resource]}),
+                    Err(_) => return Some(json!({"id": identifier, "error": {"code": -32002, "message": "Annotation resource not found."}})),
                 }
-                Err(_) => {
-                    let label = if is_meeting { "Meeting" } else { "Session" };
-                    return Some(json!({"id": identifier, "error": {"code": -32002, "message": format!("{label} resource not found.")}}));
+            } else {
+                let is_meeting = uri.starts_with(MEETING_URI);
+                let key = uri.strip_prefix(MEETING_URI).or_else(|| uri.strip_prefix(SESSION_URI));
+                let Some(key) = key else {
+                    return Some(json!({"id": identifier, "error": {"code": -32002, "message": "Resource not found."}}));
+                };
+                let live = live_meeting(root, true);
+                let res = get_meeting(library, key, true, live.as_ref(), true, is_meeting && key == "latest")
+                    .and_then(|s| meeting_detail(&s, None, None, None));
+                match res {
+                    Ok(detail) => {
+                        let text = render_export(&detail, "md", library.use_24_hour_clock(), true, true);
+                        json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": text}]})
+                    }
+                    Err(_) => {
+                        let label = if is_meeting { "Meeting" } else { "Session" };
+                        return Some(json!({"id": identifier, "error": {"code": -32002, "message": format!("{label} resource not found.")}}));
+                    }
                 }
             }
         }
@@ -658,6 +706,21 @@ pub fn reply(library: &SessionStore, root: &Path, incoming: &Value) -> Option<Va
             return Some(json!({"id": identifier, "error": {"code": -32601, "message": "Method not found."}}));
         }
     };
+    if modern {
+        result["resultType"] = json!("complete");
+        result["_meta"] = json!({"io.modelcontextprotocol/serverInfo": server_info});
+        match method {
+            "tools/list" | "resources/list" | "resources/templates/list" => {
+                result["ttlMs"] = json!(300000);
+                result["cacheScope"] = json!("public");
+            }
+            "resources/read" => {
+                result["ttlMs"] = json!(0);
+                result["cacheScope"] = json!("private");
+            }
+            _ => {}
+        }
+    }
     Some(json!({"id": identifier, "result": result}))
 }
 

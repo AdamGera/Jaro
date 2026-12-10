@@ -18,7 +18,7 @@ import { hasPortableDictation, PortableDictationSettings, PortableDictationWorks
 import { PortableModelSetup, type ModelSetup } from "@/components/portable-model-setup"
 import { PortableOnboardingTour } from "@/components/portable-onboarding-tour"
 import { hasPortableOnboarding } from "@/portable-onboarding"
-import { hasPortableScreenRecording, hasDesktopAnnotationSettings, PortableScreenRecording, DesktopAnnotationSettings } from "@/components/portable-screen-recording"
+import { hasPortableScreenRecording, hasDesktopAnnotationSettings, usePortableScreenRecording, PortableScreenRecordingButton, PortableScreenRecordingModals, DesktopAnnotationSettings } from "@/components/portable-screen-recording"
 import { portableUpdates, useDesktopUpdate } from "@/desktop-update"
 import { useSystemDictation } from "./system-dictation"
 import { discardPortableRecording, finishPortableRecording, followPortableRecording, hasPortableAudio, captureAudioWarning, portableRecordingPreview, portableRecordingDrafts, openPortableRecording, setPortableRecordingPreview, type PortableRecording, type SourceLevels } from "./portable-capture"
@@ -1136,6 +1136,12 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
 
   const updateBusy = phase !== "idle" || dictating || choosingFile || screenBusy || !!detectedRecording
     || modelSetup?.phase === "downloading" || modelSetup?.phase === "starting"
+  const portableScreen = usePortableScreenRecording({
+    enabled: hasPortableScreenRecording,
+    languageCodes: selectedLanguages.map(language => language.code),
+    onBusy: setScreenBusy,
+    onSave: openAcceptedSession,
+  })
   const meetingControls: PortableMeetingControls | undefined = hasPortableAudio && !native ? {
     phase: meetingTake ? phase : "idle", elapsed, canStart, feedback: meetingFeedback,
     audioWarning: meetingTake && phase === "recording" ? captureWarning : "",
@@ -1167,6 +1173,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
       aria-label={t("Quitting…")} onCancel={event => event.preventDefault()} onKeyDown={event => event.stopPropagation()}>
       {t("Quitting…")}
     </dialog>}
+    {hasPortableScreenRecording && <PortableScreenRecordingModals controls={portableScreen} />}
     {native && <DictationVocabulary external request={vocabularyRequest} saved={systemDictation.status?.vocabularyEntries}
       saveVocabulary={systemDictation.saveVocabulary} />}
     <SessionLibrary onOpenVocabulary={openVocabulary} update={(native || portableUpdates) && <DesktopUpdateControl controls={desktopUpdate} busy={updateBusy} />}
@@ -1182,6 +1189,12 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         languages: selectedLanguages.map(language => language.code),
         controls: systemDictation,
         allowConcurrentCapture: phase === "recording" && !!liveMeeting?.shared && !meetingStopPending && !choosingFile && !dictating,
+      } : undefined}
+      portableAnnotate={!native && hasPortableScreenRecording ? {
+        headerAction: <PortableScreenRecordingButton controls={portableScreen} disabled={!canRecord} variant="workspace" />,
+        phase: portableScreen.take.phase,
+        shortcutLabel: portableScreen.take.shortcut || (portableScreen.take.desktopShortcut?.enabled ? portableScreen.take.desktopShortcut.shortcut : undefined),
+        savedKey: portableScreen.savedKey,
       } : undefined}
       onImportMeeting={native || portableDesktop ? file => chooseAudio({ importMeeting: true, file }) : undefined}
       callBar={meetingControls ? {
@@ -1247,8 +1260,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
           <div ref={setSessionToolbar} className="session-toolbar-slot" />
           {promptTarget && <RecordingAgentPrompt key={`agent-prompt-${promptTarget.id}`} native={native} target={promptTarget} />}
           {canDownload && <Downloads key={current?.id} item={current} compact onAudioRemoved={sessionMediaRemoved} />}
-          {hasPortableScreenRecording && <PortableScreenRecording disabled={!canRecord} hiddenWhenIdle={viewingSession} onBusy={setScreenBusy}
-            languageCodes={selectedLanguages.map(language => language.code)} onSave={openAcceptedSession} />}
+          {hasPortableScreenRecording && <PortableScreenRecordingButton controls={portableScreen} disabled={!canRecord} hiddenWhenIdle={viewingSession} />}
           <ActionTooltip label={t("New session")}>
             <Button size="sm" variant="ghost" disabled={navigationBusy || restoring} onClick={newSession} aria-label={t("New session")}><Plus /><span>{t("New session")}</span></Button>
           </ActionTooltip>

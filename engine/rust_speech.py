@@ -16,12 +16,12 @@ import struct
 from secrets import token_hex
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
-from engine_paths import temporary_directory
-from rumble_model import LANGUAGES, SAMPLE_RATE, language_prompt
+from engine_paths import WORKSPACE_ROOT, temporary_directory
+from rumble_model import LANGUAGES, MODEL_ID, SAMPLE_RATE, language_prompt
 
 
 DEFAULT_SPEECH_HOST = "127.0.0.1"
@@ -40,10 +40,51 @@ COHERE_MODELS = {
     "cohere": ("cohere-transcribe-2.0", "c5ee570b152bafdede71a08da15a10526d889209", 2352361856,
                "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca"),
 }
+SpeechModel = Literal["rumble", "cohere-nano", "cohere"]
+SPEECH_MODEL_IDS = {RUMBLE_SELECTION: MODEL_ID, **{key: f"CohereLabs/{model[0]}" for key, model in COHERE_MODELS.items()}}
 
 
 def cohere_filename(model: str) -> str:
     return f"{COHERE_MODELS[model][0]}-Q8_0.gguf"
+
+
+def cohere_binary():
+    bundled = Path(__file__).resolve().parents[2] / "Helpers/jaro-speech"
+    return bundled if bundled.is_file() else discover_speech_binary(WORKSPACE_ROOT)
+
+
+def installed_cohere_models(root):
+    installed = []
+    for model, (_, _, size, _) in COHERE_MODELS.items():
+        with suppress(OSError):
+            if (root / "speech-models" / cohere_filename(model)).stat().st_size == size:
+                installed.append(model)
+    return installed
+
+
+def saved_speech_model(library):
+    if library.read_only and not library.path.is_file():
+        return RUMBLE_SELECTION
+    with library.connection() as db:
+        # Older libraries may not have been opened by a desktop with model selection yet.
+        table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='speech_model_preference'").fetchone()
+        saved = db.execute("SELECT model FROM speech_model_preference WHERE id=1").fetchone() if table else None
+    return saved[0] if saved and saved[0] in COHERE_MODELS else RUMBLE_SELECTION
+
+
+def initialize_cohere_speech(state, root):
+    state.speech_model_root = root
+    state.cohere_speech_locks = {selection: asyncio.Lock() for selection in COHERE_MODELS}
+    state.cohere_speech = {}
+    state.speech_model_error = None
+
+
+async def close_cohere_speech(state):
+    for speech, process in state.cohere_speech.values():
+        try:
+            await speech.close()
+        finally:
+            await stop_speech_process(process)
 
 
 def configured_speech_url() -> str | None:
@@ -645,11 +686,19 @@ async def download_rumble_gguf(directory: Path) -> Path:
     return await download_gguf(directory, RUMBLE_GGUF_NAME, RUMBLE_GGUF_BYTES, RUMBLE_GGUF_SHA256, RUMBLE_GGUF_URL)
 
 
-async def download_cohere_gguf(directory: Path, model: str, *, allow_download: bool) -> Path:
+async def download_cohere_gguf(directory: Path, model: str, *, allow_download: bool, source: Path | None = None) -> Path:
     variant, revision, size, sha256 = COHERE_MODELS[model]
     filename = cohere_filename(model)
     url = f"https://huggingface.co/handy-computer/{variant}-gguf/resolve/{revision}/{filename}"
-    return await download_gguf(directory, filename, size, sha256, url, allow_download=allow_download)
+    if not allow_download:
+        return await download_gguf(directory, filename, size, sha256, url, allow_download=False)
+    from filelock import AsyncFileLock
+
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    async with AsyncFileLock(str(directory / f"{filename}.lock")):
+        if source is not None:
+            url = (source / filename).resolve(strict=True).as_uri()
+        return await download_gguf(directory, filename, size, sha256, url)
 
 
 async def download_gguf(

@@ -21,7 +21,7 @@ use crate::annotations::{
     stroke_times,
 };
 use crate::chapters::{chapter_clock, chapter_detail, chapter_list, chapter_markdown};
-use crate::control::{control, desktop, live_meeting, running_engine, tail_log};
+use crate::control::{control, live_meeting, running_engine, tail_log};
 use crate::error::CliError;
 use crate::fallback::exec_python_fallback_with_mode;
 use crate::history::{HistoryFilters, read_history_snapshot, render_history, search_vocabulary};
@@ -56,7 +56,7 @@ positional arguments:
     check-for-updates   Ask the running desktop updater to check now.
     update-channel      Read or select a configured desktop update channel
                         (macOS).
-    model               Check or install Jaro’s pinned local models.
+    model               List, check, or install Jaro’s pinned local models.
     transcribe          Transcribe a local audio or video file.
     dictation           Control live system dictation.
     sessions            List, search, and read all saved sessions and
@@ -122,7 +122,6 @@ fn main() {
             mcp::serve(&store, &root);
             return;
         }
-        "status" if is_macos => Some(("meeting", global_json, run_status(global_json, rest))),
         "logs" => Some(("meeting", global_json, run_logs(rest))),
         "meetings" => match rest.first().map(String::as_str) {
             Some("list" | "show" | "search" | "chapters") => {
@@ -215,36 +214,6 @@ fn next_opt<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
     }
     *i += 1;
     Ok(&args[*i])
-}
-
-fn run_status(_global_json: bool, rest: &[String]) -> Result<(), CliError> {
-    for arg in rest {
-        if arg != "--json" {
-            return Err(CliError::usage(format!("unrecognized arguments: {arg}")));
-        }
-    }
-    let root = library_path();
-    let engine = running_engine()?;
-    let mut value = Map::new();
-    let status = engine
-        .as_ref()
-        .and_then(|e| e.get("status"))
-        .and_then(Value::as_str)
-        .unwrap_or("stopped");
-    let model = engine
-        .as_ref()
-        .and_then(|e| e.get("model"))
-        .and_then(Value::as_str)
-        .unwrap_or("Reson8/Rumble-2-Flash");
-    value.insert("engine".into(), Value::String(status.to_string()));
-    value.insert("model".into(), Value::String(model.to_string()));
-    if engine.is_some() {
-        if let Ok(desk) = desktop(&root, "status", 12, Map::new()) {
-            value.insert("desktop".into(), desk);
-        }
-    }
-    println!("{}", Value::Object(value));
-    Ok(())
 }
 
 fn run_logs(rest: &[String]) -> Result<(), CliError> {

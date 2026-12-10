@@ -22,6 +22,7 @@ LOGIN_COMMAND_ROUTE = "/api/portable/login-item/command"
 QUIT_COMMAND_ROUTE = "/api/portable/workspace/command/quit"
 WINDOW_COMMAND_ROUTE = "/api/portable/workspace/command/window"
 SETTINGS_COMMAND_ROUTE = "/api/portable/dictation/command/settings"
+HISTORY_CLEAR_ROUTE = "/api/portable/dictation/command/history-clear"
 REGISTRY = r"Software\Jaro\Dictation"
 
 
@@ -119,6 +120,10 @@ def dispatch_window(root, action, pane=None):
 
 def dispatch_settings(root, action, **options):
     return request_command(root, SETTINGS_COMMAND_ROUTE, {"action": action, **options}, timeout=10)
+
+
+def dispatch_history_clear(root):
+    return request_command(root, HISTORY_CLEAR_ROUTE, {}, timeout=15)
 
 
 def request_command(root, route, payload, *, timeout, limit=1024 * 1024):

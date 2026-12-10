@@ -1001,7 +1001,7 @@ static NSDictionary *JardDefaultPreferences(void) {
                   @"retention": @7, @"previousRetention": @7, @"showHistoryStats": @NO, @"sound": @YES,
                   @"placement": @"top", @"output": @"paste", @"fillerWords": @NO,
                   @"spokenFormatting": @NO, @"replacements": @"", @"appRules": @"",
-                  @"languages": @[], @"inputDevice": @"", @"avoidBluetooth": @YES, @"vocabulary": @"", @"vocabularySoundsLike": @{}, @"vocabularyMenu": @NO, @"livePreview": @NO, @"keepMicrophoneReady": @NO, @"noiseCleanup": @NO, @"boostMicrophone": @NO,
+                  @"languages": @[], @"inputDevice": @"", @"avoidBluetooth": @YES, @"vocabulary": @"", @"vocabularySoundsLike": @{}, @"vocabularyMenu": @NO, @"livePreview": @NO, @"keepMicrophoneReady": @NO, @"noiseCleanup": @NO, @"speechCleanup": @NO, @"boostMicrophone": @NO,
                   @"outputProfiles": @"", @"outputScript": @"", @"outputScriptApproval": @{}, @"rewriteInstructions": @"",
                   @"soundSet": @"classic", @"soundVolume": @70, @"audioWhileDictating": @"none", @"lowerAudioPercent": @20};
 }
@@ -3160,6 +3160,7 @@ static void reapplyHUDWindowBehavior(NSPanel *panel, BOOL reorder) {
                                 @"live": (self.practice || [preferences[@"livePreview"] boolValue]) ? @YES : @NO,
                                 @"preRoll": [preferences[@"audioWhileDictating"] isEqual:@"none"] ? @YES : @NO,
                                 @"keep": preferences[@"keepMicrophoneReady"],
+                                @"speechCleanup": (!self.captureRawBinding && !self.commandRawTake && [preferences[@"speechCleanup"] boolValue]) ? @YES : @NO,
                                 @"queuedAt": @(self.queuedCaptureStart)}, ^(id result, NSString *error) {
         if (![self.captureID isEqual:capture]) return;
         if (error) {
@@ -3557,7 +3558,7 @@ static NSDictionary *JardHistoryProcessing(id value) {
     id fallbacks = value[@"fallbacks"];
     if ([fallbacks isKindOfClass:NSArray.class]) {
         NSMutableArray *allowed = NSMutableArray.array;
-        for (NSString *kind in @[@"rewrite", @"transformations"])
+        for (NSString *kind in @[@"rewrite", @"transformations", @"cleanup"])
             if ([fallbacks containsObject:kind]) [allowed addObject:kind];
         if (allowed.count) processing[@"fallbacks"] = allowed;
     }
@@ -4482,6 +4483,8 @@ static NSString *JardCorrectVocabulary(NSString *text, NSDictionary *preferences
         }
         if (JardApprovedScriptDigest(self.settings).length) [self publishOutputScriptApproval];
         NSMutableDictionary *output = [@{@"rules": rules, @"replacements": job.preferences[@"replacements"],
+            @"fillerWords": job.preferences[@"fillerWords"] ?: @NO,
+            @"spokenFormatting": job.preferences[@"spokenFormatting"] ?: @NO,
             @"script": job.preferences[@"outputScript"], @"scriptDigest": JardApprovedScriptDigest(job.preferences),
             @"scriptGrants": JardApprovedScriptGrants(job.preferences),
             @"app": context.application ?: @"",
@@ -4501,7 +4504,9 @@ static NSString *JardCorrectVocabulary(NSString *text, NSDictionary *preferences
     job.speechRequestedAt = NSProcessInfo.processInfo.systemUptime;
     self.send(@"jard.dictation", @{@"action": @"transcribe", @"id": job.stageID, @"cleanupOnFailure": @YES,
         @"languages": job.preferences[@"languages"], @"vocabulary": vocabulary, @"outputProfile": profile,
-        @"noiseCleanup": job.preferences[@"noiseCleanup"] ?: @NO, @"boostMicrophone": job.preferences[@"boostMicrophone"] ?: @NO}, ^(id result, NSString *error) {
+        @"noiseCleanup": job.preferences[@"noiseCleanup"] ?: @NO,
+        @"speechCleanup": (!job.rawOutput && !job.meetingExcerpt && [job.preferences[@"speechCleanup"] boolValue]) ? @YES : @NO,
+        @"boostMicrophone": job.preferences[@"boostMicrophone"] ?: @NO}, ^(id result, NSString *error) {
         if (self.closed || job.cancelled) return;
         job.responseReadyAt = NSProcessInfo.processInfo.systemUptime;
         job.raw = result[@"text"] ?: @"";
@@ -5708,7 +5713,7 @@ static NSDictionary *JardPreferenceCatalog(void) {
             @"languages": @{@"type": @"array", @"maxItems": @25},
         } mutableCopy];
         for (NSString *key in @[@"enabled", @"sound", @"showHistoryStats", @"fillerWords", @"spokenFormatting", @"avoidBluetooth",
-                                @"vocabularyMenu", @"livePreview", @"keepMicrophoneReady", @"noiseCleanup", @"boostMicrophone"]) {
+                                @"vocabularyMenu", @"livePreview", @"keepMicrophoneReady", @"noiseCleanup", @"speechCleanup", @"boostMicrophone"]) {
             fields[key] = @{@"type": @"boolean"};
         }
         NSDictionary *limits = @{@"inputDevice": @1024, @"rewriteInstructions": @2500, @"outputProfiles": @48000,
@@ -6126,6 +6131,11 @@ int JardApplyOfflineDictationSettings(BOOL annotationManaged) {
     if ([changes[@"retention"] integerValue] > 0) edited[@"previousRetention"] = changes[@"retention"];
     if (![self saveSettings:edited application:application error:error]) return NO;
     [self refresh];
+    if ([changes[@"speechCleanup"] isEqual:@NO]) {
+        self.send(@"jard.speechCleanup", @{@"action": @"release"}, nil);
+    } else if ([changes[@"speechCleanup"] isEqual:@YES]) {
+        self.send(@"jard.speechCleanup", @{@"action": @"prepare"}, nil);
+    }
     if (enteredReady) [self playSound:@"success"];
     return YES;
 }

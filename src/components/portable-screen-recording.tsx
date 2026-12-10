@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react"
-import { AppWindow, Keyboard, Monitor, Pencil, Scan, Terminal, Video } from "lucide-react"
+import { useEffect, useRef, useState } from "react"
+import { AppWindow, ChevronDown, Keyboard, Monitor, Pencil, Scan, Terminal, Video } from "lucide-react"
 import { Popover } from "radix-ui"
 import { portableScreenTargets, type CaptureTarget, type ScreenArea } from "@/portable-capture"
 import { clock } from "@/speaker-activity"
@@ -223,18 +223,20 @@ function OpenCodeWslSetting({ disabled }: { disabled: boolean }) {
   </SettingGroup>
 }
 
-export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, languageCodes, onBusy, onSave }: {
-  disabled: boolean
-  hiddenWhenIdle?: boolean
+export type PortableScreenRecordingControls = ReturnType<typeof usePortableScreenRecording>
+
+export function usePortableScreenRecording({ enabled, languageCodes, onBusy, onSave }: {
+  enabled: boolean
   languageCodes: string[]
   onBusy: (busy: boolean) => void
   onSave: (id: string) => Promise<void>
 }) {
-  const { t } = useInterfaceLanguage()
   const [available, setAvailable] = useState<Sources>({ sources: [] })
   const [picker, setPicker] = useState<{ source: Source; targets: CaptureTarget[] }>()
   const [take, setTake] = useState<Take>(idle)
-  const [expanded, setExpanded] = useState(false)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [closeSignal, setCloseSignal] = useState(0)
+  const [reopenSignal, setReopenSignal] = useState(0)
   const [microphone, setMicrophone] = useState(false)
   const [microphoneDevice, setMicrophoneDevice] = useState("")
   const [microphones, setMicrophones] = useState<Microphone[] | null>()
@@ -242,6 +244,7 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
   const [rememberDisplay, setRememberDisplay] = useState(false)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState("")
+  const [savedRevision, setSavedRevision] = useState(0)
   const [manualDrawing, setManualDrawing] = useState<{ id: string; view: string }>()
   const drawing = take.id && take.drawingView ? { id: take.id, view: take.drawingView } : manualDrawing
   const active = take.phase !== "idle"
@@ -250,6 +253,7 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
   const drawingOpen = Boolean(drawing && drawing.id === take.id && take.phase === "recording")
 
   useEffect(() => {
+    if (!enabled) return
     const controller = new AbortController()
     const options = { signal: controller.signal }
     void request("/sources", options).then(response => response.json()).then(setAvailable).catch(() => {})
@@ -258,28 +262,28 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
       onBusy(status.phase !== "idle")
     }).catch(() => {})
     return () => controller.abort()
-  }, [onBusy])
+  }, [enabled, onBusy])
 
   useEffect(() => {
-    if (!hasWaylandDisplay || !expanded) return
+    if (!enabled || !hasWaylandDisplay || !menuOpen) return
     const controller = new AbortController()
     void request(displayPreference, { signal: controller.signal }).then(response => response.json()).then(value => {
       if (!controller.signal.aborted) setRememberDisplay(value.enabled)
     }).catch(() => {})
     return () => controller.abort()
-  }, [expanded])
+  }, [enabled, menuOpen])
 
   useEffect(() => {
-    if (!expanded || !chooseMicrophone || active || picker) return
+    if (!enabled || !menuOpen || !chooseMicrophone || active || picker) return
     const controller = new AbortController()
     void request("/microphones", { signal: controller.signal }).then(response => response.json()).then(result => {
       if (!controller.signal.aborted) setMicrophones(result.inputs)
     }).catch(() => { if (!controller.signal.aborted) setMicrophones(null) })
     return () => controller.abort()
-  }, [expanded, chooseMicrophone, active, picker])
+  }, [enabled, menuOpen, chooseMicrophone, active, picker])
 
   useEffect(() => {
-    if ((!poll && !watchDesktopShortcut) || pending) return
+    if (!enabled || (!poll && !watchDesktopShortcut) || pending) return
     const controller = new AbortController()
     let timer: number
     async function refresh() {
@@ -291,7 +295,7 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
           await request(status.id ? `?key=${status.id}` : "", { method: "DELETE", signal: controller.signal })
           if (controller.signal.aborted) return
           setTake(idle)
-          setExpanded(false)
+          setCloseSignal(value => value + 1)
           onBusy(false)
         } else {
           setTake(status)
@@ -304,11 +308,12 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
     }
     timer = window.setTimeout(refresh, drawingOpen ? 0 : poll ? 250 : 1_000)
     return () => { controller.abort(); window.clearTimeout(timer) }
-  }, [drawingOpen, poll, pending, onBusy])
+  }, [enabled, drawingOpen, poll, pending, onBusy])
 
   useEffect(() => {
-    if (take.shortcutSaved) window.dispatchEvent(new Event("jaro-portable-annotation-saved"))
-  }, [take.shortcutSaved])
+    if (!enabled || !take.shortcutSaved) return
+    window.dispatchEvent(new Event("jaro-portable-annotation-saved"))
+  }, [enabled, take.shortcutSaved])
 
   async function act(action: Source | "save" | "discard", target?: string, chooseDisplay = false) {
     setPending(true)
@@ -318,7 +323,7 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
       if (action === "discard") {
         await request(take.id ? `?key=${take.id}` : "", { method: "DELETE" })
         setTake(idle)
-        setExpanded(false)
+        setCloseSignal(value => value + 1)
         onBusy(false)
       } else if (action === "save") {
         setTake({ ...take, phase: "saving" })
@@ -327,7 +332,8 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
         const response = await request(`/finish?${query}`, { method: "POST" })
         const { id } = await response.json()
         setTake(idle)
-        setExpanded(false)
+        setCloseSignal(value => value + 1)
+        setSavedRevision(current => current + 1)
         await onSave(id)
         onBusy(false)
       } else {
@@ -373,7 +379,7 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(area),
       })
       setTake(await response.json())
-      setExpanded(true)
+      setReopenSignal(value => value + 1)
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not submit the area selection.")
     } finally {
@@ -392,13 +398,61 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
       const response = await request(`/${id}/pen`, { method: take.desktopDrawingActive ? "DELETE" : "POST" })
       const status: Take = await response.json()
       setTake(status)
-      if (status.desktopDrawingActive) setExpanded(false)
+      if (status.desktopDrawingActive) setCloseSignal(value => value + 1)
     } catch (failure) {
       setError(failure instanceof Error ? failure.message : "Could not open desktop drawing.")
     } finally {
       setPending(false)
     }
   }
+
+  return {
+    available, picker, setPicker, take, setTake, setMenuOpen, closeSignal, reopenSignal,
+    requestReopen: () => setReopenSignal(value => value + 1),
+    microphone, setMicrophone, microphoneDevice, setMicrophoneDevice, microphones,
+    computerAudio, setComputerAudio, rememberDisplay, pending, error, setError,
+    drawing, drawingOpen, active, chooseMicrophone,
+    savedKey: `${savedRevision}:${take.shortcutSaved ?? ""}`,
+    setManualDrawing, act, choose, submitArea, draw,
+  }
+}
+
+export function PortableScreenRecordingButton({ controls, disabled, hiddenWhenIdle = false, variant = "toolbar" }: {
+  controls: PortableScreenRecordingControls
+  disabled: boolean
+  hiddenWhenIdle?: boolean
+  variant?: "toolbar" | "workspace"
+}) {
+  const { t } = useInterfaceLanguage()
+  const {
+    available, picker, setPicker, take, setMenuOpen, closeSignal, reopenSignal,
+    microphone, setMicrophone, microphoneDevice, setMicrophoneDevice, microphones,
+    computerAudio, setComputerAudio, rememberDisplay, pending, error, setError,
+    active, chooseMicrophone, act, choose, draw,
+  } = controls
+  const [expanded, setExpanded] = useState(false)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const lastClose = useRef(closeSignal)
+  const lastReopen = useRef(reopenSignal)
+
+  useEffect(() => {
+    if (closeSignal !== lastClose.current) {
+      lastClose.current = closeSignal
+      setExpanded(false)
+      setMenuOpen(false)
+    }
+  }, [closeSignal, setMenuOpen])
+
+  useEffect(() => {
+    if (reopenSignal !== lastReopen.current) {
+      lastReopen.current = reopenSignal
+      const button = triggerRef.current
+      if (button && button.offsetParent !== null) {
+        setExpanded(true)
+        setMenuOpen(true)
+      }
+    }
+  }, [reopenSignal, setMenuOpen])
 
   const sources = available.sources
   if (!active && (hiddenWhenIdle || !sources.length)) return null
@@ -409,16 +463,32 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
     take.phase === "recorded" ? "Tap to save." :
     take.phase === "idle" ? (take.desktopShortcut ? "Tap to record the display under the pointer." :
       "Tap to choose a display and record with microphone narration.") : null
-  const preview = take.preview
-  return <><Popover.Root open={expanded} onOpenChange={open => { setExpanded(open); if (!open) setPicker(undefined) }}>
-    <ActionTooltip label={t(active ? "Manage screen recording" : "Record screen")}>
+
+  return <Popover.Root open={expanded} onOpenChange={open => {
+    setExpanded(open)
+    setMenuOpen(open)
+    if (!open) setPicker(undefined)
+  }}>
+    {variant === "workspace" ? (
       <Popover.Trigger asChild>
-        <Button size="sm" variant="ghost" aria-label={active ? "Manage screen recording" : "Record screen"}
+        <Button ref={triggerRef} size="sm" variant={active ? "outline" : "default"}
+          aria-label={t(active ? "Manage screen recording" : "New annotation")}
           disabled={!active && (disabled || pending)}>
-          <Video /><span>{active ? "Screen recording" : "Record screen"}</span>
+          <Scan aria-hidden="true" />
+          <span>{t(active ? "Screen recording" : "New annotation")}</span>
+          <ChevronDown aria-hidden="true" />
         </Button>
       </Popover.Trigger>
-    </ActionTooltip>
+    ) : (
+      <ActionTooltip label={t(active ? "Manage screen recording" : "Record screen")}>
+        <Popover.Trigger asChild>
+          <Button ref={triggerRef} size="sm" variant="ghost" aria-label={active ? "Manage screen recording" : "Record screen"}
+            disabled={!active && (disabled || pending)}>
+            <Video /><span>{active ? "Screen recording" : "Record screen"}</span>
+          </Button>
+        </Popover.Trigger>
+      </ActionTooltip>
+    )}
     <Popover.Portal>
       <Popover.Content align="end" sideOffset={8} className="portable-screen-recording" aria-label="Screen recording">
         {take.phase !== "idle" ? <>
@@ -481,16 +551,36 @@ export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, lang
       </Popover.Content>
     </Popover.Portal>
   </Popover.Root>
-  {preview && <ScreenAreaDialog key={preview.id} size={preview} imageUrl={endpoint + "/area/" + preview.id}
-    action="record" pending={pending} error={error}
-    onCancel={() => void act("discard")} onRefresh={() => void submitArea(preview, null)}
-    onConfirm={area => void submitArea(preview, area)} />}
-  {drawing && drawingOpen && <ScreencastDrawing key={drawing.view}
-    url={endpoint + "/" + drawing.id} view={drawing.view} seconds={take.seconds ?? 0}
-    onDone={() => {
-      setManualDrawing(undefined)
-      setTake(current => current.drawingView === drawing.view ? { ...current, drawingView: undefined } : current)
-      setExpanded(true)
-    }} />}
+}
+
+export function PortableScreenRecordingModals({ controls }: { controls: PortableScreenRecordingControls }) {
+  const { take, setTake, pending, error, drawing, drawingOpen, setManualDrawing, requestReopen, act, submitArea } = controls
+  const preview = take.preview
+  return <>
+    {preview && <ScreenAreaDialog key={preview.id} size={preview} imageUrl={endpoint + "/area/" + preview.id}
+      action="record" pending={pending} error={error}
+      onCancel={() => void act("discard")} onRefresh={() => void submitArea(preview, null)}
+      onConfirm={area => void submitArea(preview, area)} />}
+    {drawing && drawingOpen && <ScreencastDrawing key={drawing.view}
+      url={endpoint + "/" + drawing.id} view={drawing.view} seconds={take.seconds ?? 0}
+      onDone={() => {
+        setManualDrawing(undefined)
+        setTake(current => current.drawingView === drawing.view ? { ...current, drawingView: undefined } : current)
+        requestReopen()
+      }} />}
+  </>
+}
+
+export function PortableScreenRecording({ disabled, hiddenWhenIdle = false, languageCodes, onBusy, onSave }: {
+  disabled: boolean
+  hiddenWhenIdle?: boolean
+  languageCodes: string[]
+  onBusy: (busy: boolean) => void
+  onSave: (id: string) => Promise<void>
+}) {
+  const controls = usePortableScreenRecording({ enabled: true, languageCodes, onBusy, onSave })
+  return <>
+    <PortableScreenRecordingButton controls={controls} disabled={disabled} hiddenWhenIdle={hiddenWhenIdle} />
+    <PortableScreenRecordingModals controls={controls} />
   </>
 }

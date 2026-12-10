@@ -306,7 +306,7 @@ class ModelInstallationTests(unittest.TestCase):
             finally:
                 opened.append("closed")
 
-        args = SimpleNamespace(file=self.work / "audio.wav", language=["en"], json=False)
+        args = SimpleNamespace(file=self.work / "audio.wav", language=["en"], json=False, model=None)
         reader, stderr, stdout = Mock(), StringIO(), StringIO()
         reader.isatty.return_value = True
         reader.readline.return_value = "yes\n"
@@ -316,7 +316,9 @@ class ModelInstallationTests(unittest.TestCase):
                 patch("jardctl.running_engine", return_value=None), patch("sdk_embedded.owned_transcriber", embedded), \
                 patch.object(model_installation, "install_model", side_effect=lambda **_:
                              real_install(self.source)) as install, \
-                patch("sdk_embedded.sdk_transcription", side_effect=["First.", "Second."]) as send, \
+                patch("sdk_embedded.sdk_transcription", side_effect=[
+                    ("First.", ["Reson8/Rumble-2-Flash"]), ("Second.", ["Reson8/Rumble-2-Flash"]),
+                ]) as send, \
                 patch("sys.stdin", reader), patch("sys.stderr", stderr), patch("sys.stdout", stdout):
             jardctl.transcribe_file(self.work, args)
         self.assertEqual(opened, ["started", "closed"])

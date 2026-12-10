@@ -23,6 +23,8 @@ RELEASE_BASE = SAMPLE_RATE // 5
 RELEASE_CAP = 3 * RELEASE_BASE
 QUIET_TAIL_MINIMUM = 2 * VOICE_FRAME
 DICTATION_STALL = 4
+BLUETOOTH_AUDIBLE_RMS = 0.00032
+BLUETOOTH_CUE_TIMEOUT = 2.5
 
 
 class CaptureError(RuntimeError):
@@ -74,7 +76,9 @@ class PortableRecording:
         self.frames = 0
         self.levels = None
         self.measure_level = False
+        self.bluetooth_microphone = False
         self.ready = asyncio.Event()
+        self.usable_audio = asyncio.Event()
         self.process = None
         self.worker = None
 
@@ -158,6 +162,10 @@ class PortableRecording:
                         self.frames += len(block) // FRAME_BYTES
                         self.ready.set()
                         if self.dictation:
+                            if not self.usable_audio.is_set() and block:
+                                raw = np.frombuffer(block, dtype="<i2").astype(np.float32)
+                                if float(np.sqrt(np.mean(raw ** 2))) / 32_768 >= BLUETOOTH_AUDIBLE_RMS:
+                                    self.usable_audio.set()
                             # Keep evidence of speech after its PCM leaves the rolling buffer.
                             if self.first_speech_end is None and len(block) == block_bytes:
                                 samples = np.frombuffer(block, dtype="<i2")
@@ -169,6 +177,7 @@ class PortableRecording:
                             self.pcm_updated.set()
         finally:
             self.ready.set()
+            self.usable_audio.set()
             self.pcm_updated.set()
 
     def recent(self, offset):

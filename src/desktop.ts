@@ -271,6 +271,7 @@ type Requests = {
   update: DesktopUpdateAction
   systemDictation: DictationAction
   dictationCleanup: { action: "status" | "prepare" }
+  speechCleanup: { action: "status" | "prepare" | "warm" | "release" }
   permission: { source: CaptureSource; prompt: boolean }
   openPrivacy: { source: CaptureSource }
   revealApp: undefined
@@ -328,6 +329,7 @@ type Responses = {
   update: DesktopUpdate
   systemDictation: { stats: DictationHistoryStats | null } | { application: ProfileApplication | null } | { applications: ProfileApplication[] } | DictationStatus | DictationHistory | DictationOutputPreview | DictationOutputProfiles | DictationScriptReview
   dictationCleanup: { status: "notInstalled" | "downloading" | "ready" | "error" }
+  speechCleanup: { status: "notInstalled" | "downloading" | "ready" | "error" | "unavailable" }
   permission: { status: PermissionStatus }
   openPrivacy: unknown
   revealApp: unknown

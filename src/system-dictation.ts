@@ -24,6 +24,28 @@ export function useNoiseCleanup(native: DesktopBridge, enabled: boolean) {
   return enabled ? status : undefined
 }
 
+export function useSpeechCleanup(native: DesktopBridge, enabled: boolean) {
+  const [status, setStatus] = useState<"notInstalled" | "downloading" | "ready" | "error" | "unavailable">()
+  useEffect(() => {
+    if (!enabled) return
+    let active = true
+    let timer: number
+    async function check(action: "prepare" | "status") {
+      try {
+        const result = await native.request("speechCleanup", { action })
+        if (!active) return
+        setStatus(result.status)
+        if (result.status === "downloading") timer = window.setTimeout(() => void check("status"), 1500)
+      } catch {
+        if (active) setStatus("error")
+      }
+    }
+    void check("prepare")
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [native, enabled])
+  return enabled ? status : undefined
+}
+
 export type DictationShortcutSide = "left" | "either" | "right"
 export const dictationSoundStyles = [
   { id: "classic", title: "Classic", done: false },
@@ -57,6 +79,7 @@ export type DictationPreferences = {
   livePreview: boolean
   keepMicrophoneReady: boolean
   noiseCleanup: boolean
+  speechCleanup?: boolean
   boostMicrophone: boolean
   outputProfiles: string
   rewriteInstructions: string
@@ -119,7 +142,7 @@ export type DictationHistoryEntry = {
   processing?: {
     latencyMs: number
     model?: string
-    fallbacks?: ("rewrite" | "transformations")[]
+    fallbacks?: ("rewrite" | "transformations" | "cleanup")[]
   }
   seconds?: number
   inferenceMs?: number

@@ -1109,7 +1109,7 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     }
     NSArray *commands = self.showingApp
         ? @[@"jard.devices", @"jard.inputDevices", @"jard.microphoneLevel", @"jard.record", @"jard.stop", @"jard.dictation",
-            @"jard.dictationCleanup", @"jard.live", @"jard.openAudio", @"jard.revealSessionMedia", @"jard.export", @"jard.meetingExports", @"jard.meetingOutput", @"jard.annotationStorage", @"jard.annotationAgentSkill", @"jard.annotationRoutingPolicy", @"jard.annotationRules", @"jard.annotationDestinations", @"jard.annotationRoute", @"jard.rememberAnnotationDestination", @"jard.forgetAnnotationDestination", @"jard.sendAnnotation", @"jard.annotationAgentDestinations", @"jard.sendAnnotationToAgent", @"jard.sendSessionToAgent", @"jard.annotationDeliveries", @"jard.undoAnnotationDelivery", @"jard.correctAnnotationDelivery", @"jard.recover", @"jard.discard", @"jard.open"]
+            @"jard.dictationCleanup", @"jard.speechCleanup", @"jard.live", @"jard.openAudio", @"jard.revealSessionMedia", @"jard.export", @"jard.meetingExports", @"jard.meetingOutput", @"jard.annotationStorage", @"jard.annotationAgentSkill", @"jard.annotationRoutingPolicy", @"jard.annotationRules", @"jard.annotationDestinations", @"jard.annotationRoute", @"jard.rememberAnnotationDestination", @"jard.forgetAnnotationDestination", @"jard.sendAnnotation", @"jard.annotationAgentDestinations", @"jard.sendAnnotationToAgent", @"jard.sendSessionToAgent", @"jard.annotationDeliveries", @"jard.undoAnnotationDelivery", @"jard.correctAnnotationDelivery", @"jard.recover", @"jard.discard", @"jard.open"]
         : @[@"jard.prepare", @"jard.setup"];
     if (![origin isEqual:(self.showingApp ? self.origin : @"zero://inline")] || ![commands containsObject:command]) {
         [self reject:request reason:@"This command is unavailable in this view."];
@@ -1139,7 +1139,7 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     if (([command isEqual:@"jard.record"] || [command isEqual:@"jard.dictation"]) && [payload isKindOfClass:NSDictionary.class]) {
         NSMutableDictionary *publicOptions = [payload mutableCopy];
         [publicOptions removeObjectsForKeys:@[@"global", @"keep", @"preRoll", @"inputDevice", @"avoidBluetooth",
-            @"outputProfile", @"cleanupOnFailure", @"releaseTail", @"noiseCleanup", @"boostMicrophone", @"meeting", @"meetingLabel", @"meetingCalendar", @"meetingTitle",
+            @"outputProfile", @"cleanupOnFailure", @"releaseTail", @"noiseCleanup", @"speechCleanup", @"boostMicrophone", @"meeting", @"meetingLabel", @"meetingCalendar", @"meetingTitle",
             @"meetingApplication", @"meetingSystemAudio"]];
         if ([command isEqual:@"jard.record"] && ![publicOptions[@"mode"] isEqual:@"system"]) {
             NSDictionary *microphone = [self.systemDictation sdkMicrophoneSettings];

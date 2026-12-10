@@ -1,5 +1,22 @@
 # Jaro release notes
 
+## 0.0.21 · December 10, 2026
+
+### Dictation
+
+- Turn on **Clean up what I say** under **Dictation → Voice input** to remove hesitations, repeated words, and spoken corrections. Cleanup runs locally for dictation with English selected and can format spoken times, numbers, email addresses, and links. The first use downloads the cleanup model. Jaro delivers the transcript if cleanup cannot finish and saves the original alongside the result in History when retention is on.
+- Cleanup runs before an output profile's rewrite or local script. **Dictate raw text** and meeting transcripts bypass the new model.
+
+### CLI and local integrations
+
+- `jardctl transcribe` follows the saved speech model and accepts `--model` for a one-file override. `jardctl model list --json` shows model availability and selection, and transcription JSON includes the backends that actually ran. Cohere model setup and status are available where the Jaro speech runtime supports them.
+- `jardctl mcp` supports the `2026-07-28` stdio protocol and existing clients that use `initialize`. Transcript pagination can resume inside a long speaker turn while preserving its timestamps.
+
+### Windows and Linux source updates
+
+- Portable dictation can paste or print while History saves in the background. Clearing History also resets Paste Last, and Bluetooth dictation waits for usable audio before playing its start cue.
+- Windows capture and clipboard fixes improve recovery during interrupted recording, paste, and shutdown. Portable screen annotations use the shared Annotate workspace.
+
 ## 0.0.19 · December 8, 2026
 
 ### Bug fixes

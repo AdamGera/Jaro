@@ -1,4 +1,5 @@
 import io
+import json
 import shutil
 import tempfile
 from pathlib import Path
@@ -10,6 +11,8 @@ import numpy as np
 
 import jardctl
 from rumble_model import MAX_SAMPLES, SAMPLE_RATE
+from rust_speech import SPEECH_MODEL_IDS
+from session_store import SessionStore
 from transcription_pieces import audio_pieces, quiet_cut, validate_file, wav_piece
 
 
@@ -53,17 +56,18 @@ class FileTranscriptionTests(unittest.TestCase):
                 raise ValueError("Bad trailing data.")
             finally:
                 closed.append(True)
-        args = SimpleNamespace(file=self.path, language=["en"], json=True)
+        args = SimpleNamespace(file=self.path, language=["en"], json=True, model=None)
         output = io.StringIO()
         with patch("transcription_pieces.audio_pieces", pieces), patch("jardctl.transcription_service"), \
-                patch("sdk_embedded.sdk_transcription", return_value="No partial result"), patch("sys.stdout", output):
+                patch("sdk_embedded.sdk_transcription", return_value=("No partial result", ["Reson8/Rumble-2-Flash"])), \
+                patch("sys.stdout", output):
             with self.assertRaisesRegex(ValueError, "Bad trailing data"):
                 jardctl.transcribe_file(self.root, args)
         self.assertEqual(closed, [True])
         self.assertEqual(output.getvalue(), "")
 
     def test_cli_reports_silence_without_selecting_a_service(self):
-        args = SimpleNamespace(file=self.path, language=[], json=True)
+        args = SimpleNamespace(file=self.path, language=[], json=True, model=None)
         stderr = io.StringIO()
         def pieces(_):
             yield b"\x00\x00" * 80
@@ -75,3 +79,22 @@ class FileTranscriptionTests(unittest.TestCase):
         self.assertIn('"code": "no-speech"', stderr.getvalue())
         self.assertEqual(out.getvalue(), "")
         start.assert_not_called()
+
+    def test_cli_follows_the_app_model_and_reports_backends_across_pieces(self):
+        store = SessionStore(self.root)
+        with store.connection() as db:
+            db.execute("INSERT INTO speech_model_preference(id, model) VALUES(1, 'cohere-nano')")
+        args = SimpleNamespace(file=self.path, language=["en"], json=True, model=None)
+        nano, rumble = SPEECH_MODEL_IDS["cohere-nano"], SPEECH_MODEL_IDS["rumble"]
+        output = io.StringIO()
+        with patch("transcription_pieces.audio_pieces", lambda _: (b"\x11\x00\x00\x00" * 20 for _ in range(2))), \
+                patch("jardctl.transcription_service", return_value={"port": 1000}) as start, \
+                patch("jardctl.cohere_binary", return_value=Path("/fixture/jaro-speech")), \
+                patch("jardctl.installed_cohere_models", return_value=["cohere-nano"]), \
+                patch("sdk_embedded.sdk_transcription", side_effect=[("One.", [nano]), ("Two.", [rumble])]) as send, \
+                patch("sys.stdout", output):
+            jardctl.transcribe_file(self.root, args)
+        self.assertEqual(start.call_args.kwargs, {"allow_prompt": False, "model": "cohere-nano"})
+        self.assertEqual([call.kwargs["model"] for call in send.call_args_list], ["cohere-nano"] * 2)
+        self.assertEqual(json.loads(output.getvalue()), {"text": "One. Two.", "requestedModel": nano,
+                                                         "model": None, "models": [nano, rumble]})

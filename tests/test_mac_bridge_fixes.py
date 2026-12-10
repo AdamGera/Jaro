@@ -362,6 +362,81 @@ class MacBridgeLiveToggleTests(unittest.IsolatedAsyncioTestCase):
 
             api_mock.assert_not_awaited()
 
+    async def test_speech_cleanup_http_failure_delivers_transcript_without_losing_stage(self):
+        import httpx
+
+        for error in (
+            httpx.ReadTimeout("cleanup timed out"),
+            httpx.HTTPStatusError(
+                "422",
+                request=httpx.Request("POST", "http://127.0.0.1/api/native/speech-cleanup/clean"),
+                response=httpx.Response(422),
+            ),
+        ):
+            with self.subTest(error=type(error).__name__), TemporaryDirectory() as temp:
+                bridge = mac_bridge.MacBridge(Path(temp), SimpleNamespace())
+                bridge.connected = True
+                key = str(uuid4())
+                bridge.dictation_stages[key] = key
+
+                async def fake_api(method, path, **_kwargs):
+                    if path == f"native/staging/{key}/dictate":
+                        return {"text": "Um, deliver this safely.", "inferenceMs": 12}
+                    if path == "native/speech-cleanup/clean":
+                        raise error
+                    raise AssertionError(f"unexpected api call {method} {path}")
+
+                bridge.api = AsyncMock(side_effect=fake_api)
+                bridge.discard_dictation = AsyncMock()
+                with patch.object(mac_bridge, "write_event"):
+                    result = await bridge.dispatch("jard.dictation", {
+                        "action": "transcribe",
+                        "id": key,
+                        "languageHints": ["en"],
+                        "speechCleanup": True,
+                    })
+
+                self.assertEqual(result["text"], "Um, deliver this safely.")
+                self.assertEqual(result["processed"], "Um, deliver this safely.")
+                self.assertEqual(result["processing"]["fallbacks"], ("cleanup",))
+                bridge.discard_dictation.assert_awaited_once_with(key)
+
+    async def test_speech_cleanup_without_profile_preserves_fillers_format_and_replacements(self):
+        import httpx
+
+        with TemporaryDirectory() as temp:
+            bridge = mac_bridge.MacBridge(Path(temp), SimpleNamespace())
+            bridge.connected = True
+            key = str(uuid4())
+            bridge.dictation_stages[key] = key
+
+            async def fake_api(method, path, **_kwargs):
+                if path == f"native/staging/{key}/dictate":
+                    return {"text": "Um, foo new line bar", "inferenceMs": 10}
+                if path == "native/speech-cleanup/clean":
+                    raise httpx.ReadTimeout("timed out")
+                raise AssertionError(f"unexpected api call {method} {path}")
+
+            bridge.api = AsyncMock(side_effect=fake_api)
+            bridge.discard_dictation = AsyncMock()
+            with patch.object(mac_bridge, "write_event"):
+                result = await bridge.dispatch("jard.dictation", {
+                    "action": "transcribe",
+                    "id": key,
+                    "languageHints": ["en"],
+                    "speechCleanup": True,
+                    "outputProfile": {
+                        "rules": "",
+                        "fillerWords": True,
+                        "spokenFormatting": True,
+                        "replacements": "foo => baz",
+                    },
+                })
+
+            self.assertEqual(result["text"], "Um, foo new line bar")
+            self.assertEqual(result["processed"], "baz\nbar")
+            self.assertEqual(result["processing"]["fallbacks"], ("cleanup",))
+
 
 if __name__ == "__main__":
     unittest.main()

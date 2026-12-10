@@ -29,6 +29,8 @@ from engine_paths import ENGINE_ROOT, WORKSPACE_ROOT
 from managed_preferences import ManagedFeatureError
 from model_installation import ModelUnavailable, ensure_model, install_model, model_status
 from native_recordings import normalize_meeting_title
+from rust_speech import (COHERE_LANGUAGES, COHERE_MODELS, RUMBLE_SELECTION, SPEECH_MODEL_IDS, cohere_binary,
+                         cohere_filename, download_cohere_gguf, installed_cohere_models, saved_speech_model)
 from saved_annotations import annotation_context, annotation_detail, frame_time
 from saved_dictations import history_page, preferences_path, read_private_history_plist, render_history
 from saved_meetings import (
@@ -479,24 +481,26 @@ def running_portable_transcriber(root):
         time.sleep(.25)
 
 
-def transcription_service(root, scope, *, allow_prompt):
+def transcription_service(root, scope, *, allow_prompt, model=RUMBLE_SELECTION):
     from sdk_discovery import read_sdk_record
     from sdk_embedded import owned_transcriber
 
     if sys.platform in ("linux", "win32"):
         if (record := running_portable_transcriber(root)) is not None:
             return record
-        ensure_model(allow_prompt=allow_prompt)
+        if model == RUMBLE_SELECTION:
+            ensure_model(allow_prompt=allow_prompt)
         if (record := running_portable_transcriber(root)) is not None:
             return record
-        return scope.enter_context(owned_transcriber())
+        return scope.enter_context(owned_transcriber() if model == RUMBLE_SELECTION else owned_transcriber(model=model))
 
     engine = running_engine()
     if engine is None:
-        ensure_model(allow_prompt=allow_prompt)
+        if model == RUMBLE_SELECTION:
+            ensure_model(allow_prompt=allow_prompt)
         engine = running_engine()
         if engine is None:
-            return scope.enter_context(owned_transcriber())
+            return scope.enter_context(owned_transcriber() if model == RUMBLE_SELECTION else owned_transcriber(model=model))
     deadline = time.monotonic() + 120
     while engine and engine["status"] == "loading" and time.monotonic() < deadline:
         time.sleep(.25)
@@ -513,7 +517,20 @@ def transcribe_file(root, args):
 
     if any(code not in LANGUAGES for code in args.language):
         raise ValueError("Choose a language from the list.")
+    explicit = args.model
+    model = explicit or saved_speech_model(SessionStore(root, read_only=True))
+    owned_model = RUMBLE_SELECTION
+    if model in COHERE_MODELS and COHERE_LANGUAGES.issuperset(args.language):
+        runtime = cohere_binary()
+        if runtime is not None and model in installed_cohere_models(root):
+            owned_model = model
+        elif explicit:
+            if runtime is None:
+                raise RuntimeError("Cohere Transcribe 2 needs the Jaro speech runtime.")
+            raise RuntimeError(f"Install the selected model with `jardctl model install {model}`.")
     parts, transcript_bytes, samples = [], 0, 0
+    models = set()
+    model_reporting = True
     service = None
     progress = not args.json and sys.stderr.isatty()
     try:
@@ -521,8 +538,15 @@ def transcribe_file(root, args):
             for pcm in pieces:
                 if has_audible_samples(pcm):
                     if service is None:
-                        service = transcription_service(root, scope, allow_prompt=not args.json)
-                    text = sdk_transcription(service, wav_piece(pcm), args.language).strip()
+                        service = transcription_service(root, scope, allow_prompt=not args.json, model=owned_model)
+                    text, used = sdk_transcription(service, wav_piece(pcm), args.language, model=model)
+                    if used is None:
+                        if explicit:
+                            raise RuntimeError("Restart Jaro with a version that supports CLI speech model selection.")
+                        model_reporting = False
+                    else:
+                        models.update(used)
+                    text = text.strip()
                     if text:
                         transcript_bytes += len(text.encode("utf8")) + 1
                         if transcript_bytes > 16 * 1024 * 1024:
@@ -537,7 +561,14 @@ def transcribe_file(root, args):
     if not parts:
         no_speech(args.json)
     text = " ".join(parts)
-    print(json.dumps({"text": text}, ensure_ascii=False) if args.json else text)
+    if args.json:
+        print(json.dumps({"text": text, "requestedModel": SPEECH_MODEL_IDS[model],
+                          "model": next(iter(models)) if model_reporting and len(models) == 1 else None,
+                          "models": sorted(models) if model_reporting else None}, ensure_ascii=False))
+    else:
+        if progress:
+            print("Speech models used: " + (", ".join(sorted(models)) if model_reporting else "unknown"), file=sys.stderr)
+        print(text)
 
 
 def no_speech(json_output):
@@ -820,18 +851,21 @@ def build_parser():
     update_channel.add_argument("channel", nargs="?", choices=("stable", "dev"))
     update_channel.add_argument("--confirm", metavar="OFFER", help="Confirm the displayed release digest before downloading a channel switch.")
 
-    model = actions.add_parser("model", help="Check or install Jaro’s pinned local models.")
+    model = actions.add_parser("model", help="List, check, or install Jaro’s pinned local models.")
     model_commands = model.add_subparsers(dest="action", required=True)
+    model_commands.add_parser("list", parents=[json_parent], help="List the app default, selected model, and readiness.")
     speech_status = model_commands.add_parser("status", parents=[json_parent])
     speech_install = model_commands.add_parser("install", parents=[json_parent])
     speech_install.add_argument("--from", dest="source", type=Path, help="Verify and copy from a local folder.")
     speech_install.add_argument("--repair", action="store_true", help="Verify installed files and replace damaged copies.")
     for command in (speech_status, speech_install):
+        command.add_argument("model", nargs="?", choices=SPEECH_MODEL_IDS, help="Model to check or install. Defaults to rumble.")
         command.add_argument("--all", dest="all_models", action="store_true", help="Include speaker labels and local writing.")
 
     file_cmd = actions.add_parser("transcribe", parents=[json_parent], help="Transcribe a local audio or video file.")
     file_cmd.add_argument("file", type=Path)
     file_cmd.add_argument("--language", action="append", default=[])
+    file_cmd.add_argument("--model", choices=SPEECH_MODEL_IDS, help="Override the app’s speech model for this file.")
 
     dictate = actions.add_parser("dictation", parents=[json_parent], help="Control live system dictation.")
     dictate.add_argument("action", choices=("start", "stop", "toggle", "cancel", "paste-last"))
@@ -961,6 +995,20 @@ def build_parser():
     return parser, dictate, annotate, annotation_start
 
 
+def clear_portable_offline_history(root):
+    from desktop_owner import desktop_lock, try_desktop_lock, unlock_desktop
+    from portable_dictation_history import PortableDictationHistory
+
+    with desktop_lock(root, create=True) as lock:
+        if not try_desktop_lock(lock):
+            return None
+        try:
+            removed = PortableDictationHistory(root).remove()
+            return {"removed": removed, "changed": bool(removed), "pasteLastCleared": True}
+        finally:
+            unlock_desktop(lock)
+
+
 def run_history(args):
     if args.action != "clear":
         print(read_history(args))
@@ -972,10 +1020,10 @@ def run_history(args):
     )):
         raise ValueError("Clear history removes all entries and does not accept read filters.")
     if sys.platform in ("linux", "win32"):
-        from portable_dictation_history import PortableDictationHistory
-
-        removed = PortableDictationHistory(library_path()).remove()
-        result = {"removed": removed, "changed": bool(removed), "pasteLastCleared": True}
+        root = library_path()
+        result = clear_portable_offline_history(root)
+        if result is None:
+            result = _portable_commands().dispatch_history_clear(root)
     else:
         result = desktop(library_path(), "history-clear", confirm=True)
     if args.json:
@@ -1120,17 +1168,65 @@ def run_annotations(root, args):
 
 def run_status(root):
     if sys.platform in ("linux", "win32"):
-        value = {"engine": portable_engine_status(root), "model": "Reson8/Rumble-2-Flash"}
+        value = {"engine": portable_engine_status(root)}
     else:
         engine = running_engine()
-        value = {"engine": engine["status"] if engine else "stopped",
-                 "model": engine["model"] if engine else "Reson8/Rumble-2-Flash"}
+        value = {"engine": engine["status"] if engine else "stopped"}
         if engine:
             try:
                 value["desktop"] = desktop(root, "status")
             except RuntimeError:
                 pass
+    value.update(model=SPEECH_MODEL_IDS[saved_speech_model(SessionStore(root, read_only=True))],
+                 defaultModel=SPEECH_MODEL_IDS[RUMBLE_SELECTION])
     print(json.dumps(value, ensure_ascii=False))
+
+
+def run_model(args, root):
+    if args.action == "list":
+        selected = saved_speech_model(SessionStore(root, read_only=True))
+        installed, available = installed_cohere_models(root), cohere_binary() is not None
+        rows = [{"name": key, "id": model, "default": key == RUMBLE_SELECTION, "selected": key == selected,
+                 "ready": model_status()["ready"] if key == RUMBLE_SELECTION else available and key in installed,
+                 "available": key == RUMBLE_SELECTION or available} for key, model in SPEECH_MODEL_IDS.items()]
+        if args.json:
+            print(json.dumps({"models": rows}, ensure_ascii=False))
+        else:
+            for row in rows:
+                readiness = "ready" if row["ready"] else "not installed" if row["available"] else "runtime unavailable"
+                tags = [readiness, *(name for name in ("default", "selected") if row[name])]
+                print(f"{row['name']}\t{row['id']} ({', '.join(tags)})")
+        return
+
+    if args.model in COHERE_MODELS:
+        if args.all_models:
+            raise ValueError("Choose a Cohere model or --all for Jaro’s core models.")
+        key = args.model
+        available = cohere_binary() is not None
+        folder = root / "speech-models"
+        if args.action == "install":
+            if not available:
+                raise RuntimeError("Cohere Transcribe 2 needs the Jaro speech runtime.")
+            asyncio.run(download_cohere_gguf(folder, key, allow_download=True, source=args.source))
+        result = {"id": SPEECH_MODEL_IDS[key], "ready": available and key in installed_cohere_models(root),
+                  "available": available, "bytes": COHERE_MODELS[key][2], "directory": str(folder),
+                  "file": cohere_filename(key)}
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False))
+        else:
+            print(f"{result['id']} is ready." if result["ready"] else f"{result['id']} is unavailable.")
+        return
+
+    result = (install_model(args.source, progress=not args.json and sys.stderr.isatty(),
+                            all_models=args.all_models, repair=args.repair)
+              if args.action == "install" else model_status(all_models=args.all_models))
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False))
+    elif args.all_models:
+        print("Jaro’s local models are ready." if result["ready"] else
+              "Run `jardctl model install --all` to set up the full local model set.")
+    else:
+        print("Rumble2 Flash is ready." if result["ready"] else str(ModelUnavailable()))
 
 
 def main():
@@ -1170,16 +1266,7 @@ def main():
         if args.command == "dictation" and args.print_transcript and args.action == "start" and sys.platform != "darwin":
             raise RuntimeError("Starting a print-only dictation is available on macOS. Use `dictation stop --print` here.")
         if args.command == "model":
-            result = (install_model(args.source, progress=not args.json and sys.stderr.isatty(),
-                                    all_models=args.all_models, repair=args.repair)
-                      if args.action == "install" else model_status(all_models=args.all_models))
-            if args.json:
-                print(json.dumps(result, ensure_ascii=False))
-            elif args.all_models:
-                print("Jaro’s local models are ready." if result["ready"] else
-                      "Run `jardctl model install --all` to set up the full local model set.")
-            else:
-                print("Rumble2 Flash is ready." if result["ready"] else str(ModelUnavailable()))
+            run_model(args, library_path())
             return
         if args.command == "logs":
             if not 0 <= args.lines <= 10_000:

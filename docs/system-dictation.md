@@ -42,6 +42,8 @@ To record a modifier-only shortcut, hold the combination in the shortcut recorde
 
 Dictation works while the Jard window is closed and the app is running. It uses Rumble2 Flash on the Mac. Settings include the shortcut, input device, language, vocabulary, output, and History. Dictation transcripts are kept for seven days by default. Original microphone clips are available for up to 24 hours.
 
+In **Settings → Dictation → Voice input**, turn on **Clean up what I say** and choose **English**. Jaro downloads the local cleanup model on first use. The model removes common hesitations, restarts, and explicit spoken corrections and can format spoken times, numbers, links, and email addresses. Cleanup skips **Detect automatically**, **Dictate raw text**, and meetings. When cleanup is unavailable, dictation continues with the transcript. Open **Original transcript** in History to see the text before cleanup.
+
 Under **Settings → Dictation → Labs**, enable **Show History stats** to see word and dictation counts, estimated typing time saved, words per minute, your current streak, and your busiest local hour. These figures use the entries still in History. Search leaves the totals in place. Time saved uses a typing speed of 40 words per minute and includes only entries with a recorded duration.
 
 In **Settings → Dictation → Vocabulary**, add up to 32 preferred names or terms. Add comma-separated alternate spellings in **Sounds like**. Jaro saves after you pause typing and when you close the editor.
@@ -219,6 +221,8 @@ You can start a meeting while Annotate is recording or start Annotate during a m
 
 **Copy for Agent** below the Overview copies the written context as Markdown. Apps that accept rich text also get the contact sheet above the context. To get the same Markdown from a terminal, run `jardctl annotate context latest`. An agent attached to `jardctl mcp` can call `list_annotations` and `get_annotation` with Jard closed. `get_annotation` includes the contact sheet as an inline image on its first page when one is available. Pass the returned annotation ID and `next_cursor` to read more narration.
 
+`jardctl mcp` supports the `2026-07-28` stdio protocol and legacy clients that connect with `initialize`. When calling `get_transcript`, pass `next_cursor` back with the same filters until it is `null`. A page ending inside a long turn returns a string cursor and keeps the source turn’s timestamps.
+
 **Paste into Last App** returns to the previous app and pastes the contact sheet followed by the written context. Supported terminal apps receive the sheet's file path. Jard restores the original clipboard after the paste and leaves the field ready for review.
 
 In a saved annotation’s **Overview**, open **Images** and choose **Trim video** below the player. Set **Clip start** and **Clip end**, choose **Preview clip**, then use **Save clip…** to export that range as a separate MP4 with its saved sound and drawings.
@@ -289,7 +293,9 @@ Use `jardctl meetings record --title "Design review"` to name a meeting before r
 
 Live and saved meeting transcripts use Rumble2 Flash on the combined microphone and Mac audio. When Nemotron is available, Jaro identifies individual speakers, including people picked up by the same microphone. You can still select the original microphone or Mac audio track in the player.
 
-Run `jardctl transcribe "recording.m4a"` to transcribe a local audio or video file. Jaro uses Rumble2 Flash and processes long tracks in pieces. Pass `--language en` to supply a language hint or `--json` for structured output. The command can use an installed model with Jaro closed. If the speech model is missing, an interactive terminal offers to download the pinned assets. Scripts can check readiness with `jardctl model status --json` and explicitly prepare it with `jardctl model install`. Add `--from FOLDER` to verify and install an existing local copy. Silence exits with code 4 and leaves stdout empty.
+Run `jardctl transcribe "recording.m4a"` to transcribe a local audio or video file, including with Jaro closed. The command follows the app’s transcription model setting, which defaults to Rumble2 Flash. Use `jardctl model list --json` to see the available models and `jardctl transcribe "recording.m4a" --model cohere-nano --language en --json` to select a model for one file. The JSON includes `requestedModel` and `models`, the backends that actually ran. `model` contains the backend ID when a single model was used. Language hints outside Cohere’s supported set fall back to Rumble2 Flash.
+
+Use `jardctl model status --json` and `jardctl model install` to check or prepare Rumble2 Flash. An interactive transcription can also offer to download the default model. Pass `cohere-nano` or `cohere` to the model commands where the Jaro speech runtime is available. Add `--from FOLDER` to install and verify an existing local copy of the pinned weights. Silence exits with code 4 and leaves stdout empty.
 
 Run `jardctl logs -n 50` to read recent desktop and recording events, or `jardctl logs --process -f` to follow the engine log until interrupted. Both commands work with Jaro closed. The structured event log stores phases and timestamps without the spoken text or its destination. When either log reaches 10 MiB, the engine’s startup and hourly checks keep its newest complete lines within about 5 MiB.
 

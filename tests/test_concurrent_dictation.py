@@ -1,8 +1,11 @@
 import asyncio
 import json
 from pathlib import Path
+import sqlite3
 import sys
 from tempfile import TemporaryDirectory
+import threading
+from time import monotonic, time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -12,7 +15,8 @@ import wave
 from linux_dictation import LinuxDictation
 from portable_audio_control import AudioPreferences
 from portable_capture import PortableRecording, VOICE_FRAME
-from portable_dictation import PortableDictation, recording_system_audio
+from portable_dictation import DictationJob, PASTE_SENT, PortableDictation, recording_system_audio
+from portable_dictation_history import PortableDictationHistory
 from portable_tray import MeetingTray
 from saved_meetings import resolve_speaker_label
 from screen_draft import ScreenDraft
@@ -482,6 +486,509 @@ class ConcurrentDictationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resolve_speaker_label(3, {"3": 12345}), "Speaker 3")
         self.assertEqual(resolve_speaker_label(4, "not-a-dict"), "Speaker 4")
         self.assertIsNone(resolve_speaker_label(None, {"1": "Priya"}))
+
+    def _make_job(self, root, delivery, *, printed=None, captured_at=None):
+        import os
+        folder = TemporaryDirectory(prefix=".dictation-", dir=root)
+        wav_path = Path(folder.name) / "speech.wav"
+        with wave.open(str(wav_path), "wb") as writer:
+            writer.setparams((1, 2, 16_000, 0, "NONE", ""))
+            writer.writeframes(b"\x10\x02" * 1600)
+        os.chmod(wav_path, 0o600)
+        return DictationJob(
+            folder=folder, path=wav_path, frames=1600, languages=(), voice={},
+            output=([], "", None), application="Editor", delivery=delivery,
+            sound=PortableDictation.__init__ and None,
+            interrupted=False, microphone_fallback=False,
+            started=monotonic(), stopped=monotonic(), captured_at=captured_at or time(),
+            done=asyncio.Event(), printed=printed,
+        )
+
+    async def test_async_history_lane_unblocks_paste_and_print_preserves_order_and_drains_on_close(self):
+        state = await self._make_state()
+        history = PortableDictationHistory(state.library.root)
+        history.initialize()
+        transcripts = iter(["First take.", "Second take.", "Printed take."])
+
+        async def transcribe(*_args, **_kwargs):
+            return {"text": next(transcripts), "inferenceMs": 25}
+
+        dictation = PortableDictation(state, transcribe, history)
+        dictation.enabled = True
+        dictation.audio_control = _FakeAudioControl()
+        dictation.sounds = _FakeSounds()
+
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        recorded_order = []
+        original_record = history.record
+
+        def blocked_record(entry, audio=None, **kwargs):
+            if not entered.is_set():
+                loop.call_soon_threadsafe(entered.set)
+                release.wait(timeout=5)
+            recorded_order.append(entry["text"])
+            return original_record(entry, audio, **kwargs)
+
+        delivered = []
+
+        async def deliver(text):
+            delivered.append(text)
+            return PASTE_SENT
+
+        with patch.object(history, "record", side_effect=blocked_record):
+            job1 = self._make_job(state.library.root, deliver, captured_at=time() - 2)
+            job1.sound = dictation.sound
+            job2 = self._make_job(state.library.root, deliver, captured_at=time() - 1)
+            job2.sound = dictation.sound
+            print_reply = asyncio.get_running_loop().create_future()
+            job3 = self._make_job(state.library.root, deliver, printed=print_reply, captured_at=time())
+            job3.sound = dictation.sound
+            temp_dirs = [Path(job.folder.name) for job in (job1, job2, job3)]
+
+            # All three jobs must deliver/print without blocking on the stalled SQLite writer.
+            await asyncio.wait_for(dictation.process_job(job1), timeout=0.5)
+            await asyncio.wait_for(dictation.process_job(job2), timeout=0.5)
+            await asyncio.wait_for(dictation.process_job(job3), timeout=0.5)
+            self.assertEqual(delivered, ["First take.", "Second take."])
+            self.assertEqual(await print_reply, {"status": "transcript", "text": "Printed take."})
+            # Process-local Paste Last reflects the latest non-printed take immediately.
+            self.assertEqual(dictation.snapshot()["text"], "Second take.")
+            # Temporary audio folders stay alive while queued in the background lane.
+            self.assertTrue(all(path.exists() for path in temp_dirs))
+            await asyncio.wait_for(entered.wait(), timeout=1)
+
+            # Closing (quit/update) drains all pending writes cleanly before returning.
+            closing = asyncio.create_task(dictation.close())
+            await asyncio.sleep(0.02)
+            self.assertFalse(closing.done())
+            release.set()
+            await asyncio.wait_for(closing, timeout=2)
+
+        self.assertEqual(recorded_order, ["First take.", "Second take.", "Printed take."])
+        self.assertTrue(all(not path.exists() for path in temp_dirs))
+        entries = history.page(legacy=True, include_audio=True)["entries"]
+        self.assertEqual([entry["text"] for entry in entries], ["Printed take.", "Second take.", "First take."])
+        self.assertTrue(all("audioExpiresAt" in entry for entry in entries))
+
+    async def test_async_history_lane_handles_retention_off_cli_clear_and_write_failures(self):
+        state = await self._make_state()
+        history = PortableDictationHistory(state.library.root)
+        history.initialize()
+        responses = []
+
+        async def transcribe(*_args, **_kwargs):
+            return {"text": responses.pop(0), "inferenceMs": 15}
+
+        dictation = PortableDictation(state, transcribe, history)
+        dictation.enabled = True
+        dictation.audio_control = _FakeAudioControl()
+        dictation.sounds = _FakeSounds()
+
+        async def deliver(_text):
+            return PASTE_SENT
+
+        # 1. Retention disabled: Paste Last remains available while pending and after commit.
+        history.configure(retention=0)
+        responses.append("Private take.")
+        job = self._make_job(state.library.root, deliver)
+        job.sound = dictation.sound
+        await dictation.process_job(job)
+        self.assertEqual(dictation.snapshot()["text"], "Private take.")
+        await dictation.drain_history()
+        self.assertEqual(dictation.snapshot()["text"], "Private take.")
+        self.assertEqual(history.page(legacy=True)["entries"], [])
+
+        # 2. Clear routed through the engine while a write is queued: pre-clear item discarded, post-clear saved.
+        history.configure(retention=7)
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        original_record = history.record
+
+        def gate_first(entry, audio=None, **kwargs):
+            if entry["text"] == "Before CLI clear.":
+                loop.call_soon_threadsafe(entered.set)
+                release.wait(timeout=5)
+            return original_record(entry, audio, **kwargs)
+
+        with patch.object(history, "record", side_effect=gate_first):
+            responses.append("Before CLI clear.")
+            pre = self._make_job(state.library.root, deliver, captured_at=time() - 1)
+            pre.sound = dictation.sound
+            await dictation.process_job(pre)
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            # Clear through the engine authority while the queued write is blocked.
+            clearing = asyncio.create_task(dictation.clear_history())
+            await asyncio.sleep(0)
+            responses.append("After CLI clear.")
+            post = self._make_job(state.library.root, deliver, captured_at=time())
+            post.sound = dictation.sound
+            await dictation.process_job(post)
+            release.set()
+            await clearing
+            await dictation.drain_history()
+
+        self.assertEqual([entry["text"] for entry in history.page(legacy=True)["entries"]], ["After CLI clear."])
+        self.assertEqual(dictation.snapshot()["text"], "After CLI clear.")
+
+        # 3. Transient failure retries and succeeds with WAV intact.
+        attempts = {"count": 0}
+
+        def fail_once(entry, audio=None, **kwargs):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return original_record(entry, audio, **kwargs)
+
+        with patch("portable_dictation.HISTORY_RETRY_DELAY", 0.005), \
+             patch.object(history, "record", side_effect=fail_once):
+            responses.append("Transient retry.")
+            retried = self._make_job(state.library.root, deliver)
+            retried.sound = dictation.sound
+            await dictation.process_job(retried)
+            await dictation.drain_history()
+
+        self.assertEqual(attempts["count"], 2)
+        self.assertEqual(dictation.feedback, PASTE_SENT)
+        saved_texts = [entry["text"] for entry in history.page(legacy=True, include_audio=True)["entries"]]
+        self.assertIn("Transient retry.", saved_texts)
+
+        # 4. Permanent write failure attributes feedback to its take and preserves Paste Last.
+        with patch("portable_dictation.HISTORY_RETRY_DELAY", 0.005), \
+             patch.object(history, "record", side_effect=sqlite3.OperationalError("disk full")), \
+             self.assertLogs("portable_dictation", level="WARNING"):
+            responses.append("Unsaved due to disk.")
+            failed = self._make_job(state.library.root, deliver)
+            failed.sound = dictation.sound
+            await dictation.process_job(failed)
+            await dictation.drain_history()
+
+        self.assertIn("Could not save dictation history.", dictation.feedback)
+        self.assertEqual(dictation.snapshot()["text"], "Unsaved due to disk.")
+
+        # 5. Two concurrent Clears + NO snapshot/status refresh before the next take:
+        #    both Clears serialize in order and the next take is retained in History and Paste Last.
+        await asyncio.gather(dictation.clear_history(), dictation.clear_history())
+        responses.append("Retained after double clear.")
+        after_clear = self._make_job(state.library.root, deliver, captured_at=time() + 1)
+        after_clear.sound = dictation.sound
+        await dictation.process_job(after_clear)
+        await dictation.drain_history()
+        self.assertEqual([entry["text"] for entry in history.page(legacy=True)["entries"]],
+                         ["Retained after double clear."])
+        self.assertEqual(dictation.snapshot()["text"], "Retained after double clear.")
+
+        # 6. A failed Clear surfaces its error and does NOT poison the next take.
+        with patch("portable_dictation.HISTORY_RETRY_DELAY", 0.005), \
+             patch.object(history, "_remove_with_epoch", side_effect=PermissionError("read-only")):
+            with self.assertRaises(PermissionError):
+                await dictation.clear_history()
+        responses.append("Survives failed clear.")
+        after_failed_clear = self._make_job(state.library.root, deliver, captured_at=time() + 2)
+        after_failed_clear.sound = dictation.sound
+        await dictation.process_job(after_failed_clear)
+        await dictation.drain_history()
+        saved_after_fail = [entry["text"] for entry in history.page(legacy=True)["entries"]]
+        self.assertEqual(saved_after_fail[0], "Survives failed clear.")
+        self.assertEqual(dictation.snapshot()["text"], "Survives failed clear.")
+
+    async def test_busy_history_exclusive_lock_after_clear_delivers_immediately_and_retains_take(self):
+        state = await self._make_state()
+        history = PortableDictationHistory(state.library.root)
+        history.initialize()
+
+        async def transcribe(*_args, **_kwargs):
+            return {"text": "Delivered under lock.", "inferenceMs": 12}
+
+        dictation = PortableDictation(state, transcribe, history)
+        dictation.enabled = True
+        dictation.audio_control = _FakeAudioControl()
+        dictation.sounds = _FakeSounds()
+
+        delivered = []
+
+        async def deliver(text):
+            delivered.append(text)
+            return PASTE_SENT
+
+        # Hold a real SQLite EXCLUSIVE write lock while Clear and the next take arrive (no snapshot).
+        lock_conn = sqlite3.connect(history.path, isolation_level=None)
+        try:
+            lock_conn.execute("BEGIN EXCLUSIVE")
+            clear_task = asyncio.create_task(dictation.clear_history())
+            await asyncio.sleep(0)
+            job = self._make_job(state.library.root, deliver, captured_at=time())
+            job.sound = dictation.sound
+            started = monotonic()
+            await dictation.process_job(job)
+            delivery_elapsed = monotonic() - started
+            # Delivery must never stall on a locked History database or pending Clear.
+            self.assertEqual(delivered, ["Delivered under lock."])
+            self.assertLess(delivery_elapsed, 0.25)
+            await asyncio.sleep(0.15)
+            lock_conn.execute("ROLLBACK")
+        finally:
+            lock_conn.close()
+
+        await clear_task
+        await dictation.drain_history()
+        self.assertEqual([entry["text"] for entry in history.page(legacy=True)["entries"]],
+                         ["Delivered under lock."])
+        self.assertEqual(dictation.snapshot()["text"], "Delivered under lock.")
+
+    async def test_cleared_take_never_returns_to_paste_last_when_db_locks_after_reject(self):
+        state = await self._make_state()
+        history = PortableDictationHistory(state.library.root)
+        history.initialize()
+
+        async def transcribe(*_args, **_kwargs):
+            return {"text": "Must stay cleared.", "inferenceMs": 10}
+
+        dictation = PortableDictation(state, transcribe, history)
+        dictation.enabled = True
+        dictation.audio_control = _FakeAudioControl()
+        dictation.sounds = _FakeSounds()
+
+        async def deliver(_text):
+            return PASTE_SENT
+
+        original_record = history.record
+        lock_conn = sqlite3.connect(history.path, isolation_level=None, check_same_thread=False)
+        status_calls = []
+
+        def clear_reject_then_lock(entry, audio=None, *, clear_epoch=None):
+            history.remove()
+            result = original_record(entry, audio, clear_epoch=clear_epoch)
+            # Immediately hold an exclusive SQLite lock right after the rejecting transaction.
+            lock_conn.execute("BEGIN EXCLUSIVE")
+            return result
+
+        try:
+            with patch.object(history, "record", side_effect=clear_reject_then_lock), \
+                 patch.object(history, "status", side_effect=lambda *a, **kw: status_calls.append(1) or (_ for _ in ()).throw(sqlite3.OperationalError("database is locked"))):
+                job = self._make_job(state.library.root, deliver, captured_at=time())
+                job.sound = dictation.sound
+                await dictation.process_job(job)
+                await dictation.drain_history()
+            # No follow-up status read should have been needed after record() returned the epoch.
+            self.assertEqual(status_calls, [])
+            lock_conn.execute("ROLLBACK")
+        finally:
+            lock_conn.close()
+
+        self.assertEqual(history.page(legacy=True)["entries"], [])
+        self.assertEqual(dictation.snapshot()["text"], "")
+
+    async def test_backward_clock_jump_after_clear_still_retains_new_take(self):
+        state = await self._make_state()
+        history = PortableDictationHistory(state.library.root)
+        history.initialize()
+
+        async def transcribe(*_args, **_kwargs):
+            return {"text": "Survives clock jump.", "inferenceMs": 14}
+
+        dictation = PortableDictation(state, transcribe, history)
+        dictation.enabled = True
+        dictation.audio_control = _FakeAudioControl()
+        dictation.sounds = _FakeSounds()
+
+        async def deliver(_text):
+            return PASTE_SENT
+
+        now = time()
+        with patch("portable_dictation_history.time", return_value=now):
+            await dictation.clear_history()
+        # Simulate a two-minute backward system clock adjustment after Clear with no status refresh.
+        earlier = now - 120
+        with patch("portable_dictation.time", return_value=earlier), \
+             patch("portable_dictation_history.time", return_value=earlier):
+            job = self._make_job(state.library.root, deliver, captured_at=earlier)
+            job.sound = dictation.sound
+            await dictation.process_job(job)
+            await dictation.drain_history()
+            self.assertEqual([entry["text"] for entry in history.page(legacy=True)["entries"]],
+                             ["Survives clock jump."])
+            self.assertEqual(dictation.snapshot()["text"], "Survives clock jump.")
+
+    def test_cli_history_clear_routes_to_running_engine_and_falls_back_offline(self):
+        import jardctl
+        from desktop_owner import desktop_lock, try_desktop_lock, unlock_desktop
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            history = PortableDictationHistory(root)
+            history.initialize()
+            history.record({
+                "id": str(uuid4()), "time": time(), "text": "Offline entry", "app": "Editor",
+                "seconds": 1.0, "inferenceMs": 10, "totalMs": 20, "kind": "dictation",
+            })
+            args = SimpleNamespace(
+                action="clear", yes=True, json=True, offset=0, oldest_first=False, raw=False, text=False,
+                query=None, since=None, until=None, app=None, grep=None, search=None, limit=None,
+            )
+            fake_commands = SimpleNamespace(dispatch_history_clear=lambda r: {"removed": 3, "changed": True, "pasteLastCleared": True})
+            with patch.object(jardctl.sys, "platform", "linux"), \
+                 patch.object(jardctl, "library_path", return_value=root), \
+                 patch.object(jardctl, "_portable_commands", return_value=fake_commands):
+                # 1. When Jaro holds the desktop lock, CLI routes Clear to the running engine.
+                with desktop_lock(root, create=True) as lock:
+                    self.assertTrue(try_desktop_lock(lock))
+                    try:
+                        with patch("builtins.print") as printed:
+                            jardctl.run_history(args)
+                        self.assertEqual(json.loads(printed.call_args.args[0])["removed"], 3)
+                    finally:
+                        unlock_desktop(lock)
+                # Entry is still untouched in SQLite because the fake engine handled it.
+                self.assertEqual(len(history.page(legacy=True)["entries"]), 1)
+
+                # 2. When Jaro is stopped (lock available), CLI clears offline directly.
+                with patch("builtins.print") as printed:
+                    jardctl.run_history(args)
+                self.assertEqual(json.loads(printed.call_args.args[0])["removed"], 1)
+                self.assertEqual(history.page(legacy=True)["entries"], [])
+
+    async def test_failed_clear_under_sqlite_lock_preserves_queued_takes_in_history_and_paste_last(self):
+        state = await self._make_state()
+        history = PortableDictationHistory(state.library.root)
+        history.initialize()
+        transcripts = iter(["First queued take.", "Second queued take."])
+
+        async def transcribe(*_args, **_kwargs):
+            return {"text": next(transcripts), "inferenceMs": 10}
+
+        dictation = PortableDictation(state, transcribe, history)
+        dictation.enabled = True
+        dictation.audio_control = _FakeAudioControl()
+        dictation.sounds = _FakeSounds()
+
+        async def deliver(_text):
+            return PASTE_SENT
+
+        loop = asyncio.get_running_loop()
+        first_entered = asyncio.Event()
+        release_first = threading.Event()
+        original_record = history.record
+        original_remove = history._remove_with_epoch
+        lock_conn = sqlite3.connect(history.path, isolation_level=None, check_same_thread=False)
+        locked = {"active": False}
+
+        def gated_record(entry, audio=None, **kwargs):
+            if entry["text"] == "First queued take.":
+                loop.call_soon_threadsafe(first_entered.set)
+                release_first.wait(timeout=5)
+            return original_record(entry, audio, **kwargs)
+
+        def locked_remove(ids=None):
+            if not locked["active"]:
+                lock_conn.execute("BEGIN EXCLUSIVE")
+                locked["active"] = True
+            return original_remove(ids)
+
+        try:
+            with patch("portable_dictation.HISTORY_RETRY_LIMIT", 0), \
+                 patch.object(history, "record", side_effect=gated_record), \
+                 patch.object(history, "_remove_with_epoch", side_effect=locked_remove):
+                # Shorten SQLite busy timeout on the history connection so the exclusive lock fails promptly.
+                orig_connect = sqlite3.connect
+                with patch("portable_dictation_history.sqlite3.connect",
+                           side_effect=lambda *a, **kw: orig_connect(*a, **{**kw, "timeout": 0.05})):
+                    job1 = self._make_job(state.library.root, deliver, captured_at=time() - 1)
+                    job1.sound = dictation.sound
+                    job2 = self._make_job(state.library.root, deliver, captured_at=time())
+                    job2.sound = dictation.sound
+                    await dictation.process_job(job1)
+                    await asyncio.wait_for(first_entered.wait(), timeout=1)
+                    await dictation.process_job(job2)
+                    clearing = asyncio.create_task(dictation.clear_history())
+                    await asyncio.sleep(0)
+                    release_first.set()
+                    with self.assertRaises(sqlite3.OperationalError):
+                        await clearing
+                    await dictation.drain_history()
+            if locked["active"]:
+                lock_conn.execute("ROLLBACK")
+        finally:
+            lock_conn.close()
+
+        # Clear failed with database is locked: epoch is unchanged and both takes survive in History and Paste Last.
+        self.assertEqual(history.status()[0]["clearEpoch"], 0)
+        self.assertEqual([entry["text"] for entry in history.page(legacy=True)["entries"]],
+                         ["Second queued take.", "First queued take."])
+        self.assertEqual(dictation.snapshot()["text"], "Second queued take.")
+
+        # A subsequent successful Clear removes both takes from History and Paste Last.
+        removed = await dictation.clear_history()
+        self.assertEqual(removed, 2)
+        self.assertEqual(history.status()[0]["clearEpoch"], 1)
+        self.assertEqual(history.page(legacy=True)["entries"], [])
+        self.assertEqual(dictation.snapshot()["text"], "")
+
+    async def test_bluetooth_cold_startup_gates_start_cue_until_audible_or_timeout(self):
+        played = []
+
+        class _RecordingSounds:
+            available = True
+
+            async def stop(self):
+                return None
+
+            def play(self, cue, _prefs, *, delay=0, while_valid=None, ready=None, after=None):
+                async def run():
+                    if ready is not None:
+                        await ready.wait()
+                    if while_valid is not None and not while_valid():
+                        return False
+                    played.append(cue)
+                    return True
+                return asyncio.create_task(run())
+
+        # 1. Bluetooth mic holds the cue during digital silence and plays as soon as audible audio arrives.
+        state, dictation = await self._make_dictation()
+        dictation.sounds = _RecordingSounds()
+        dictation.audio_control = _FakeAudioControl()
+        dictation.audio_preferences = AudioPreferences(behavior="none", percent=20)
+        capture = _FakeCapture(state.library.root / "bt.wav")
+        capture.bluetooth_microphone = True
+        capture.usable_audio = asyncio.Event()
+        state.portable_recorder = lambda key, path, mode, **kw: capture
+
+        await dictation.toggle()
+        await asyncio.sleep(0.03)
+        self.assertEqual(played, [])
+        capture.usable_audio.set()
+        await asyncio.sleep(0.03)
+        self.assertEqual(played, ["start"])
+        await dictation.cancel_capture()
+
+        # 2. Quiet-stream fallback plays the cue after BLUETOOTH_CUE_TIMEOUT if mic stays silent.
+        played.clear()
+        capture2 = _FakeCapture(state.library.root / "bt2.wav")
+        capture2.bluetooth_microphone = True
+        capture2.usable_audio = asyncio.Event()
+        state.portable_recorder = lambda key, path, mode, **kw: capture2
+        with patch("portable_dictation.BLUETOOTH_CUE_TIMEOUT", 0.04):
+            await dictation.toggle()
+            await asyncio.sleep(0.01)
+            self.assertEqual(played, [])
+            await asyncio.sleep(0.06)
+            self.assertEqual(played, ["start"])
+        await dictation.cancel_capture()
+
+        # 3. Canceling before audible audio suppresses the delayed cue.
+        played.clear()
+        capture3 = _FakeCapture(state.library.root / "bt3.wav")
+        capture3.bluetooth_microphone = True
+        capture3.usable_audio = asyncio.Event()
+        state.portable_recorder = lambda key, path, mode, **kw: capture3
+        await dictation.toggle()
+        await asyncio.sleep(0.02)
+        await dictation.cancel_capture()
+        capture3.usable_audio.set()
+        await asyncio.sleep(0.02)
+        self.assertEqual(played, [])
 
 
 if __name__ == "__main__":

@@ -17,6 +17,37 @@ import server
 
 
 class RustSpeechTests(unittest.TestCase):
+    def test_cohere_offline_install_serializes_concurrent_verified_downloads(self):
+        data = b"pinned Cohere model"
+        key = "cohere-nano"
+
+        async def install(root):
+            source, target = root / "offline cache", root / "speech-models"
+            source.mkdir()
+            filename = rust_speech.cohere_filename(key)
+            (source / filename).write_bytes(data)
+
+            async def copy(*args):
+                self.assertEqual(args[-1], (source / filename).resolve().as_uri())
+                # Let the second installer reach the lock before the first publishes the file.
+                await asyncio.sleep(.02)
+                args[args.index("--output") + 1].write_bytes(data)
+                return SimpleNamespace(returncode=0, wait=AsyncMock(return_value=0))
+
+            with patch.object(asyncio, "create_subprocess_exec", side_effect=copy) as curl:
+                results = await asyncio.gather(*(rust_speech.download_cohere_gguf(target, key, allow_download=True,
+                                                                                 source=source) for _ in range(2)))
+                self.assertEqual(results, [target / filename] * 2)
+                curl.assert_awaited_once()
+            self.assertEqual((target / filename).read_bytes(), data)
+            self.assertFalse((target / filename).with_suffix(".partial").exists())
+
+        variant, revision, _, _ = rust_speech.COHERE_MODELS[key]
+        with TemporaryDirectory() as temp, patch.dict(rust_speech.COHERE_MODELS, {
+            key: (variant, revision, len(data), hashlib.sha256(data).hexdigest()),
+        }):
+            asyncio.run(install(Path(temp)))
+
     def test_rumble_download_resumes_and_reuses_verified_model(self):
         data = b"pinned model"
 
@@ -218,7 +249,7 @@ class RustSpeechTests(unittest.TestCase):
 
     def test_cohere_uses_native_word_timing_on_the_meeting_timeline(self):
         async def run():
-            state = SimpleNamespace(inference=server.SpeechInference())
+            state = SimpleNamespace(inference=server.SpeechInference(), speech_model="cohere-nano")
             client = SimpleNamespace(transcribe_pcm_aligned=AsyncMock(return_value={
                 "text": "Oh, hello world.", "language": None, "ln_post": None,
                 "words": [{"text": "hello", "startMs": 300, "endMs": 600},
@@ -234,6 +265,7 @@ class RustSpeechTests(unittest.TestCase):
                 pcm, languages=("en",), vocabulary=(), screen_speech=True, include_ln_post=True,
             )
             self.assertEqual(result["language"], "English")
+            self.assertEqual(result["model"], "CohereLabs/cohere-transcribe-2.0-nano")
             self.assertEqual(result["words"], [
                 {"text": "Oh,", "separator": " ", "start": None, "end": None, "blockStart": 2.0},
                 {"text": "hello", "separator": " ", "start": 2.3, "end": 2.6},
@@ -253,13 +285,15 @@ class RustSpeechTests(unittest.TestCase):
                 push=lambda _pcm, offset: received.append(offset),
                 label=lambda *args, **kwargs: ([], []),
             )
-            state = SimpleNamespace(inference=server.SpeechInference(), rust_speech=rumble, rust_speech_checked=True)
+            state = SimpleNamespace(inference=server.SpeechInference(), rust_speech=rumble,
+                                    rust_speech_checked=True, speech_model="cohere")
             pcm = struct.pack("<f", 0.1) * 16_000
             with patch("server.selected_cohere_speech", new=AsyncMock(return_value=cohere)), \
                     patch("server.ensure_cpu_aligner", return_value=None), self.assertLogs("uvicorn.error", "WARNING"):
                 result = await server.decode_pcm(state, pcm, ("en",), speakers=speakers, offset=32_000,
                                                  live=True, vocabulary=("Jaro",))
             self.assertEqual(result["text"], "Recovered")
+            self.assertEqual(result["model"], "Reson8/Rumble-2-Flash")
             self.assertEqual(received, [32_000])
             self.assertEqual(rumble.transcribe_pcm_aligned.await_args.kwargs["vocabulary"], ("Jaro",))
 

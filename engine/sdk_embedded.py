@@ -82,7 +82,10 @@ async def prepare_embedded_speech(state, source, repair):
                 await install
 
 
-def run_embedded(router, inference_factory, model_factory, *, prepare=False, source=None, repair=False):
+def run_embedded(router, inference_factory, model_factory, *, speech_model, prepare=False, source=None, repair=False):
+    from engine_paths import library_path
+    from rust_speech import RUMBLE_SELECTION, close_cohere_speech, initialize_cohere_speech
+    from rumble_model import speech_weights_installed
     from saved_dictations import shared_vocabulary
 
     def build_app(root, record):
@@ -97,14 +100,21 @@ def run_embedded(router, inference_factory, model_factory, *, prepare=False, sou
                     raise
                 app.state.startup_event({"type": "progress", "phase": "loading"})
             app.state.embedded_vocabulary = await asyncio.to_thread(shared_vocabulary)
-            try:
-                app.state.model = await asyncio.to_thread(model_factory)
-            except Exception:
-                if prepare:
-                    app.state.startup_event({"type": "error", "code": "model-load-failed"})
-                raise
+            if speech_model == RUMBLE_SELECTION:
+                try:
+                    app.state.model = await asyncio.to_thread(model_factory)
+                except Exception:
+                    if prepare:
+                        app.state.startup_event({"type": "error", "code": "model-load-failed"})
+                    raise
+            else:
+                app.state.model = None
+                app.state.model_lazy = speech_weights_installed()
             app.state.status = "ready"
-            yield
+            try:
+                yield
+            finally:
+                await close_cohere_speech(app.state)
 
         app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
         app.include_router(router)
@@ -115,6 +125,8 @@ def run_embedded(router, inference_factory, model_factory, *, prepare=False, sou
         app.state.inference = inference_factory()
         app.state.sdk_pending = 0
         app.state.draining = False
+        app.state.speech_model = speech_model
+        initialize_cohere_speech(app.state, library_path())
         return app
 
     return run_owned_service(build_app)
@@ -230,10 +242,12 @@ def read_ready(process, timeout):
 
 
 @contextmanager
-def owned_transcriber():
+def owned_transcriber(*, model=None):
     helper = os.environ.get("JARD_EMBEDDED_HELPER")
     command = ([helper, "service", "--embedded"] if helper else
                [sys.executable, str(Path(__file__).with_name("server.py")), "--embedded"])
+    if model is not None:
+        command.extend(("--embedded-speech-model", model))
     with owned_service(command) as (record, _):
         yield record
 
@@ -302,12 +316,17 @@ def sdk_service_status(record):
     return (sdk_service_health(record) or {}).get("status")
 
 
-def sdk_transcription(record, audio, languages):
+def sdk_transcription(record, audio, languages, *, model=None):
+    from rust_speech import SPEECH_MODEL_IDS
+
     connection = HTTPConnection("127.0.0.1", record["port"], timeout=3)
     try:
         verify_service(connection, record)
         connection.sock.settimeout(180)
-        query = urlencode({"language": languages, "speech_screen": "true"}, doseq=True)
+        options = {"language": languages, "speech_screen": "true"}
+        if model is not None:
+            options["model"] = model
+        query = urlencode(options, doseq=True)
         route = SDK_PATH + "/transcriptions?" + query
         connection.request("POST", route, body=audio, headers={
             "Authorization": "Bearer " + record["token"], "Content-Type": "audio/wav",
@@ -318,9 +337,13 @@ def sdk_transcription(record, audio, languages):
             detail = result.get("detail", "Local transcription failed.")
             raise RuntimeError(detail.get("message", "Local transcription failed.") if isinstance(detail, dict) else detail)
         text = result["transcript"]
+        models = result.get("models")
         if not isinstance(text, str):
             raise ValueError("Invalid transcript.")
-        return text
+        if models is not None and (not isinstance(models, list)
+                or any(item not in SPEECH_MODEL_IDS.values() for item in models) or (text.strip() and not models)):
+            raise ValueError("Invalid transcription models.")
+        return text, models
     except (HTTPProtocolError, ValueError, AttributeError, KeyError) as error:
         raise RuntimeError("The local Jaro transcription service returned an invalid response.") from error
     finally:

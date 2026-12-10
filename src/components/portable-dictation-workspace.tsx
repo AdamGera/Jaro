@@ -63,8 +63,10 @@ type DictationStatus = {
   otherAudioPercent?: number
   otherAudioModes?: DictationPreferences["audioWhileDictating"][]
   noiseCleanup: boolean
+  speechCleanup?: boolean
   boostMicrophone: boolean
   cleanupStatus: "notInstalled" | "downloading" | "error" | "ready"
+  speechCleanupStatus?: "notInstalled" | "downloading" | "error" | "ready" | "unavailable"
   retention: DictationPreferences["retention"]
   historyRevision: number
   historyAvailable: boolean
@@ -260,6 +262,24 @@ function VoiceInput({ visible, disabled, status, languages, configure, saveVocab
         {languages.map(option => <option key={option.code} value={option.code}>{option.name}</option>)}
       </select>}
     </SettingRow>
+    {status?.speechCleanupStatus !== "unavailable" && (() => {
+      const lang = status?.language ?? ""
+      const isDetect = !lang
+      const isEnglish = lang.toLowerCase().split(/[-_]/)[0] === "en"
+      const detail = status?.speechCleanup && status.speechCleanupStatus === "downloading"
+        ? "Downloading 30 MB cleanup model. Dictation works normally during setup."
+        : status?.speechCleanup && status.speechCleanupStatus === "error"
+          ? "Cleanup model is unavailable. Turn this setting off and on to retry."
+          : status?.speechCleanup && isDetect
+            ? "Paused: dictation language is Detect automatically. Choose English to use cleanup."
+            : status?.speechCleanup && !isEnglish
+              ? "English only — paused for the current dictation language."
+              : "Removes ums, restarts, and spoken corrections, and formats numbers, emails, and links (English only)."
+      return <SettingRow icon={Sparkles} title={t("Clean up what I say")} detail={t(detail)}>
+        {labels => <input {...labels} type="checkbox" role="switch" checked={status?.speechCleanup ?? false} disabled={disabled}
+          onChange={event => void configure("/voice-input", { setting: "speechCleanup", enabled: event.target.checked })} />}
+      </SettingRow>
+    })()}
     <DictationVocabulary saved={status?.vocabularyEntries} saveVocabulary={saveVocabulary} />
     <SettingRow icon={Mic} title={t("Microphone")} detail={t(detail)}>
       {labels => <select {...labels} value={options?.selected ?? ""} disabled={disabled || saving || !options}
