@@ -245,7 +245,9 @@ def verify_retention(library, helper, api, base, managed_meeting):
                 assert error.code == 404
         assert all(row["id"] != identifier for row in json.loads(helper("jardctl", "meetings", "list", "--json")))
         for _ in range(50):
-            if retained.is_dir() and not audio.exists() and managed_archive.is_dir():
+            if (not audio.exists() and (retained / "Audio" / "source.wav").is_file()
+                    and all((archive / name).is_file() for archive in (retained, managed_archive)
+                            for name in ("Transcript.md", "Notes.md"))):
                 break
             time.sleep(0.2)
         assert (retained / "Audio" / "source.wav").read_bytes() == b"disposable recording"
@@ -420,7 +422,7 @@ def run(app, model_source, rust_model=None):
     check_linked_libraries(app)
     with (app / "Contents/Info.plist").open("rb") as f:
         info = plistlib.load(f)
-        assert info["LSMinimumSystemVersion"] == "26.0" and info["NSCalendarsFullAccessUsageDescription"]
+        assert info["LSMinimumSystemVersion"] == "15.2" and info["NSCalendarsFullAccessUsageDescription"]
         assert info["NSCameraUsageDescription"]
     with tempfile.TemporaryDirectory(prefix="jard package ") as scratch:
         work = Path(scratch)

@@ -14,19 +14,20 @@ int wmain(int argc, wchar_t **argv) {
     HRESULT status = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     if (FAILED(status)) return 1;
     const BOOL folder = storage || wcscmp(argv[1], L"--choose-annotation-export-folder") == 0;
-    const BOOL open = folder || wcscmp(argv[1], L"--choose-application") == 0;
+    const BOOL camera = wcscmp(argv[1], L"--choose-camera") == 0;
+    const BOOL open = camera || folder || wcscmp(argv[1], L"--choose-application") == 0;
     IFileDialog *dialog = NULL;
     IShellItem *item = NULL;
     PWSTR path = NULL;
     const wchar_t *name = image ? argv[2] : argv[1];
     const BOOL jpeg = image && wcsstr(name, L".jpg") != NULL;
-    const COMDLG_FILTERSPEC filter = {open ? L"Applications" : image ? (jpeg ? L"JPEG image" : L"PNG image") : L"MP4 video",
-                                    open ? L"*.exe" : image ? (jpeg ? L"*.jpg" : L"*.png") : L"*.mp4"};
+    const COMDLG_FILTERSPEC filter = {camera ? L"Camera recording" : open ? L"Applications" : image ? (jpeg ? L"JPEG image" : L"PNG image") : L"MP4 video",
+                                    camera ? L"*.mp4;*.mov;*.m4v" : open ? L"*.exe" : image ? (jpeg ? L"*.jpg" : L"*.png") : L"*.mp4"};
     status = CoCreateInstance(open ? &CLSID_FileOpenDialog : &CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER,
                               &IID_IFileDialog, (void **)&dialog);
     if (SUCCEEDED(status)) status = IFileDialog_SetTitle(dialog, storage ? L"Choose an Annotations folder" :
                                                                         folder ? L"Choose an annotation export folder" :
-                                                                        open ? L"Choose an application" : image ? L"Save image" : L"Save video");
+                                                                        camera ? L"Choose a camera recording" : open ? L"Choose an application" : image ? L"Save image" : L"Save video");
     if (!folder && SUCCEEDED(status)) status = IFileDialog_SetFileTypes(dialog, 1, &filter);
     if (!open && SUCCEEDED(status)) status = IFileDialog_SetDefaultExtension(dialog, image ? (jpeg ? L"jpg" : L"png") : L"mp4");
     if (!open && SUCCEEDED(status)) status = IFileDialog_SetFileName(dialog, name);
@@ -93,7 +94,8 @@ int main(int argc, char **argv) {
     if ((image ? argc != 3 : argc == 3 && !storage) || !gtk_init_check()) return 1;
     g_set_application_name("Jaro");
     GtkFileDialog *dialog = gtk_file_dialog_new();
-    struct result result = {g_main_loop_new(NULL, FALSE), 1, g_str_equal(argv[1], "--choose-application"),
+    const gboolean camera = g_str_equal(argv[1], "--choose-camera");
+    struct result result = {g_main_loop_new(NULL, FALSE), 1, camera || g_str_equal(argv[1], "--choose-application"),
                             storage || g_str_equal(argv[1], "--choose-annotation-export-folder")};
     if (result.folder) {
         gtk_file_dialog_set_title(dialog, storage ? "Choose an Annotations folder" : "Choose an annotation export folder");
@@ -104,11 +106,15 @@ int main(int argc, char **argv) {
         }
         gtk_file_dialog_select_folder(dialog, NULL, NULL, selected, &result);
     } else if (result.open) {
-        gtk_file_dialog_set_title(dialog, "Choose an application");
+        gtk_file_dialog_set_title(dialog, camera ? "Choose a camera recording" : "Choose an application");
         GListStore *filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
         GtkFileFilter *launchers = gtk_file_filter_new();
-        gtk_file_filter_set_name(launchers, "Application launchers");
-        gtk_file_filter_add_pattern(launchers, "*.desktop");
+        gtk_file_filter_set_name(launchers, camera ? "Camera recordings" : "Application launchers");
+        if (camera) {
+            gtk_file_filter_add_suffix(launchers, "mp4");
+            gtk_file_filter_add_suffix(launchers, "mov");
+            gtk_file_filter_add_suffix(launchers, "m4v");
+        } else gtk_file_filter_add_pattern(launchers, "*.desktop");
         g_list_store_append(filters, launchers);
         GtkFileFilter *all = gtk_file_filter_new();
         gtk_file_filter_set_name(all, "All files");

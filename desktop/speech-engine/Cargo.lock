@@ -866,7 +866,7 @@ dependencies = [
 [[package]]
 name = "transcribe-cpp"
 version = "0.6.0"
-source = "git+https://github.com/anomalyco/transcribe.cpp?rev=5c01a045f55ba0068b61f1a82a2628aa7bf8919f#5c01a045f55ba0068b61f1a82a2628aa7bf8919f"
+source = "git+https://github.com/anomalyco/transcribe.cpp?rev=e5570b1e4584eacfb075d245366dc22a940e0f6e#e5570b1e4584eacfb075d245366dc22a940e0f6e"
 dependencies = [
  "log",
  "thiserror",
@@ -877,7 +877,7 @@ dependencies = [
 [[package]]
 name = "transcribe-cpp-sys"
 version = "0.6.0"
-source = "git+https://github.com/anomalyco/transcribe.cpp?rev=5c01a045f55ba0068b61f1a82a2628aa7bf8919f#5c01a045f55ba0068b61f1a82a2628aa7bf8919f"
+source = "git+https://github.com/anomalyco/transcribe.cpp?rev=e5570b1e4584eacfb075d245366dc22a940e0f6e#e5570b1e4584eacfb075d245366dc22a940e0f6e"
 dependencies = [
  "cmake",
  "serde_json",
@@ -886,7 +886,7 @@ dependencies = [
 [[package]]
 name = "transcribe-cpp-types"
 version = "0.6.0"
-source = "git+https://github.com/anomalyco/transcribe.cpp?rev=5c01a045f55ba0068b61f1a82a2628aa7bf8919f#5c01a045f55ba0068b61f1a82a2628aa7bf8919f"
+source = "git+https://github.com/anomalyco/transcribe.cpp?rev=e5570b1e4584eacfb075d245366dc22a940e0f6e#e5570b1e4584eacfb075d245366dc22a940e0f6e"
 
 [[package]]
 name = "unicode-ident"

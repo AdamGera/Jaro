@@ -17,6 +17,7 @@ static NSString *const lastSessionKey = @"JardLastMeetingSession";
 static NSString *const autoStopKey = @"JardMeetingAutoStop";
 static NSString *const stopRequestedCallsKey = @"JardMeetingStopRequestedCalls";
 static NSString *const noiseCleanupKey = @"JardMeetingNoiseCleanup";
+static NSString *const excludeDictationKey = @"JardExcludeMeetingDictation";
 static NSString *const boostMicrophoneKey = @"JardMeetingBoostMicrophone";
 static NSString *const indicatorKey = @"JardShowMeetingIndicator";
 static NSString *const cornerKey = @"JardMeetingIndicatorCorner";
@@ -107,6 +108,8 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
 @property(nonatomic, weak) NSButton *meetingWorkspaceButton;
 @property(nonatomic, copy) NSString *phase, *message, *recordingID, *sessionID, *lastSavedSessionID, *providerLabel;
 @property(nonatomic, copy) NSString *provisionalTitle, *meetingTitle;
+@property(nonatomic) BOOL paused, micMuted, excludingDictation;
+@property(nonatomic, weak) NSButton *pauseControl, *muteControl;
 @property(nonatomic) BOOL microphoneSilent;
 @property(nonatomic) BOOL microphoneUnavailable;
 @property(nonatomic) BOOL systemAudioUnavailable;
@@ -224,6 +227,9 @@ static CGFloat meetingClockWidth(NSTextField *caption) {
         @"hasSavedMeeting": @(self.lastSavedSessionID != nil),
         @"hasNewText": @(self.hasNewExcerpt), @"copying": @(self.copying), @"policies": self.policies.allValues,
         @"providerPolicies": [self providerPolicies], @"defaultPolicy": self.defaultPolicy,
+        @"paused": @(self.recording && self.paused), @"muted": @(self.recording && self.micMuted),
+        @"excludingDictation": @(self.recording && self.excludingDictation),
+        @"excludeDictation": @([NSUserDefaults.standardUserDefaults boolForKey:excludeDictationKey]),
         @"microphoneSilent": @(self.recording && self.microphoneSilent && !self.microphoneUnavailable),
         @"microphoneUnavailable": @(self.recording && self.microphoneUnavailable),
         @"systemAudioUnavailable": @(self.recording && self.systemAudioUnavailable),
@@ -861,6 +867,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     self.excerptFeedback = nil;
     self.seconds = 0;
     self.recordingRMS = self.recordingLevelAt = 0;
+    self.paused = self.micMuted = self.excludingDictation = NO;
     self.microphoneSilent = NO;
     self.microphoneUnavailable = NO;
     self.systemAudioUnavailable = NO;
@@ -884,6 +891,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     NSMutableDictionary *options = [@{@"meeting": identifier, @"meetingLabel": self.providerLabel, @"languages": languages,
         @"mode": @"both", @"live": @YES, @"diarization": @YES} mutableCopy];
     if ([NSUserDefaults.standardUserDefaults boolForKey:noiseCleanupKey]) options[@"noiseCleanup"] = @YES;
+    if ([NSUserDefaults.standardUserDefaults boolForKey:excludeDictationKey]) options[@"excludeDictation"] = @YES;
     if ([NSUserDefaults.standardUserDefaults boolForKey:boostMicrophoneKey]) options[@"boostMicrophone"] = @YES;
     if (event) options[@"meetingCalendar"] = @{@"title": event.title, @"attendees": event.attendees};
     if (self.meetingTitle) options[@"meetingTitle"] = self.meetingTitle;
@@ -999,6 +1007,12 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
         if (availabilityChanged)
             [self announceMeetingStatus:JardLocalized(unavailable ? @"Meeting microphone reconnecting." : @"Meeting microphone reconnected.")];
         if (self.changed) self.changed([self status]);
+    } else if ([event isEqual:@"meetingControl"]) {
+        self.paused = [capture[@"paused"] boolValue];
+        self.micMuted = [capture[@"muted"] boolValue];
+        self.excludingDictation = [capture[@"excluding"] boolValue];
+        [self updateCaption];
+        if (self.changed) self.changed(self.status);
     } else if ([event isEqual:@"levels"]) {
         if (!self.recording && !self.waitingForCaptureEnd) return;
         NSInteger before = (NSInteger)self.seconds;
@@ -1282,6 +1296,15 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
         }
         [self begin:YES automatic:NO languages:languages reply:reply];
         return;
+    } else if ([@[@"pause", @"resume", @"mute", @"unmute"] containsObject:action]) {
+        if (!self.recording || self.waitingForCaptureEnd || !self.recordingID) {
+            reply(nil, @"No meeting is ready."); return;
+        }
+        NSString *identifier = self.recordingID;
+        self.send(@"jard.meetingControl", @{@"meeting": identifier, @"action": action}, ^(id result, NSString *error) {
+            reply(error ? nil : self.status, error);
+        });
+        return;
     } else if ([action isEqual:@"stop"]) {
         [self stop:reply];
         return;
@@ -1341,12 +1364,14 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
         [self answerCalendar:identifier choice:choice reply:reply];
         return;
     } else if ([action isEqual:@"calendarReminders"] || [action isEqual:@"calendarMenuBar"] ||
+        [action isEqual:@"calendarHideUnanswered"] ||
         [action isEqual:@"calendarInclude"] || [action isEqual:@"autoStop"] || [action isEqual:@"stopRequestedCalls"]) {
         NSNumber *enabled = request[@"enabled"];
         if (enabled != (__bridge NSNumber *)kCFBooleanTrue && enabled != (__bridge NSNumber *)kCFBooleanFalse) {
             reply(nil, @"Choose whether to enable this meeting setting."); return;
         }
         if ([action isEqual:@"calendarReminders"]) [self.calendar setReminders:enabled.boolValue];
+        else if ([action isEqual:@"calendarHideUnanswered"]) [self.calendar setHideUnanswered:enabled.boolValue];
         else if ([action isEqual:@"calendarMenuBar"]) [self.calendar setMenuBar:enabled.boolValue];
         else if ([action isEqual:@"calendarInclude"]) {
             NSString *identifier = request[@"id"];
@@ -1371,13 +1396,13 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
                 if (self.automaticRecording && self.autoStopAt) [self keepButton:nil];
             }
         }
-    } else if ([action isEqual:@"noiseCleanup"] || [action isEqual:@"boostMicrophone"]) {
+    } else if ([action isEqual:@"noiseCleanup"] || [action isEqual:@"boostMicrophone"] || [action isEqual:@"excludeDictation"]) {
         NSNumber *enabled = request[@"enabled"];
         if (enabled != (__bridge NSNumber *)kCFBooleanTrue && enabled != (__bridge NSNumber *)kCFBooleanFalse) {
             reply(nil, @"Choose whether to enable this meeting setting."); return;
         }
         [NSUserDefaults.standardUserDefaults setBool:enabled.boolValue
-            forKey:[action isEqual:@"noiseCleanup"] ? noiseCleanupKey : boostMicrophoneKey];
+            forKey:[action isEqual:@"noiseCleanup"] ? noiseCleanupKey : [action isEqual:@"excludeDictation"] ? excludeDictationKey : boostMicrophoneKey];
     } else if ([action isEqual:@"detection"]) {
         NSNumber *enabled = request[@"enabled"];
         if (enabled != (__bridge NSNumber *)kCFBooleanTrue && enabled != (__bridge NSNumber *)kCFBooleanFalse) {
@@ -1550,6 +1575,13 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
             @{NSAccessibilityAnnouncementKey: @"Meeting agent prompt copied.", NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)});
     }
 }
+- (void)controlButton:(NSButton *)sender {
+    NSString *action = sender == self.pauseControl ? (self.paused ? @"resume" : @"pause") :
+        (self.micMuted ? @"unmute" : @"mute");
+    [self request:@{@"action": action} reply:^(id status, NSString *error) {
+        if (error) [self announceMeetingStatus:error];
+    }];
+}
 - (void)stopButton:(id)sender { [self stop:nil]; }
 - (void)retryPermissionButton:(id)sender { [self retryPermission:nil]; }
 - (void)privacyButton:(id)sender { [self openRecordingPrivacy]; }
@@ -1669,7 +1701,11 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     BOOL ended = [self.phase isEqual:@"callEnded"];
     self.caption.maximumNumberOfLines = ended ? 2 : 1;
     self.caption.lineBreakMode = ended ? NSLineBreakByWordWrapping : NSLineBreakByTruncatingTail;
-    NSString *notice = self.systemAudioPermissionDenied ? JardLocalized(@"Mac audio access needed") :
+    self.pauseControl.title = JardLocalized(self.paused ? @"Resume recording" : @"Pause recording");
+    self.muteControl.title = JardLocalized(self.micMuted ? @"Unmute meeting mic" : @"Mute meeting mic");
+    NSString *notice = self.paused ? JardLocalized(@"Paused") :
+        self.micMuted || self.excludingDictation ? JardLocalized(@"Meeting mic muted") :
+        self.systemAudioPermissionDenied ? JardLocalized(@"Mac audio access needed") :
         self.microphoneUnavailable && self.systemAudioUnavailable ? @"Audio inputs reconnecting" :
         self.microphoneUnavailable ? @"Microphone reconnecting" : self.systemAudioUnavailable ? @"Mac audio reconnecting" :
         self.microphoneSilent ? @"Microphone silent" :
@@ -1811,6 +1847,7 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     }
     self.recordingActions.firstObject.enabled = open && reveal >= .24 && !self.waitingForCaptureEnd;
     BOOL revealed = open && progress >= .94;
+    self.pauseControl.enabled = self.muteControl.enabled = revealed && self.recording && !self.waitingForCaptureEnd;
     if (self.recordingControlsRevealed != revealed) {
         self.recordingControlsRevealed = revealed;
         [self updateCopyControls];
@@ -1898,7 +1935,11 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     NSButton *all = [self button:@"Copy All" action:@selector(copyAllButton:) area:NSZeroRect into:surface];
     NSButton *prompt = [self button:@"Copy Agent Prompt" action:@selector(copyMeetingAgentPrompt:) area:NSZeroRect into:surface];
     NSButton *openApp = [self button:@"Open in Jaro" action:@selector(openWorkspaceButton:) area:NSZeroRect into:surface];
-    self.recordingActions = @[stop, newText, all, prompt, openApp];
+    NSButton *pause = [self button:@"" action:@selector(controlButton:) area:NSZeroRect into:surface];
+    NSButton *mute = [self button:@"" action:@selector(controlButton:) area:NSZeroRect into:surface];
+    self.pauseControl = pause;
+    self.muteControl = mute;
+    self.recordingActions = @[stop, newText, all, prompt, openApp, pause, mute];
     self.incrementalTextButton = newText;
     self.fullTextButton = all;
     self.agentPromptButton = prompt;
@@ -1975,6 +2016,11 @@ static BOOL verifiedCall(JardCall *target, NSArray<JardCall *> *observations) {
     if (self.recordingResultTitle) return;
     self.recordingResultAt = NSProcessInfo.processInfo.systemUptime;
     self.recordingResultOrigin = self.panel.frame.size;
+    if (self.pauseControl && self.muteControl) {
+        [self.pauseControl removeFromSuperview];
+        [self.muteControl removeFromSuperview];
+        self.recordingActions = [self.recordingActions subarrayWithRange:NSMakeRange(0, self.recordingActions.count - 2)];
+    }
     [self.recordingMeter beginDismissal];
     self.recordingNotice.hidden = YES;
     self.caption.stringValue = meetingClock(self.seconds);

@@ -1,5 +1,14 @@
 # Jaro release notes
 
+## 0.0.23 · Unreleased
+
+- Capture screenshots and recordings from Annotate. Use Quick Access to reopen them. On Mac, enable system-wide screenshot shortcuts for a floating card with Copy, Edit and Open library actions. Save a cropped or marked-up copy while keeping the source.
+- Trim recordings, adjust color and zoom, mix separate audio tracks, position a camera overlay and arrange timed masks and highlights. Original recordings can contain all source tracks, including the camera. Review the exported copy before sharing.
+- Pause or mute a meeting from the Mac capsule. Exclude dictation from supported meeting microphone tracks, manage tags and transcribe saved meeting audio again.
+- Search settings, switch between installed speech models, compare dictations and apply transformations to saved text. An optional Gemini integration can send completed recordings to Google with your own API key. Local processing remains the default.
+- Use the CLI and MCP setup tools and the Jaro skill. Desktop Rust workers handle media effects, speaker matching, dictation cleanup and history comparisons.
+- Mobile keyboards add emoji favorites and typing improvements. See the [platform notes](docs/hex-sync.md) for shortcut behavior, experiments and supported configurations.
+
 ## 0.0.22 · December 10, 2026
 
 ### CLI and MCP

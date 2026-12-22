@@ -32,7 +32,7 @@ Regenerate the Settings preview after changing the indicator renderer or `deskto
 
 ```sh
 preview_build=$(mktemp -d)
-xcrun swiftc -O -target arm64-apple-macos26.0 \
+xcrun swiftc -O -target arm64-apple-macos15.2 \
   desktop/indicator/DotScopeSimulation.swift desktop/indicator/JardDictationMeter.swift \
   desktop/build-tools/render-sound-preview.swift -o "$preview_build/render"
 "$preview_build/render" desktop/assets/dictation-sounds/preview.json src/assets/dictation-preview.png

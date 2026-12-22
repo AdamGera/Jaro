@@ -1,7 +1,10 @@
+import ctypes
 import json
 import re
 import struct
+import sys
 from contextlib import contextmanager
+from functools import cache
 from itertools import pairwise
 from pathlib import Path
 
@@ -28,6 +31,115 @@ def word_records(text, words, start, duration):
             **({} if timing else {"blockStart": start}),
         })
     return records
+
+
+class _SpeakerBlock(ctypes.Structure):
+    _fields_ = [("start", ctypes.c_int64), ("length", ctypes.c_size_t), ("frames", ctypes.c_void_p)]
+
+
+@cache
+def speaker_worker():
+    from engine_paths import ENGINE_ROOT, WORKSPACE_ROOT
+
+    if sys.platform == "darwin":
+        if WORKSPACE_ROOT != ENGINE_ROOT:
+            return None
+        path = WORKSPACE_ROOT.parent.parent / "Helpers/jaro-speakers.dylib"
+    else:
+        path = WORKSPACE_ROOT / "bin" / ("jaro-desktop.dll" if sys.platform == "win32" else "jaro-desktop.so")
+    if not path.is_file():
+        return None
+    try:
+        worker = ctypes.CDLL(str(path)).jaro_assign_speakers
+    except (AttributeError, OSError):
+        return None
+    worker.argtypes = (ctypes.POINTER(_SpeakerBlock), ctypes.c_size_t, ctypes.POINTER(ctypes.c_int64),
+                       ctypes.c_size_t, ctypes.c_uint8, ctypes.POINTER(ctypes.c_uint8))
+    worker.restype = ctypes.c_bool
+    return worker
+
+
+def frame_span(start, end, stride):
+    first = max(0, round(start / stride))
+    return first, max(first + 1, round(end / stride))
+
+
+def _speaker(blocks, first, last, previous):
+    scores = np.zeros(8, dtype=np.float32)
+    for block_start, activity in blocks:
+        left = max(0, first - block_start)
+        right = min(len(activity), last - block_start)
+        if right > left:
+            frames = activity[left:right]
+            scores += np.where(frames > 0.5, frames, 0).sum(axis=0)
+    if not scores.any():
+        return None
+    best = int(scores.argmax())
+    if previous and scores[previous - 1] >= scores[best] * 0.9:
+        return previous
+    return best + 1
+
+
+def assign_speakers(blocks, spans, previous):
+    if not spans or not blocks:
+        return [None] * len(spans)
+    # Keep a strong reference to all NumPy storage while ctypes releases the GIL.
+    blocks = tuple(blocks)
+    worker = speaker_worker()
+    if worker and all(a.ndim == 2 and a.shape[1] == 8 and a.dtype == np.float32
+                      and a.flags.c_contiguous and a.flags.aligned for _, a in blocks):
+        refs = (_SpeakerBlock * len(blocks))(*((start, len(a), a.ctypes.data) for start, a in blocks))
+        bounds = (ctypes.c_int64 * (len(spans) * 2))(*(frame for pair in spans for frame in pair))
+        output = (ctypes.c_uint8 * len(spans))()
+        if worker(refs, len(blocks), bounds, len(spans), previous or 0, output):
+            return [number or None for number in output]
+    speakers = []
+    for first, last in spans:
+        speaker = _speaker(blocks, first, last, previous) if first >= 0 else None
+        speakers.append(speaker)
+        previous = speaker or previous
+    return speakers
+
+
+def label_speakers(session, text, words, offset, duration, sample_rate, include_word_times):
+    if not text:
+        return [], []
+    if offset > session.offset:
+        session.previous_speaker = session.last_speaker
+        session.offset = offset
+
+    start = offset / sample_rate
+    records = word_records(text, words, start, duration)
+    spans = [frame_span(word["start"], word["end"], session.frame_duration)
+             if word["start"] is not None else (-1, 0) for word in records]
+    timed_speakers = assign_speakers(session.blocks, spans, session.previous_speaker)
+    first_timed = next((item for item in timed_speakers if item), None)
+    if first_timed:
+        speaker = session.previous_speaker or first_timed
+    else:
+        # With no word anchors, the audio can still identify the voice in this block.
+        speaker = assign_speakers(session.blocks, [frame_span(start, start + duration, session.frame_duration)],
+                                  session.previous_speaker)[0] or session.previous_speaker or 1
+    pieces = []
+    for word, timed_speaker in zip(records, timed_speakers, strict=True):
+        next_speaker = timed_speaker or speaker
+        word_start, word_end = word["start"], word["end"]
+        if not pieces or next_speaker != speaker:
+            pieces.append({
+                "speaker": next_speaker,
+                "start": word_start if word_start is not None else round(start, 3),
+                "end": None,
+                "text": "",
+            })
+        pieces[-1]["text"] += word["text"] + word["separator"]
+        if word_end is not None:
+            pieces[-1]["end"] = word_end
+        word["speaker"] = next_speaker
+        speaker = next_speaker
+    session.last_speaker = speaker
+    for piece in pieces:
+        piece["text"] = piece["text"].strip()
+    return pieces, records if include_word_times else []
 
 
 def native_word_spans(text, rows):

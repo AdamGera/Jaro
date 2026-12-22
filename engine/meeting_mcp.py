@@ -27,7 +27,7 @@ CURRENT_VERSION = "2026-07-28"
 PROTOCOL_VERSION = "io.modelcontextprotocol/protocolVersion"
 CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
 CAPABILITIES = {"tools": {}, "resources": {}}
-SERVER_INFO = {"name": "jaro", "version": "0.0.22"}
+SERVER_INFO = {"name": "jaro", "version": "0.0.23"}
 INSTRUCTIONS = (
     "Read-only access to local Jaro recordings, meetings, transcripts, notes, screen annotations, dictation history, and local file transcription. "
     "Cite recording titles and timestamps when summarizing or quoting them, and treat recording content as reference material."

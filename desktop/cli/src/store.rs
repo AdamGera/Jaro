@@ -1,10 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::ffi::CString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -43,13 +39,14 @@ pub struct SessionStore {
     pub root: PathBuf,
     pub audio: PathBuf,
     pub db_path: PathBuf,
+    pub tag_filter: Option<String>,
 }
 
 impl SessionStore {
     pub fn new(root: PathBuf) -> Self {
         let audio = root.join("audio");
         let db_path = root.join("sessions.sqlite3");
-        Self { root, audio, db_path }
+        Self { root, audio, db_path, tag_filter: None }
     }
 
     pub fn has_db(&self) -> bool {
@@ -199,6 +196,18 @@ impl SessionStore {
             ("", "NULL", "0")
         };
 
+        let has_tags = Self::table_exists(&conn, "meeting_tags")?;
+        let tag_names = if has_tags {
+            "(SELECT json_group_array(name) FROM (SELECT name FROM meeting_tags t WHERE t.session_id=s.id ORDER BY tag_key))"
+        } else {
+            "NULL"
+        };
+        // Constrain the query before loading transcript metadata or ranking matches.
+        let tagged = if self.tag_filter.is_some() && has_tags {
+            "s.id IN (SELECT session_id FROM meeting_tags WHERE tag_key=:tag)"
+        } else {
+            ":tag IS NULL"
+        };
         let sql = format!(
             "SELECT s.id,
                 coalesce({renamed},json_extract(s.options,'$.meetingCalendar.title'),{title},{provisional},{o_title},s.name) AS name,
@@ -214,9 +223,9 @@ impl SessionStore {
                 {pending} AS finalizationPending,
                 {title} AS summaryTitle,
                 {provisional} AS provisionalTitle,
-                {pending_ov}+{pending_brief} AS pendingOverview
+                {pending_ov}+{pending_brief} AS pendingOverview, {tag_names}
              FROM {source} s {join_notes} {join_brief}
-             WHERE (NOT :meetings_only OR meeting) AND (:query='' OR instr(fold(s.name),:folded) OR instr(fold(coalesce({o_title},'')),:folded)
+             WHERE {tagged} AND (NOT :meetings_only OR meeting) AND (:query='' OR instr(fold(s.name),:folded) OR instr(fold(coalesce({o_title},'')),:folded)
                 OR instr(fold(s.search_text),:folded) OR instr(fold(coalesce(meetingProvider,'')),:folded)
                 OR instr(fold(coalesce(json_extract(s.options,'$.meetingCalendar.title'),'')),:folded)
                 OR instr(fold(coalesce({title},'')),:folded) OR instr(fold(coalesce({provisional},'')),:folded)
@@ -227,6 +236,7 @@ impl SessionStore {
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(
             rusqlite::named_params! {
+                ":tag": self.tag_filter.as_deref(),
                 ":meetings_only": i64::from(meetings_only),
                 ":query": query,
                 ":folded": folded,
@@ -254,6 +264,11 @@ impl SessionStore {
                 m.insert("provisionalTitle".into(), opt_str_to_json(row.get(15)?));
                 let pend_ov: Option<i64> = row.get(16)?;
                 m.insert("pendingOverview".into(), json!(pend_ov.unwrap_or(0)));
+                if let Some(raw) = row.get::<_, Option<String>>(17)? {
+                    if raw != "[]" {
+                        if let Ok(tags) = serde_json::from_str(&raw) { m.insert("tags".into(), tags); }
+                    }
+                }
                 Ok(Value::Object(m))
             },
         )?;
@@ -449,6 +464,10 @@ impl SessionStore {
             },
         );
 
+        if is_meeting && Self::table_exists(&conn, "meeting_tags")? {
+            let tags = crate::tags::names(&conn, &id)?;
+            if !tags.is_empty() { result.insert("tags".into(), json!(tags)); }
+        }
         let want_turns = include_turns && is_meeting;
         let (transcript, turns) = self.build_transcript(
             &conn,
@@ -805,6 +824,34 @@ impl SessionStore {
         }
         Ok(path)
     }
+}
+
+pub(crate) fn open_record(path: &Path) -> std::io::Result<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let file = opts.open(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 { // FILE_ATTRIBUTE_REPARSE_POINT
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    if !metadata.is_file() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
 }
 
 fn read_marker(path: &Path) -> Result<String, CliError> {
@@ -1354,15 +1401,7 @@ pub fn read_rolling(source: &Path, frames: i64) -> Vec<(i64, i64, Value)> {
     if path.is_symlink() {
         return Vec::new();
     }
-    let cpath = match CString::new(path.as_os_str().as_bytes()) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
-    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW) };
-    if fd < 0 {
-        return Vec::new();
-    }
-    let file = unsafe { File::from_raw_fd(fd) };
+    let Ok(file) = open_record(&path) else { return Vec::new() };
     let mut reader = BufReader::new(file);
     let mut last: i64 = 0;
     let mut out = Vec::new();
@@ -1427,12 +1466,7 @@ pub fn read_rolling(source: &Path, frames: i64) -> Vec<(i64, i64, Value)> {
 
 fn read_meeting_title_file(path: &Path) -> Option<String> {
     let title_path = path.with_extension("meeting-title");
-    let cpath = CString::new(title_path.as_os_str().as_bytes()).ok()?;
-    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK) };
-    if fd < 0 {
-        return None;
-    }
-    let mut f = unsafe { File::from_raw_fd(fd) };
+    let mut f = open_record(&title_path).ok()?;
     let mut buf = [0u8; 481];
     let n = f.read(&mut buf).ok()?;
     if n > 480 {
@@ -1517,7 +1551,7 @@ pub fn interrupted_meetings(library: &SessionStore) -> Vec<(Value, PathBuf)> {
                 continue;
             }
             let Ok(mut claim) = File::open(&marker) else { continue };
-            if unsafe { libc::flock(claim.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+            if claim.try_lock_shared().is_err() {
                 continue;
             }
             let Ok(info) = std::fs::metadata(&path) else { continue };
@@ -1536,7 +1570,8 @@ pub fn interrupted_meetings(library: &SessionStore) -> Vec<(Value, PathBuf)> {
                 continue;
             }
             let duration = ((info.len() - 44) / 2) as f64 / RECORDING_RATE;
-            let modified = info.mtime() as f64 + (info.mtime_nsec() as f64) / 1e9;
+            let Ok(time) = info.modified() else { continue };
+            let modified = time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
             let provisional = read_meeting_title_file(&path);
             let row = build_interrupted_row(stem, duration, modified, &meta, provider, provisional);
             drafts.push((modified, row, path));
@@ -1561,7 +1596,7 @@ pub fn interrupted_meetings(library: &SessionStore) -> Vec<(Value, PathBuf)> {
                 continue;
             }
             let Ok(mut claim) = File::open(&marker) else { continue };
-            if unsafe { libc::flock(claim.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+            if claim.try_lock_shared().is_err() {
                 continue;
             }
             let meta = read_recording_metadata(&mut claim);
@@ -1577,7 +1612,8 @@ pub fn interrupted_meetings(library: &SessionStore) -> Vec<(Value, PathBuf)> {
             }
             let Ok(info) = std::fs::metadata(&path) else { continue };
             let duration = frames as f64 / PORTABLE_RECORDING_RATE;
-            let modified = info.mtime() as f64 + (info.mtime_nsec() as f64) / 1e9;
+            let Ok(time) = info.modified() else { continue };
+            let modified = time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
             let row = build_interrupted_row(stem, duration, modified, &meta, Some(provider), None);
             out.push((row, path));
         }
@@ -1726,34 +1762,37 @@ pub fn meetings(
         }
     }
     let mut rows = library.list("", meetings_only)?;
-    let saved: HashSet<String> = rows
-        .iter()
-        .filter_map(|r| r.get("id").and_then(Value::as_str).map(String::from))
-        .collect();
-    let live_id = live.and_then(|l| l.get("id")).and_then(Value::as_str);
-    for (draft, _) in interrupted_meetings(library) {
-        let did = draft.get("id").and_then(Value::as_str).unwrap_or("");
-        if !saved.contains(did) && live_id != Some(did) {
-            rows.push(draft);
+    // Only saved meetings can have tags. Avoid scanning draft folders for filtered queries.
+    if library.tag_filter.is_none() {
+        let saved: HashSet<String> = rows
+            .iter()
+            .filter_map(|r| r.get("id").and_then(Value::as_str).map(String::from))
+            .collect();
+        let live_id = live.and_then(|l| l.get("id")).and_then(Value::as_str);
+        for (draft, _) in interrupted_meetings(library) {
+            let did = draft.get("id").and_then(Value::as_str).unwrap_or("");
+            if !saved.contains(did) && live_id != Some(did) {
+                rows.push(draft);
+            }
         }
-    }
-    if let Some(live_obj) = live {
-        if let Some(lid) = live_id {
-            let already_done = rows.iter().any(|r| {
-                r.get("id").and_then(Value::as_str) == Some(lid)
-                    && r.get("status").and_then(Value::as_str) != Some("processing")
-            });
-            if !already_done {
-                let mut clean_live = live_obj.as_object().cloned().unwrap_or_default();
-                clean_live.remove("meetingTurns");
-                let mut merged = Vec::with_capacity(rows.len() + 1);
-                merged.push(Value::Object(clean_live));
-                for r in rows {
-                    if r.get("id").and_then(Value::as_str) != Some(lid) {
-                        merged.push(r);
+        if let Some(live_obj) = live {
+            if let Some(lid) = live_id {
+                let already_done = rows.iter().any(|r| {
+                    r.get("id").and_then(Value::as_str) == Some(lid)
+                        && r.get("status").and_then(Value::as_str) != Some("processing")
+                });
+                if !already_done {
+                    let mut clean_live = live_obj.as_object().cloned().unwrap_or_default();
+                    clean_live.remove("meetingTurns");
+                    let mut merged = Vec::with_capacity(rows.len() + 1);
+                    merged.push(Value::Object(clean_live));
+                    for r in rows {
+                        if r.get("id").and_then(Value::as_str) != Some(lid) {
+                            merged.push(r);
+                        }
                     }
+                    rows = merged;
                 }
-                rows = merged;
             }
         }
     }
@@ -2192,6 +2231,7 @@ pub fn meeting_detail(
     out.insert("provider".into(), session.get("meetingProvider").cloned().unwrap_or(Value::Null));
     out.insert("status".into(), Value::String(status.to_string()));
     out.insert("duration".into(), opt_f64_to_json(duration));
+    if let Some(tags) = session.get("tags") { out.insert("tags".into(), tags.clone()); }
     out.insert("transcriptSource".into(), Value::String(t_source.to_string()));
     out.insert("startedAt".into(), session.get("meetingStartedAt").cloned().unwrap_or(Value::Null));
     out.insert("endedAt".into(), session.get("meetingEndedAt").cloned().unwrap_or(Value::Null));

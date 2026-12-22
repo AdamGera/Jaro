@@ -147,6 +147,56 @@ def exercise_late_packets(executable, folder, mode):
     print(f"{mode}: discarded late packets and kept recording on the original timeline.")
 
 
+def exercise_meeting_controls(executable, folder):
+    path = folder / "controls.wav"
+    tracks = [path, *(Path(f"{path}.{key}.wav") for key in ("mic", "system"))]
+    for track in tracks:
+        track.touch()
+    with subprocess.Popen([executable, "record", "--mode", "both", "--output", str(path), "--separate-tracks"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+        def wait_for(kind):
+            for line in child.stdout:
+                item = json.loads(line)
+                if item["event"] == kind:
+                    return item
+            raise AssertionError(kind)
+
+        def control(key):
+            print(key, file=child.stdin, flush=True)
+            return wait_for("meetingControl")
+
+        try:
+            wait_for("started")
+            time.sleep(.35)
+            muted = control("mute")
+            time.sleep(.25)
+            pause = control("pause")
+            time.sleep(.35)
+            resume = control("resume")
+            assert pause["frame"] == resume["frame"] and resume["muted"] and not resume["paused"]
+            control("exclude")
+            assert control("unmute")["excluding"]
+            time.sleep(.25)
+            unmuted = control("include")
+            time.sleep(.25)
+            print("stop", file=child.stdin, flush=True)
+            end = wait_for("finished")
+            assert child.wait(timeout=3) == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+    lengths = []
+    for index, track in enumerate(tracks):
+        with wave.open(str(track)) as stream:
+            lengths.append(stream.getnframes())
+            for at, expected in [(muted["frame"]-3000, [12288,8192,16384]), (pause["frame"]+3000, [8192,0,16384]),
+                                 (unmuted["frame"]+3000, [12288,8192,16384])]:
+                stream.setpos(at)
+                assert abs(struct.unpack("<h", stream.readframes(1))[0] - expected[index]) < 3, (index, at)
+    assert len(set(lengths)) == 1 and abs(end["seconds"] * 48000 - lengths[0]) < 1
+    print("Paused time removed, manual mute and overlapping dictation preserved system audio on aligned tracks.")
+
+
 def exercise_overlapping_takes(executable, folder):
     meeting, dictation = folder / "meeting.wav", folder / "dictation.wav"
     tracks = [Path(f"{meeting}.{source}.wav") for source in ("mic", "system")]
@@ -578,6 +628,7 @@ if __name__ == "__main__":
         exercise_microphone_only(sys.argv[1], Path(tmp))
         exercise_late_packets(sys.argv[1], Path(tmp), "mic")
         exercise_late_packets(sys.argv[1], Path(tmp), "both")
+        exercise_meeting_controls(sys.argv[1], Path(tmp))
         exercise_overlapping_takes(sys.argv[1], Path(tmp))
         exercise_source_handoff(sys.argv[1], Path(tmp), system_restart=False)
         exercise_source_handoff(sys.argv[1], Path(tmp), system_restart=True)

@@ -1,7 +1,7 @@
 import SwiftUI
 
 enum WhatsNew {
-    static let version = "0.0.12"
+    static let version = "0.0.23"
     static let seenKey = "whatsNew.seen"
 
     static var appVersion: String {
@@ -40,14 +40,14 @@ struct WhatsNewSheet: View {
                     .font(.largeTitle.bold())
                     .accessibilityAddTraits(.isHeader)
 
-                highlight("More keyboard layouts", icon: "keyboard") {
-                    Text("Choose Dutch, Swedish, or Slovak in Keyboard → Languages.")
+                highlight("Favorite emoji", icon: "star") {
+                    Text("Save the emoji you use most in the keyboard’s emoji panel.")
                 }
-                highlight("Word replacements", icon: "text.badge.checkmark") {
-                    Text("Set how Jaro writes names and phrases in Dictation → Custom vocabulary. You can share your vocabulary as a file.")
+                highlight("Hold space to dictate", icon: "mic") {
+                    Text("Turn this on in Settings → Experiments to start dictating from the space bar. It replaces cursor movement on hold.")
                 }
-                highlight("Keep interrupted dictation", icon: "lock.open") {
-                    Text("If your iPhone locks mid-dictation, tap Paste when you return to the keyboard to use the words Jaro saved.")
+                highlight("More punctuation", icon: "ellipsis") {
+                    Text("Try punctuation on the period key in Settings → Experiments.")
                 }
             }
             .frame(maxWidth: 500, alignment: .leading)

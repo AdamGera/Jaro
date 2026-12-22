@@ -114,6 +114,9 @@ import Darwin
                     if detailedMeter { commands.requestFinish(releasedAt: release) }
                     else { commands.requestStop(); return }
                 }
+                if retainSources && ["pause", "resume", "mute", "unmute", "exclude", "include"].contains(command) {
+                    commands.meetingControl(command)
+                }
                 if command.hasPrefix("copy "), let request = UUID(uuidString: String(command.dropFirst(5))) {
                     commands.markMeetingCopy(request)
                 }

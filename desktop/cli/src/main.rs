@@ -1,14 +1,20 @@
 mod annotations;
 mod chapters;
+mod comparison;
 mod control;
 mod error;
 mod fallback;
+mod frames;
 mod history;
 mod mcp;
+mod meeting_audio;
+mod meeting_source;
 mod paths;
 mod search;
 mod store;
+mod tags;
 mod time_util;
+mod zoom;
 
 use std::env;
 use std::io::Write;
@@ -93,7 +99,24 @@ fn main() {
         exec_python_fallback_with_mode(&raw_args);
     }
 
-    // Any subcommand --help / -h delegates to Python argparse for exact subcommand help text.
+    let cmd = raw_args.iter().skip_while(|a| a.as_str() == "--json").take(2).map(String::as_str).collect::<Vec<_>>();
+    if matches!(cmd.as_slice(), ["meetings", "import" | "retranscribe"]) && raw_args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", meeting_audio::HELP);
+        return;
+    }
+    if cmd == ["meetings", "tags"] && raw_args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{}", tags::HELP);
+        return;
+    }
+    if matches!(cmd.as_slice(), ["meetings"] | ["meetings", "list" | "search" | "--help" | "-h"])
+        && raw_args.iter().any(|a| a == "-h" || a == "--help")
+    {
+        println!("{}\n{}\n", tags::HELP, meeting_audio::HELP);
+    }
+    if cmd.first() == Some(&"history") && raw_args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("  --compare  Show changes from the saved original. JSON offsets are UTF-8 bytes.\n");
+    }
+    // Delegate the shared subcommand help to argparse.
     if raw_args.iter().any(|a| a == "-h" || a == "--help") {
         exec_python_fallback_with_mode(&raw_args);
     }
@@ -124,6 +147,14 @@ fn main() {
         }
         "logs" => Some(("meeting", global_json, run_logs(rest))),
         "meetings" => match rest.first().map(String::as_str) {
+            Some("import" | "retranscribe") if is_macos => {
+                let json = global_json || rest.iter().any(|a| a == "--json");
+                Some(("meeting", json, meeting_audio::run(&SessionStore::new(library_path()), rest, json)))
+            }
+            Some("tags") => {
+                let json = global_json || rest.iter().any(|a| a == "--json");
+                Some(("meeting", json, tags::run(&SessionStore::new(library_path()), &rest[1..], json)))
+            }
             Some("list" | "show" | "search" | "chapters") => {
                 let (json_flag, res) = run_recordings(true, global_json, rest);
                 Some(("meeting", json_flag, res))
@@ -142,6 +173,14 @@ fn main() {
             _ => None,
         },
         "annotate" | "capture" => match rest.first().map(String::as_str) {
+            Some("frames") if !rest.iter().any(|arg| is_package_reference(arg)) => {
+                let json = global_json || rest.iter().any(|arg| arg == "--json");
+                Some(("annotation", json, frames::run(&SessionStore::new(library_path()), &rest[1..], json)))
+            }
+            Some("zoom") if !rest.iter().any(|arg| is_package_reference(arg)) => {
+                let json = global_json || rest.iter().any(|arg| arg == "--json");
+                Some(("annotation", json, zoom::run(&SessionStore::new(library_path()), &rest[1..], json)))
+            }
             Some("list" | "show" | "context" | "inspect") => {
                 // Package paths (.jaroannotation / annotation.json) fall back to Python for full validation.
                 if rest.iter().skip(1).any(|a| !a.starts_with('-') && is_package_reference(a)) {
@@ -260,7 +299,7 @@ fn run_recordings(meetings_only: bool, global_json: bool, rest: &[String]) -> (b
     let args = &rest[1..];
     let mut json_out = global_json;
     let root = library_path();
-    let library = SessionStore::new(root.clone());
+    let mut library = SessionStore::new(root.clone());
 
     match action {
         "list" => {
@@ -274,6 +313,9 @@ fn run_recordings(meetings_only: bool, global_json: bool, rest: &[String]) -> (b
                 let a = args[i].as_str();
                 let res = match a {
                     "--json" => { json_out = true; Ok(()) }
+                    "--tag" if meetings_only => next_opt(args, &mut i, a)
+                        .and_then(tags::key).map(|key| library.tag_filter = Some(key)),
+                    s if meetings_only && s.starts_with("--tag=") => tags::key(&s[6..]).map(|key| library.tag_filter = Some(key)),
                     "--no-in-progress" => { include_in_progress = false; Ok(()) }
                     "--query" => next_opt(args, &mut i, a).map(|v| query = v.to_string()),
                     s if s.starts_with("--query=") => { query = s["--query=".len()..].to_string(); Ok(()) }
@@ -356,6 +398,9 @@ fn run_recordings(meetings_only: bool, global_json: bool, rest: &[String]) -> (b
                 let res = match a {
                     "--json" => { json_out = true; Ok(()) }
                     "--no-fuzzy" => { fuzzy = false; Ok(()) }
+                    "--tag" if meetings_only => next_opt(args, &mut i, a)
+                        .and_then(tags::key).map(|key| library.tag_filter = Some(key)),
+                    s if meetings_only && s.starts_with("--tag=") => tags::key(&s[6..]).map(|key| library.tag_filter = Some(key)),
                     "--no-in-progress" => { include_in_progress = false; Ok(()) }
                     f if f == target_flag => next_opt(args, &mut i, f).map(|v| target = Some(v.to_string())),
                     s if s.starts_with(&format!("{target_flag}=")) => {
@@ -399,6 +444,9 @@ fn run_recordings(meetings_only: bool, global_json: bool, rest: &[String]) -> (b
                     return (json_out, Err(e));
                 }
                 i += 1;
+            }
+            if library.tag_filter.is_some() && target.is_some() {
+                return (json_out, Err(CliError::usage("--tag cannot be combined with --meeting.")));
             }
             let Some(q) = query else {
                 return (json_out, Err(CliError::usage("the following arguments are required: query")));
@@ -704,6 +752,7 @@ fn run_history_read(global_json: bool, args: &[String]) -> (bool, Result<(), Cli
     let mut oldest_first = false;
     let mut limit: Option<i64> = None;
     let mut raw = false;
+    let mut compare = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -726,6 +775,7 @@ fn run_history_read(global_json: bool, args: &[String]) -> (bool, Result<(), Cli
                     Ok(())
                 }
             }
+            "--compare" => { compare = true; Ok(()) }
             "--raw" => { raw = true; Ok(()) }
             "--oldest-first" => { oldest_first = true; Ok(()) }
             "--query" => next_opt(args, &mut i, a).map(|v| query = Some(v.to_string())),
@@ -778,6 +828,7 @@ fn run_history_read(global_json: bool, args: &[String]) -> (bool, Result<(), Cli
         || search.is_some()
         || limit.is_some()
         || raw
+        || compare
         || oldest_first
         || text_out);
     let page_size = if legacy { 15 } else { 50 };
@@ -796,6 +847,7 @@ fn run_history_read(global_json: bool, args: &[String]) -> (bool, Result<(), Cli
         offset: offset.max(0) as usize,
         limit: effective_limit as usize,
         raw,
+        compare,
         legacy,
     };
     let root = library_path();

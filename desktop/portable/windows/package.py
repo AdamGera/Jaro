@@ -20,7 +20,7 @@ from package_files import ROOT, install, release_metadata, stage_workspace
 CPYTHON_SHA256 = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38"
 FFMPEG_SHA256 = "733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1"
 HOST_FILES = ("jaro.exe", "jaro-capture.exe", "jaro-screen.exe", "jaro-dictation.exe", "jaro-indicator.exe",
-              "jaro-audio-control.exe", "jaro-call-surface.exe", "jaro-tray.exe", "jaro-save-video.exe", "WebView2Loader.dll")
+              "jaro-audio-control.exe", "jaro-call-surface.exe", "jaro-tray.exe", "jaro-save-video.exe", "jaro-video.exe", "jaro-library.exe", "jaro-update-fetch.exe", "jaro-desktop.dll", "WebView2Loader.dll")
 CODEC_FILES = ("ffmpeg.exe", "ffprobe.exe")
 INK_FONT_ARCHIVE = "liberation-fonts-ttf-2.1.5"
 OPENH264_ARCHIVE = "openh264-2.7.0"

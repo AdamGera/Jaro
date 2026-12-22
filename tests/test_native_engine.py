@@ -172,7 +172,7 @@ class NativeEngineTests(unittest.TestCase):
                     checkpoint=0, progress_only=True, emit=lambda **_: None, vocabulary=(),
                 ))
                 self.assertEqual([call.args[1] for call in recognize.call_args_list], expected)
-                diarization.assert_awaited_once_with(state, speakers.push, expected[0])
+                diarization.assert_awaited_once_with(state, speakers.push, expected[0], exclusive_model=False)
                 if mic_used:
                     open_mic.assert_called_once_with(path)
                 else:
@@ -1063,7 +1063,14 @@ class NativeEngineTests(unittest.TestCase):
             payload["instruction"] = "Use bullets instead of numbered markers."
             response = self.client.post(route, json=payload, headers=self.header).raise_for_status()
             self.assertEqual(response.json()["text"], response_text)
-            response_text = response_text.replace("1200", "1,200")
+            translated = {"text": "Send 1200 labels.", "translation": "fr"}
+            previous = response_text
+            response_text = "Envoyer 1200 étiquettes."
+            response = self.client.post(route, json=translated, headers=self.header).raise_for_status()
+            self.assertEqual(response.json()["text"], response_text)
+            self.assertIn("Translate the entire transcript to French", messages[-1][0]["content"])
+            self.assertEqual(self.client.post(route, json={**translated, "translation": "invalid"}, headers=self.header).status_code, 400)
+            response_text = previous.replace("1200", "1,200")
             refused = self.client.post(route, json=payload, headers=self.header)
             self.assertEqual(refused.status_code, 422)
             self.assertIn("The original wording was kept", refused.json()["detail"])

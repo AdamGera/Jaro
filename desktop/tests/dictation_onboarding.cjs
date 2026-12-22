@@ -59,6 +59,7 @@ async function run() {
     let meetingAutoArchived = false
     const cohereLanguages = ["ar", "de", "el", "en", "es", "fr", "it", "ja", "ko", "nl", "pl", "pt", "vi", "zh"]
     const rumbleLanguages = "af sq ar eu bn bs yue ca ceb zh hr cs da nl en fil fi fr de el he hi hu is id it ja ko lv lt mk ms mt nb fa pl pt ro ru sr es sv th tr uk vi".split(" ")
+    const gemini = { source: null, meetings: false, dictation: false, warning: null }
     const speechChanges = []
     const speech = { model: "rumble", cohereAvailable: true, installed: [], pending: null, progress: 0, error: null,
       supportedLanguages: { rumble: rumbleLanguages, "cohere-nano": cohereLanguages, cohere: cohereLanguages } }
@@ -75,6 +76,15 @@ async function run() {
     await page.route("**/*", async route => {
       const { pathname, protocol, searchParams } = new URL(route.request().url())
       if (protocol === "blob:") return route.continue()
+      if (pathname === "/api/settings/gemini") {
+        if (route.request().method() === "PUT") {
+          const change = route.request().postDataJSON()
+          if (change.key === null) Object.assign(gemini, { source: null, meetings: false, dictation: false })
+          else if (change.key === "fixture-key") gemini.source = "system"
+          else Object.assign(gemini, change)
+        }
+        return route.fulfill({ json: gemini })
+      }
       if (pathname === "/api/settings/speech-model") {
         if (route.request().method() === "PUT") {
           speech.model = route.request().postDataJSON().model
@@ -91,10 +101,10 @@ async function run() {
       if (pathname === "/assets/fixture-missing-notes.js") {
         return route.fulfill({ status: 404, headers: { "Cache-Control": "no-store" }, body: "Fixture missing Notes module" })
       }
-      if (pathname.endsWith("/images") && pathname.startsWith("/api/sessions/")) {
+      if (pathname === "/api/screenshots" || (pathname.endsWith("/images") && pathname.startsWith("/api/sessions/"))) {
         if (route.request().method() === "POST") {
           if (attachmentError) return route.fulfill({ status: 422, json: { detail: attachmentError } })
-          const asset = { id: "fixture-image", url: `${pathname}/fixture-image` }
+          const asset = { id: "fixture-image", url: `${pathname}/fixture-image`, created: pathname === "/api/screenshots" ? Date.now() : undefined }
           const data = route.request().postDataBuffer()
           assert.equal(route.request().headers()["content-type"], "image/jpeg")
           assert.deepEqual([...data.subarray(0, 2)], [255, 216])
@@ -112,6 +122,7 @@ async function run() {
         return route.fulfill({ contentType: "image/jpeg", body: fixtureImages.get(pathname).data })
       }
       if (pathname === `/api/sessions/${annotationId}`) return route.fulfill({ json: annotated })
+      if (pathname === `/api/sessions/${annotationId}/video-info`) return route.fulfill({ json: { audio: true, split: true } })
       if (pathname === annotated.audioUrl) {
         const contentType = fixtureMovie ? "video/mp4" : "audio/wav"
         const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range ?? "")
@@ -241,7 +252,7 @@ async function run() {
       if (pathname === `/api/sessions/${meetingId}/audio`) return route.fulfill({ body: silence, contentType: "audio/wav" })
       if (pathname.endsWith("/stream")) return route.fulfill({ status: 204 })
       if (pathname.startsWith("/api/")) return route.fulfill({
-        json: pathname === "/api/status" ? { status: "ready", languages: [], diarization: true } : [],
+        json: pathname === "/api/status" ? { status: "ready", languages: [{ code: "en", name: "English" }, { code: "fr", name: "French" }], diarization: true } : [],
       })
       if (pathname === "/" && portableDraftFixture) {
         const body = readFileSync(path.join(dist, "index.html"), "utf8")
@@ -273,6 +284,8 @@ async function run() {
         state.soundPreviewRevision++
         delete state.soundPreviewAnimation
       }
+      state.openCodeAudioAllowed = true
+      state.screenContextAllowed = true
       window.dictationFixture = state
       const today = new Date()
       const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1, 12).getTime() / 1000
@@ -314,7 +327,7 @@ async function run() {
           if (input.action === "set") localStorage.setItem("fixtureInterfaceLanguage", input.selected)
           const selected = localStorage.getItem("fixtureInterfaceLanguage") ?? "system"
           const resolved = selected === "system" ? "en" : selected
-          return { selected, resolved, choices: interfaceCatalog.choices, messages: interfaceCatalog.messages[resolved] ?? {} }
+          return { selected, resolved, clock: window.fixtureClock ?? "12", choices: interfaceCatalog.choices, messages: interfaceCatalog.messages[resolved] ?? {} }
         }
         if (command === "jard.export") {
           window.lastExport = input
@@ -465,7 +478,9 @@ async function run() {
           const meeting = window.meetingsFixture
           if (meeting.managed && input.action !== "status") throw new Error("Meetings are managed by your organization.")
           if (input.action === "detection") meeting.detection = input.enabled
-          if (input.action === "noiseCleanup" || input.action === "boostMicrophone") meeting[input.action] = input.enabled
+          if (["noiseCleanup", "boostMicrophone", "excludeDictation"].includes(input.action)) meeting[input.action] = input.enabled
+          if (["pause", "resume"].includes(input.action)) meeting.paused = input.action === "pause"
+          if (["mute", "unmute"].includes(input.action)) meeting.muted = input.action === "mute"
           if (input.action === "indicator") meeting.showIndicator = input.enabled
           if (input.action === "indicatorCorner") meeting.indicatorCorner = input.corner
           if (input.action === "recordingPrivacy") window.recordingPrivacy = meeting.permission
@@ -486,6 +501,7 @@ async function run() {
           }
           if (input.action === "calendarSettings") window.openedCalendarSettings = true
           if (input.action === "calendarLead") meeting.calendar.lead = input.minutes
+          if (input.action === "calendarHideUnanswered") meeting.calendar.hideUnanswered = input.enabled
           if (input.action === "calendarReminders") meeting.calendar.reminders = input.enabled
           if (input.action === "calendarInclude") meeting.calendar.calendars[0].included = input.enabled
           if (input.action === "calendarEvent") window.calendarChoice = input.choice
@@ -729,6 +745,7 @@ async function run() {
             if (state.shortcutTarget === "annotate") { state.shortcutTarget = ""; state.choosingShortcut = false }
             break
           case "resetAnnotationShortcut": state.annotateLabel = "⌥⇧S"; break
+          case "setScreenshotShortcuts": state.screenshotShortcuts = input.enabled; state.macScreenshotKeys = !!input.macKeys; break
           case "setAnnotationOverlays": state.annotationShowOverlays = input.show; break
           case "setAnnotationEnabled":
             if (input.enabled && window.annotationShortcutTaken) throw new Error("The Annotate shortcut is already in use.")
@@ -1093,9 +1110,30 @@ async function run() {
     await publishUpdate({ phase: "current", currentVersion: "0.0.6", channel: "stable", channels: ["stable"] })
     await sidebarUpdate.getByText("Jaro is up to date.", { exact: true }).waitFor()
     await updates.getByText("Jaro is up to date.", { exact: true }).waitFor()
+    const hosted = page.getByRole("region", { name: "Gemini Transcribe 1" })
+    const meetingSwitch = hosted.getByRole("switch", { name: "Meetings" })
+    const dictationSwitch = hosted.getByRole("switch", { name: "Dictation" })
+    assert.equal(await meetingSwitch.isDisabled(), true)
+    assert.equal(await dictationSwitch.isChecked(), false)
+    const keyField = hosted.locator('input[type="password"]')
+    await keyField.fill("fixture-key")
+    await hosted.getByRole("button", { name: "Verify and save" }).click()
+    await meetingSwitch.click()
+    await hosted.getByRole("switch", { name: "Meetings", checked: true }).waitFor()
+    assert.equal(await dictationSwitch.isChecked(), false)
+    await dictationSwitch.click()
+    await hosted.getByRole("switch", { name: "Dictation", checked: true }).waitFor()
+    await meetingSwitch.click()
+    await hosted.getByRole("switch", { name: "Meetings", checked: false }).waitFor()
+    assert.equal(await dictationSwitch.isChecked(), true)
+    await hosted.getByRole("button", { name: "Remove", exact: true }).click()
+    await hosted.getByRole("button", { name: "Remove key" }).click()
+    await keyField.waitFor()
+    assert.equal(await keyField.inputValue(), "")
+    assert.equal(await dictationSwitch.isChecked(), false)
     const backend = page.getByRole("region", { name: "Transcription backend" })
     const modelSelector = backend.getByRole("combobox", { name: "Transcription model" })
-    await backend.getByText("Used for dictation and meetings.", { exact: true }).waitFor()
+    await backend.getByText("Used for live previews and local transcription.", { exact: true }).waitFor()
     assert.equal(await modelSelector.evaluate(node => node.tagName), "SELECT")
     assert.equal(await modelSelector.inputValue(), "rumble")
     assert.deepEqual(await modelSelector.locator("option").allTextContents(), [
@@ -1132,6 +1170,12 @@ async function run() {
     assert.deepEqual(speechChanges, ["cohere-nano", "cohere", "rumble"])
     await page.keyboard.press("Escape")
     await narrowMenu.waitFor({ state: "hidden" })
+    for (const model of ["cohere-nano", "rumble"]) {
+      speech.model = model
+      await page.evaluate(() => window.dispatchEvent(new CustomEvent("native-sdk:jard-speech-model")))
+      await page.waitForFunction(model => document.querySelector(".speech-model-controls select")?.value === model, model)
+    }
+    assert.deepEqual(speechChanges, ["cohere-nano", "cohere", "rumble"])
     await page.setViewportSize(viewport)
     const whatsNew = settingsTab("What's new")
     await whatsNew.click()
@@ -1191,6 +1235,13 @@ async function run() {
     const findTrigger = button("Find settings")
     const focusedSetting = title => page.waitForFunction(name =>
       document.activeElement?.closest("[data-setting-title]")?.dataset.settingTitle === name, title)
+    const sidebarFind = page.locator(".sidebar-settings-search input")
+    await sidebarFind.fill("dock icon")
+    await sidebarFind.press("Escape")
+    assert.equal(await sidebarFind.inputValue(), "")
+    await sidebarFind.fill("dock icon")
+    await sidebarFind.press("Enter")
+    await focusedSetting("Show Dock icon")
     await findTrigger.click()
     await findSettings.fill("Dock icon")
     await page.getByRole("option", { name: /Show Dock icon/ }).click()
@@ -1308,7 +1359,16 @@ async function run() {
       return found
     })
     await annotationSources.getByRole("button", { name: "Choose Display…" }).waitFor()
-    assert.equal(await annotationSources.locator(".dictation-setting-row").count(), 6)
+    assert.equal(await annotationSources.locator(".dictation-setting-row").count(), 7)
+    const globalScreenshots = annotationSources.getByRole("switch", { name: "System-wide screenshot shortcuts" })
+    assert.equal(await globalScreenshots.isChecked(), false)
+    await globalScreenshots.check()
+    assert.equal(await page.evaluate(() => window.dictationFixture.screenshotShortcuts), true)
+    const macScreenshots = annotationSources.getByRole("switch", { name: "Use macOS screenshot keys in Jaro" })
+    await macScreenshots.check()
+    await page.waitForFunction(() => window.dictationFixture.macScreenshotKeys === true)
+    await globalScreenshots.uncheck()
+    await page.waitForFunction(() => window.dictationFixture.macScreenshotKeys === false)
     const storage = annotationSettings.getByRole("region", { name: "Storage" })
     const annotationsFolder = storage.locator('[data-setting-title="Annotations folder"]')
     await annotationsFolder.getByText("Jaro Session library").waitFor()
@@ -1581,7 +1641,16 @@ async function run() {
     await page.getByRole("tab", { name: "Nouveautés", exact: true }).click()
     await button("Ouvrir les styles sonores").waitFor()
     await page.getByRole("tab", { name: "Réunions", exact: true }).click()
+    await calendarClock.filter({ hasText: /2:05\s*PM/i }).waitFor()
+    await page.evaluate(async () => {
+      window.fixtureClock = "24"
+      const detail = await window.zero.invoke("jard.interfaceLanguage", { action: "status" })
+      detail.textScale = 125
+      window.dispatchEvent(new CustomEvent("native-sdk:jard-interface-language", { detail }))
+      window.fixtureClock = "12"
+    })
     await calendarClock.filter({ hasText: "14:05" }).waitFor()
+    await page.waitForFunction(() => document.documentElement.style.fontSize === "125%")
     assert.deepEqual(await page.evaluate(() => window.dictationFixture.languages), hintsBeforeLocale)
     await page.getByRole("tab", { name: "Général", exact: true }).click()
     await translatedInterface.selectOption("system")
@@ -1599,6 +1668,10 @@ async function run() {
     assert.equal(await meetingCleanup.isChecked(), true)
     await meetingCleanup.uncheck()
     await calendarClock.filter({ hasText: /2:05\s*PM/ }).waitFor()
+    const hidePending = page.getByRole("switch", { name: "Hide unanswered invitations" })
+    await hidePending.check()
+    await page.waitForFunction(() => window.meetingsFixture.calendar.hideUnanswered === true)
+    await hidePending.uncheck()
     await page.getByRole("combobox", { name: "Reminder time" }).selectOption("5")
     await page.getByRole("region", { name: "Calendar", exact: true }).getByText("Calendars (1 of 1)").click()
     await page.getByRole("switch", { name: /Work calendar/ }).uncheck()
@@ -1609,8 +1682,15 @@ async function run() {
     assert.equal(await page.evaluate(() => window.calendarChoice), "joinRecord")
     await button("Disconnect").click()
     await page.getByText("Design sync", { exact: true }).waitFor({ state: "hidden" })
+    const exclude = voiceInput.getByRole("switch", { name: "Exclude dictation from meetings" })
+    await exclude.check()
+    assert.equal(await page.evaluate(() => window.meetingsFixture.excludeDictation), true)
     await button("Record Meeting").click()
     await button("Stop & Save").waitFor()
+    await button("Pause recording").click()
+    await button("Mute meeting mic").click()
+    await button("Resume recording").click()
+    await button("Unmute meeting mic").click()
     await page.evaluate(() => {
       window.meetingsFixture.title = "Launch planning"
       window.meetingsFixture.microphone = "Call headset"
@@ -1886,6 +1966,10 @@ async function run() {
     await page.getByText("Default shortcut is ⌥⇧V.", { exact: true }).waitFor()
     assert.equal(await page.getByText("Paste Last uses ⌥⇧V.", { exact: true }).count(), 0)
     await page.evaluate(() => { window.dictationFixture.rawLabel = "⌥⇧V" })
+    const rawMode = page.getByRole("combobox", { name: "Raw shortcut mode" })
+    await rawMode.selectOption("tap")
+    await page.waitForFunction(() => window.dictationFixture.rawMode === "tap")
+    await rawMode.selectOption("same")
     await button("Reset Paste Last").click()
     await button("Stop recording Paste Last shortcut").waitFor()
     await page.getByText("That shortcut is already in use by Jard.", { exact: true }).waitFor()
@@ -1908,6 +1992,48 @@ async function run() {
     await cleanup.uncheck()
     assert.equal(await boost.isChecked(), true)
     await boost.uncheck()
+    const languageSettings = page.getByRole("region", { name: "Voice input" })
+    const hintsPanel = languageSettings.locator("details").filter({ has: page.locator("summary", { hasText: "My languages" }) })
+    await hintsPanel.locator("summary").click()
+    for (const text of ["English", "French"]) {
+      const field = hintsPanel.locator(".language-input")
+      await field.fill(text)
+      await page.getByRole("option", { name: text, exact: true }).click()
+      await page.waitForFunction(code => window.dictationFixture.languages.includes(code), text === "English" ? "en" : "fr")
+      await page.getByRole("button", { name: "Remove " + text, exact: true }).waitFor()
+    }
+    await page.keyboard.press("Escape")
+    assert.deepEqual(await page.evaluate(() => window.dictationFixture.languages), ["en", "fr"])
+    const limit = languageSettings.getByRole("switch", { name: "Only my languages", exact: true })
+    await limit.check()
+    await page.waitForFunction(() => window.dictationFixture.onlyMyLanguages === true)
+    await limit.uncheck()
+    const translate = languageSettings.getByRole("combobox", { name: "Translate held dictation", exact: true })
+    await translate.selectOption("fr")
+    await page.waitForFunction(() => window.dictationFixture.holdTranslation === "fr")
+    const playback = languageSettings.getByRole("switch", { name: "Read translations aloud", exact: true })
+    await playback.check()
+    await page.waitForFunction(() => window.dictationFixture.speakTranslation === true)
+    await playback.uncheck()
+    await translate.selectOption("")
+    await languageSettings.getByRole("combobox", { name: "Language", exact: true }).selectOption("")
+    await page.waitForFunction(() => !window.dictationFixture.languages.length)
+    await hintsPanel.locator("summary").click()
+    const backup = page.getByRole("switch", { name: "Backup microphone", exact: true })
+    assert.equal(await backup.isChecked(), false)
+    await backup.check()
+    await page.waitForFunction(() => window.dictationFixture.backupMicrophone === true)
+    await backup.uncheck()
+    const screenNames = page.getByRole("switch", { name: "Use names from the focused window" })
+    assert.equal(await screenNames.isChecked(), false)
+    await screenNames.check()
+    await page.waitForFunction(() => window.dictationFixture.screenContext === true)
+    await screenNames.uncheck()
+    const pasteAudio = page.getByRole("switch", { name: "Paste dictation audio into OpenCode" })
+    assert.equal(await pasteAudio.isChecked(), false)
+    await pasteAudio.check()
+    await page.waitForFunction(() => window.dictationFixture.pasteAudio === true)
+    await pasteAudio.uncheck()
     const keepMicrophone = page.getByRole("switch", { name: "Keep microphone ready", exact: true })
     assert.equal(await descriptionOf(keepMicrophone), "macOS shows the mic in use while Jard is ready to dictate.")
     const micRowColor = () => keepMicrophone.evaluate(node => getComputedStyle(node.closest(".dictation-setting-row")).backgroundColor)
@@ -2272,6 +2398,10 @@ async function run() {
     const statsStrip = page.getByLabel("History stats", { exact: true })
     assert.equal(await statsStrip.count(), 0)
     await openDictationSettings()
+    const audioLimit = page.getByRole("combobox", { name: "Dictation audio limit" })
+    await audioLimit.selectOption("5")
+    await page.waitForFunction(() => window.dictationFixture.audioLimit === 5)
+    await audioLimit.selectOption("0")
     await page.getByRole("switch", { name: "Show History stats" }).check()
     await button("Dictation").click()
     await statsStrip.getByText("123", { exact: true }).waitFor()
@@ -2387,6 +2517,16 @@ async function run() {
     await detail.getByText(/Qwen3\.5-2B · 118 ms · Transformations fell back/).waitFor()
     await detail.getByText("Original transcript").click()
     await detail.getByText("Um, send the revised notes to the team.").waitFor()
+    await detail.getByText("Transform and copy").click()
+    await detail.getByRole("button", { name: "Preview result" }).click()
+    await detail.getByText("Sample with compact spaces").waitFor()
+    assert.equal(await page.evaluate(() => window.fixtureTryOutput.text), "Um, send the revised notes to the team.")
+    await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true,
+      value: { writeText: async text => { window.historyPreviewCopy = text } } }))
+    await detail.getByRole("button", { name: "Copy result" }).click()
+    assert.equal(await page.evaluate(() => window.historyPreviewCopy), "Sample with compact spaces")
+    await page.evaluate(() => { delete navigator.clipboard })
+    await detail.getByText("Transform and copy").click()
     await button("Copy selected dictation").click()
     await page.getByRole("status").filter({ hasText: /^Copied$/ }).waitFor()
     assert.deepEqual(await page.evaluate(() => window.copiedHistory), ["next"])
@@ -2710,7 +2850,44 @@ async function run() {
     await page.evaluate(id => window.dispatchEvent(new CustomEvent("native-sdk:jard-annotation", {
       detail: { phase: "finished", session: id },
     })), annotationId)
-    await annotationEntry.click()
+    await annotationEntry.waitFor()
+    await button("Annotate").click()
+    const newCapture = page.getByRole("button", { name: "New annotation", exact: true })
+    await newCapture.click()
+    const recordCamera = page.getByRole("menuitemcheckbox", { name: "Record camera for this take" })
+    await recordCamera.click()
+    await page.getByText("Sharing the original also shares camera footage.", { exact: false }).waitFor()
+    await page.keyboard.press("Escape")
+    await newCapture.click()
+    assert.equal(await recordCamera.isChecked(), false)
+    await page.keyboard.press("Escape")
+    const quick = page.getByRole("region", { name: "Quick Access" })
+    await quick.getByRole("button", { name: "New screenshot" }).waitFor()
+    await page.keyboard.press("Meta+Shift+1")
+    await page.getByRole("menuitem", { name: "Capture area…" }).waitFor()
+    await page.keyboard.press("Escape")
+    await page.getByRole("menuitem", { name: "Capture area…" }).waitFor({ state: "hidden" })
+    await page.keyboard.press("Meta+Shift+2")
+    await quick.locator(".session-image-tile").click()
+    const standaloneViewer = page.getByRole("dialog").filter({ hasText: "Screenshot" })
+    await standaloneViewer.getByRole("button", { name: "Save image…" }).click()
+    await standaloneViewer.getByText("Saved image.", { exact: true }).waitFor()
+    assert.deepEqual(await page.evaluate(() => window.lastExport), {
+      id: "fixture-image", kind: "session-image", imageId: "fixture-image", screenshot: true,
+    })
+    page.once("dialog", dialog => dialog.accept())
+    await standaloneViewer.getByRole("button", { name: "Remove image" }).click()
+    await quick.locator(".session-image-tile").waitFor({ state: "hidden" })
+    assert.equal(fixtureImages.size, 0)
+    const asset = { id: "hotkey", url: "/api/screenshots/hotkey", created: Date.now() }
+    fixtureImages.set(asset.url, { asset, data: Buffer.from([255, 216, 255, 217]) })
+    const notifyScreenshot = () => page.evaluate(() => window.dispatchEvent(new CustomEvent("native-sdk:jard-screenshot")))
+    await notifyScreenshot()
+    await quick.locator(".session-image-tile").waitFor()
+    fixtureImages.delete(asset.url)
+    await notifyScreenshot()
+    await quick.locator(".session-image-tile").waitFor({ state: "hidden" })
+    await quick.locator(".quick-movie").click()
     const annotationPanel = page.getByRole("tabpanel", { name: "Overview" })
     await annotationPanel.getByRole("button", { name: "Expand images", exact: true }).waitFor()
     await annotationPanel.getByRole("button", { name: "Expand images", exact: true }).click()
@@ -3082,6 +3259,8 @@ async function run() {
     assert.deepEqual(await page.evaluate(() => window.lastExport), { id: annotationId, kind: "annotation-package" })
     await annotationPanel.getByText("Saved annotation package.", { exact: true }).waitFor()
     if (fixtureMovie) {
+      await annotationPanel.getByRole("button", { name: "Open in video editor…" }).click()
+      assert.deepEqual(await page.evaluate(() => window.lastExport), { id: annotationId, kind: "annotation-editor" })
       const trim = annotationPanel.getByRole("button", { name: "Trim video" })
       await trim.click()
       const start = annotationPanel.getByRole("slider", { name: "Clip start" })
@@ -3097,6 +3276,24 @@ async function run() {
       })
       await annotationPanel.getByRole("button", { name: "Save clip…" }).click()
       assert.deepEqual(await page.evaluate(() => window.lastExport), { id: annotationId, kind: "annotation-clip", startMs: 100, endMs: 800 })
+      await annotationPanel.getByRole("button", { name: "Edit video", exact: true }).click()
+      await annotationPanel.getByRole("slider", { name: "Microphone", exact: true }).press("Home")
+      await annotationPanel.getByRole("slider", { name: "Zoom", exact: true }).press("ArrowRight")
+      await annotationPanel.getByRole("checkbox", { name: "Black mask" }).check()
+      await annotationPanel.getByRole("button", { name: "Add mask" }).click()
+      await annotationPanel.getByRole("button", { name: "Add highlight" }).click()
+      await annotationPanel.getByText("2. Highlight", { exact: true }).click()
+      await annotationPanel.getByRole("button", { name: "Move up" }).click()
+      await annotationPanel.getByRole("combobox", { name: "Camera overlay" }).selectOption("4")
+      await annotationPanel.getByRole("button", { name: "Save edited copy…" }).click()
+      const edits = await page.evaluate(() => window.lastExport.edits)
+      assert.equal(edits.mic, 0)
+      assert.equal(edits.corner, 4)
+      assert.equal(edits.zoom, 101)
+      assert.equal(edits.maskStart, 100)
+      assert.equal(edits.maskEnd, 800)
+      assert.deepEqual(edits.layers, [[10, 10, 25, 15, 100, 800, 1], [10, 10, 25, 15, 100, 800, 0]])
+      await annotationPanel.getByRole("button", { name: "Reset edits" }).click()
       await trim.click()
       assert.equal(await start.count(), 0)
     }
@@ -3117,9 +3314,13 @@ async function run() {
     annotated.annotation = savedAnnotation
     await page.evaluate(() => dispatchEvent(new Event("focus")))
     await video.waitFor()
+    // Restoring the movie can shift the export controls when metadata arrives.
+    if (fixtureMovie) await page.waitForFunction(() => document.querySelector("video")?.readyState >= 1)
     await annotationPanel.getByRole("button", { name: "Save contact sheet" }).click()
+    await page.waitForFunction(() => window.lastExport?.kind === "annotation-contact-sheet")
     assert.deepEqual(await page.evaluate(() => window.lastExport), { id: annotationId, kind: "annotation-contact-sheet" })
     await annotationPanel.getByRole("button", { name: "Save strokes" }).click()
+    await page.waitForFunction(() => window.lastExport?.kind === "annotation-manifest")
     assert.deepEqual(await page.evaluate(() => window.lastExport), { id: annotationId, kind: "annotation-manifest" })
     await button("Copy for Agent").click()
     await page.getByText("Copied context and contact sheet for rich-text paste.", { exact: true }).waitFor()

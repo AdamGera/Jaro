@@ -21,7 +21,7 @@ export type DesktopScreenshotSource = Exclude<DesktopAnnotationSource, "phone">
 export type DesktopAnnotationAudio = { microphone: boolean; computerAudio: boolean }
 export type DesktopAnnotationAction =
   | { action: "status" | "stop" | "cancel" | "reveal" }
-  | { action: "start"; languages?: string[]; source?: DesktopAnnotationSource }
+  | { action: "start"; languages?: string[]; source?: DesktopAnnotationSource; camera?: boolean; fps?: 30 | 60; codec?: "hevc" | "h264" }
   | ({ action: "setAudio" } & DesktopAnnotationAudio)
 
 export type DesktopAnnotation = {
@@ -93,7 +93,7 @@ export type DesktopUpdateChannel = "stable" | "dev"
 export type DesktopDockIcon = { enabled: boolean; menuBarAvailable: boolean }
 export type DesktopLoginAction = { action: "status" | "openSettings" } | { action: "set"; enabled: boolean }
 export type DesktopLoginItem = { state: "enabled" | "disabled" | "approval" | "unknown"; message?: string }
-export type DesktopInterfaceLanguage = { selected: string; resolved: string; choices: Record<string, string>; messages: Record<string, string> }
+export type DesktopInterfaceLanguage = { textScale?: number; clock?: "12" | "24"; selected: string; resolved: string; choices: Record<string, string>; messages: Record<string, string> }
 export type DesktopUpdateAction = { action: "status" | "restart" | "download" | "check" }
   | { action: "channel"; channel: DesktopUpdateChannel }
   | { action: "confirmSwitch"; offer: string }
@@ -125,7 +125,7 @@ export type DesktopUpdate = {
 
 export type DesktopMeetingCalendar = {
   access: "granted" | "notDetermined" | "denied"
-  connected: boolean; reminders: boolean; lead: number; menuBar?: boolean
+  connected: boolean; reminders: boolean; lead: number; menuBar?: boolean; hideUnanswered?: boolean
   calendars: { id: string; title: string; source: string; included: boolean }[]
   upcoming: { id: string; title: string; start: number; end: number; provider: string; canJoin: boolean }[]
 }
@@ -162,6 +162,10 @@ export type DesktopMeeting = {
   indicatorCorner?: MeetingIndicatorCorner
   permission?: CaptureSource | ""
   recoveryAvailable?: boolean
+  paused?: boolean
+  muted?: boolean
+  excludeDictation?: boolean
+  excludingDictation?: boolean
   microphoneSilent?: boolean
   microphoneUnavailable?: boolean
   systemAudioUnavailable?: boolean
@@ -190,11 +194,11 @@ export type DesktopMeetingAction =
   | { action: "indicator"; enabled: boolean }
   | { action: "indicatorCorner"; corner: MeetingIndicatorCorner }
   | { action: "retryPermission" | "recordingPrivacy" | "dismissPermission" | "recoverMeeting" | "dismissRecovery" | "refreshRecovery" }
-  | { action: "showLiveTranscript" }
+  | { action: "showLiveTranscript" | "pause" | "resume" | "mute" | "unmute" }
   | { action: "keepRecording" | "calendarConnect" | "calendarDisconnect" | "calendarSettings" }
   | { action: "calendarReminders"; enabled: boolean }
-  | { action: "calendarMenuBar"; enabled: boolean }
-  | { action: "noiseCleanup" | "boostMicrophone"; enabled: boolean }
+  | { action: "calendarMenuBar" | "calendarHideUnanswered"; enabled: boolean }
+  | { action: "noiseCleanup" | "boostMicrophone" | "excludeDictation"; enabled: boolean }
   | { action: "calendarLead"; minutes: number }
   | { action: "calendarInclude"; enabled: boolean; id: string }
   | { action: "calendarEvent"; id: string; choice: "join" | "record" | "joinRecord" | "dismiss" }
@@ -223,6 +227,8 @@ type ActiveCapture = { sourceStatus?: CaptureSourceStatus; session?: string; dic
 export type DictationDestination = "dictation" | "history" | "output"
 export type WindowNavigation = {
   id: string
+  screenshot?: "menu" | "direct"
+  expiresAt?: number
   session?: string
   pane: DictationDestination | "settings" | "general" | "meetings" | "annotate" | "home" | "live-meeting" | "meeting-library" | "vocabulary" | "add-term"
 }
@@ -286,8 +292,9 @@ type Requests = {
   recover: CaptureOptions & { id: string }
   discard: { id: string }
   export: { id: string; kind: "audio" | "json" | "md" | "notes" | "srt" | "vtt" | "annotation-manifest" | "annotation-contact-sheet" | "annotation-package" }
-    | { id: string; kind: "annotation-clip"; startMs: number; endMs: number }
-    | ({ id: string; kind: "session-image"; action?: "save" | "open" | "reveal" }
+    | { id: string; kind: "annotation-editor" }
+    | { id: string; kind: "annotation-clip"; startMs: number; endMs: number; edits?: import("./components/video-edits").VideoEdits }
+    | ({ id: string; kind: "session-image"; screenshot?: boolean; action?: "save" | "open" | "reveal" }
         & ({ imageId: string } | { frame: string } | { crop: string } | { composition: string }))
   meetingExports: { action: "status" | "choose" | "disable" } | { action: "reveal"; id?: string }
     | { action: "revealFiles"; id: string }

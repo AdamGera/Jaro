@@ -108,7 +108,7 @@ export function PortableOnboardingTour({ id, modelReady, modelFailed, modelSetup
         <div key={scene} className="dictation-tour-scene" data-step={scene}>
           <Dialog.Title ref={title} tabIndex={-1}>{t(heading)}</Dialog.Title>
           {scene === "welcome" && <>
-            <Dialog.Description>{t("Press a shortcut, speak, and watch your words land at the cursor. Your voice stays on this computer.")}</Dialog.Description>
+            <Dialog.Description>{t("Press a shortcut, speak, and watch your words land at the cursor. Dictation runs locally by default.")}</Dialog.Description>
             <div className="dictation-demo" aria-hidden="true">
               <div className="dictation-demo-note"><div><span/><span/><span/></div>
                 <strong>{t("Project notes")}</strong><p>{t("Let’s review the first draft together tomorrow.")}<i /></p>

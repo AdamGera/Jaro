@@ -69,6 +69,22 @@ export function DesktopAnnotationControls({ native, busy, languages, controls, a
             onChange={event => void controls.run({ action: "setAnnotationEnabled", enabled: event.currentTarget.checked })} />
         )}
       </SettingRow>}
+      {!annotation.managed && enabled && <SettingRow icon={Keyboard} title={t("System-wide screenshot shortcuts")}
+        detail={t("Press ⌘⇧1 for the menu or ⌘⇧2 to select an area. Saves to Quick Access. Existing Jaro shortcuts take priority.")}>
+        {labels => (
+          <input {...labels} type="checkbox" role="switch" checked={!!controls.status?.screenshotShortcuts}
+            disabled={!controls.status || controls.pending}
+            onChange={event => void controls.run({ action: "setScreenshotShortcuts", enabled: event.currentTarget.checked })} />
+        )}
+      </SettingRow>}
+      {!annotation.managed && enabled && controls.status?.screenshotShortcuts &&
+        <SettingRow icon={Keyboard} title={t("Use macOS screenshot keys in Jaro")}
+          detail={t("While Jaro is listening, use ⌘⇧3 for the current display, ⌘⇧4 for an area and ⌘⇧5 for the menu. Turn this off or quit Jaro to restore macOS capture.")}>
+          {labels => <input {...labels} type="checkbox" role="switch" checked={!!controls.status?.macScreenshotKeys}
+            disabled={controls.pending} onChange={event => void controls.run({
+              action: "setScreenshotShortcuts", enabled: true, macKeys: event.currentTarget.checked,
+            })} />}
+        </SettingRow>}
       {!annotation.managed && enabled && <SettingRow icon={AppWindow} title={t("Show in screen recordings")}
         detail={t("Include Jaro’s floating Annotate controls in display and area recordings.")}>
         {labels => (

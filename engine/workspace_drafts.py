@@ -13,6 +13,7 @@ TABS = {"overview", "timeline", "transcript", "notes", "analytics", "annotation"
 PREFERENCES = {
     "jard.recordingMode": {"mic", "system", "both"},
     "jard.sidebar": {"expanded", "collapsed"},
+    "jard.interfaceLanguage": {"system", "en", "pl", "zh", "zh-Hant", "ja", "de", "es", "uk", "pt", "fr", "ru", "it"},
 }
 
 

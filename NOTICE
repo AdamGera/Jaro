@@ -8,7 +8,8 @@ GeoNames (https://www.geonames.org/), distributed under CC BY 4.0
 
 The Dot Scope simulation, dictation and annotation sound assets, and portions
 of the dictation, meeting audio, wired capture, localization, call detection,
-overlay, updater, and transformation code are by Christopher Langton. See
+overlay, direct AirPods capture, updater, Vulkan device enumeration, spoken formatting, filler removal,
+repetition handling, and transformation code are by Christopher Langton. See
 licenses/Christopher-Langton-MIT.txt for the full copyright and MIT license
 notices.
 
@@ -16,9 +17,13 @@ The iOS and Android keyboard sources also include work by Christopher Langton.
 See mobile/ios/LICENSE and mobile/android/app/src/main/assets/licenses/upstream-mit.txt
 for the MIT terms, and the mobile notices for separate model and data licenses.
 
+Linux AirPods capture uses opuscule 0.2.2 under MPL-2.0. Its unmodified
+source is available at https://crates.io/crates/opuscule/0.2.2. See the
+opuscule, tracing, tracing-core, pin-project-lite and libc notices in licenses.
+
 Linux desktop builds use Wayland data control protocol definitions by Simon Ser,
 Ivan Molodetskikh, and Neal Gompa, and the foreign toplevel management protocol
-definition by Ilia Bozhinov. Their copyright and license terms ship with the
+definition by Ilia Bozhinov and the xx-hotkey-v1 definition by Aurelien Brabant. Their copyright and license terms ship with the
 definitions in the Wayland directory under the package's licenses.
 
 The Ubuntu package bundles GTK4 Layer Shell 1.0.4 by Sophie Winter.

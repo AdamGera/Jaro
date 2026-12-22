@@ -1,7 +1,6 @@
 package ai.jard.jaro.words
 
 import ai.jard.jaro.speech.WordReplacement
-import ai.jard.jaro.speech.VocabularySpelling
 import java.text.Normalizer
 
 /** A phone's two lists as an import reads and changes them: Custom vocabulary's terms and Word replacements. */
@@ -19,7 +18,8 @@ internal data class WordsSummary(val addedTerms: Int = 0, val alreadyHaveTerms: 
 internal data class WordsMerged(val after: WordsLists, val summary: WordsSummary, val notApplied: List<WordsSkip>,
                                 val clashes: List<WordsClash>)
 
-/** Adds words, preserving saved replacements unless the user selects a conflict to overwrite. */
+/** docs/specs/jaro-words.md's merge table, the iPhone and Android column. Pure: it never touches the learned
+ * fixes, and it only ever adds, or replaces an output the person chose to replace. */
 internal object WordsMerge {
     const val PHONE_TERMS = 100
     const val PHONE_REPLACEMENTS = 1000
@@ -36,10 +36,10 @@ internal object WordsMerge {
         // replacements. On a phone the spellings belong to the Replacements part.
         if (vocabulary) for ((index, entry) in incoming.vocabulary.withIndex()) {
             val path = "vocabulary[$index]"
-            val key = VocabularySpelling.normalizedKey(entry.term)
+            val key = WordsText.termKey(entry.term)
             when {
                 WordsText.length(key) < 2 -> notApplied += WordsSkip(path, "tooShortForThisDevice")
-                terms.any { VocabularySpelling.normalizedKey(it) == key } -> summary = summary.copy(alreadyHaveTerms = summary.alreadyHaveTerms + 1)
+                terms.any { WordsText.termKey(it) == key } -> summary = summary.copy(alreadyHaveTerms = summary.alreadyHaveTerms + 1)
                 terms.size >= maxTerms -> notApplied += WordsSkip(path, "overDeviceLimit")
                 else -> { terms += entry.term; summary = summary.copy(addedTerms = summary.addedTerms + 1) }
             }

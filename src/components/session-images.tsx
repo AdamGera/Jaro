@@ -1,19 +1,20 @@
-import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
-import { AppWindow, ChevronDown, Copy, Crop, Download, ExternalLink, FolderOpen, ImagePlus, Images, Layers, Maximize2, ScreenShare, Trash2, X } from "lucide-react"
+import { lazy, Suspense, useEffect, useEffectEvent, useRef, useState, type CSSProperties, type ReactNode } from "react"
+import { AppWindow, ChevronDown, Copy, Crop, Download, ExternalLink, FolderOpen, Camera, Film, ImagePlus, Images, Layers, Maximize2, ScreenShare, Trash2, X } from "lucide-react"
 import { ContextMenu, Dialog, DropdownMenu } from "radix-ui"
-import { desktopBridge, type DesktopScreenshotSource } from "@/desktop"
+import { desktopBridge, type DesktopScreenshotSource, type WindowNavigation } from "@/desktop"
 import { writeClipboardItem } from "@/clipboard"
 import { galleryJpeg } from "@/gallery-jpeg"
 import { useInterfaceLanguage } from "@/interface-language"
 import { portableScreenTargets, type CaptureTarget, type ScreenArea } from "@/portable-capture"
 import { clock } from "@/speaker-activity"
+import type { SessionSummary } from "@/session-list"
 import type { SavedSession } from "@/audio"
 import { AnnotationAgentPicker, AnnotationDeliveryLog } from "./annotation-destinations"
 import { Button } from "./ui/button"
 import { ActionTooltip } from "./ui/tooltip"
 import { ScreenAreaDialog } from "./screen-area-dialog"
 
-type ImageAsset = { id: string; url: string }
+type ImageAsset = { id: string; url: string; created?: number }
 type Tile = ImageAsset & {
   label: string
   frame?: string
@@ -127,10 +128,21 @@ function encodedImage(blob: Blob) {
   })
 }
 
-export function SessionImages({ session, children }: { session: SavedSession; children?: ReactNode }) {
-  const { t } = useInterfaceLanguage()
+type QuickAccess = {
+  rows: SessionSummary[]; open: (id: string) => void; busy: boolean
+  request?: WindowNavigation; handled?: () => void
+}
+
+export function SessionImages({ session, children, quick }: { children?: ReactNode } & (
+  { session: SavedSession; quick?: never } | { session?: never; quick: QuickAccess }
+)) {
+  const { t, locale } = useInterfaceLanguage()
   const native = desktopBridge()
-  const endpoint = `/api/sessions/${session.id}/images`
+  const standalone = !session
+  const owner = session?.id ?? "quick-access"
+  const endpoint = session ? `/api/sessions/${owner}/images` : "/api/screenshots"
+  const [visibleCount, setVisibleCount] = useState(12)
+  const label = t(quick ? "New screenshot" : "Add images")
   const input = useRef<HTMLInputElement>(null)
   const previousTile = useRef<HTMLButtonElement | null>(null)
   const galleryToggle = useRef<HTMLButtonElement>(null)
@@ -138,8 +150,15 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
   const composeButton = useRef<HTMLButtonElement>(null)
   const compositionEscape = useRef<() => boolean>(null)
   const [assets, setAssets] = useState<ImageAsset[]>([])
+  const [screenshotRevision, setScreenshotRevision] = useState(0)
+  useEffect(() => {
+    if (!standalone || !native) return
+    const refresh = () => setScreenshotRevision(value => value + 1)
+    window.addEventListener("native-sdk:jard-screenshot", refresh)
+    return () => window.removeEventListener("native-sdk:jard-screenshot", refresh)
+  }, [standalone, native])
   const [loading, setLoading] = useState(true)
-  const [expanded, setExpanded] = useState(false)
+  const [expanded, setExpanded] = useState(!!quick)
   const [imageMenuOpen, setImageMenuOpen] = useState(false)
   const [viewer, setViewer] = useState<Tile>()
   const [viewerAction, setViewerAction] = useState<ImageAction | "compose" | "attach">()
@@ -157,18 +176,19 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
   const [sourcePicker, setSourcePicker] = useState<{ source: DesktopScreenshotSource; targets: CaptureTarget[] }>()
   const [capturePreview, setCapturePreview] = useState<ScreenshotPreview>()
   const captureRequest = useRef<AbortController>(undefined)
-  const complete = session.status !== "processing" && !session.finalizationPending
+  const complete = session ? session.status !== "processing" && !session.finalizationPending : !quick.busy
   const openCodeAllowed = native ? managed === false : portableOpenCode === "available"
 
   useEffect(() => {
     const controller = new AbortController()
     void fetch(endpoint, { cache: "no-store", signal: controller.signal }).then(async response => {
       if (!response.ok) throw new Error()
-      setAssets(await response.json())
+      const items = await response.json()
+      if (!controller.signal.aborted) setAssets(items)
     }).catch(() => { if (!controller.signal.aborted) setError("Could not load the saved images.") })
       .finally(() => { if (!controller.signal.aborted) setLoading(false) })
     return () => controller.abort()
-  }, [endpoint])
+  }, [endpoint, screenshotRevision])
 
   useEffect(() => {
     if (hasPortableScreenshots) {
@@ -185,30 +205,31 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
     }
     if (!native) return
     let active = true
-    void native.request("annotationRoutingPolicy").then(result => { if (active) setManaged(result.managed) })
+    if (!standalone) void native.request("annotationRoutingPolicy").then(result => { if (active) setManaged(result.managed) })
       .catch(() => { if (active) setError("Could not check whether OpenCode is available.") })
     void native.request("annotation", { action: "status" }).then(result => {
       if (active) setScreenshots(!result.managed && result.enabled !== false ? ["area", "window", "display"] : [])
     }).catch(() => {})
     return () => { active = false }
-  }, [native])
+  }, [native, standalone])
 
   useEffect(() => () => captureRequest.current?.abort(), [])
   const capturePreviewUrl = capturePreview?.url
   useEffect(() => () => { if (capturePreviewUrl) URL.revokeObjectURL(capturePreviewUrl) }, [capturePreviewUrl])
 
-  const sheet = session.annotation?.contactSheetUrl
-  const frames = session.annotation?.frames ?? []
-  const savedFrames = new Set(session.annotation?.keyframes)
+  const sheet = session?.annotation?.contactSheetUrl
+  const frames = session?.annotation?.frames ?? []
+  const savedFrames = new Set(session?.annotation?.keyframes)
   const columns = Math.min(2, frames.length)
   const rows = columns ? Math.ceil(frames.length / columns) : 0
+  const stamp = new Intl.DateTimeFormat(locale, { dateStyle: "short", timeStyle: "short" })
   const tiles: Tile[] = [
     ...frames.flatMap<Tile>((seconds, index) => {
       const id = `frame-${index}`
       const label = `Screen capture at ${clock(seconds)}`
       if (savedFrames.has(index + 1)) {
         const frame = `frame-${String(index + 1).padStart(2, "0")}`
-        return [{ id, label, frame, url: `/api/sessions/${session.id}/annotation/${frame}` }]
+        return [{ id, label, frame, url: `/api/sessions/${owner}/annotation/${frame}` }]
       }
       if (!sheet) return []
       const column = index % columns
@@ -218,8 +239,14 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
         crop: { column, row, columns, rows },
       }]
     }),
-    ...assets.map((asset, index) => ({ ...asset, label: `Image ${index + 1}`, removable: true })),
+    ...assets.map((asset, index) => ({ ...asset, label: asset.created ? t("Screenshot") + " · " + stamp.format(asset.created) : `Image ${index + 1}`, removable: true })),
   ]
+
+  // Use one time-ordered strip. Movie cards link to the existing player and never fetch a movie.
+  const history = quick ? [
+    ...tiles.map(tile => ({ tile, created: tile.created ?? 0 })),
+    ...quick.rows.map(movie => ({ movie, created: Date.parse(movie.created) })),
+  ].sort((a, b) => b.created - a.created) : tiles.map(tile => ({ tile, created: 0 }))
 
   async function attach(body: ArrayBuffer, signal?: AbortSignal) {
     const response = await fetch(endpoint, { method: "POST", headers: { "Content-Type": "image/jpeg" }, body, signal })
@@ -228,6 +255,7 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
       throw new Error(failure.detail || "Could not save the image.")
     }
     const image: ImageAsset = await response.json()
+    if (quick) setExpanded(true)
     setAssets(current => current.some(item => item.id === image.id) ? current : [...current, image])
   }
 
@@ -247,6 +275,45 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
       setMutating(false)
     }
   }
+
+  const prefix = native ? "⌘⇧" : "Ctrl+Shift+"
+  const direct = screenshots.includes("area") ? "area" : screenshots.includes("picker") ? "picker" : null
+  const consumedRequest = useRef<string | undefined>(undefined)
+  const handlePicker = useEffectEvent(() => {
+    const request = quick?.request
+    if (!request || consumedRequest.current === request.id || !complete || loading || !screenshots.length) return
+    consumedRequest.current = request.id
+    quick.handled?.()
+    if (native || mutating || Date.now() >= (request.expiresAt ?? 0) ||
+        document.querySelector('[role="dialog"],[role="alertdialog"]')) return
+    if (request.screenshot === "direct" && direct) void capture(direct)
+    else setImageMenuOpen(true)
+  })
+  useEffect(() => {
+    if (!quick?.request || !complete || loading || !screenshots.length) return
+    // Let the newly activated workspace paint before invoking the platform picker.
+    const frame = requestAnimationFrame(() => handlePicker())
+    return () => cancelAnimationFrame(frame)
+  }, [quick?.request, complete, loading, screenshots])
+  const captureShortcut = useEffectEvent((event: KeyboardEvent) => {
+    if (!quick || !complete || loading || mutating || !screenshots.length || imageMenuOpen ||
+        event.defaultPrevented || event.isComposing || event.repeat || event.altKey || !event.shiftKey ||
+        !(native ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey) ||
+        document.querySelector('[role="dialog"],[role="alertdialog"],[role="menu"]')) return
+    if (event.code === "Digit1") {
+      event.preventDefault()
+      setImageMenuOpen(true)
+    } else if (event.code === "Digit2" && direct) {
+      event.preventDefault()
+      void capture(direct)
+    }
+  })
+  useEffect(() => {
+    if (!standalone) return
+    const onKey = (event: KeyboardEvent) => captureShortcut(event)
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [standalone])
 
   async function capture(source: ScreenshotSource) {
     if ((!native && !hasPortableScreenshots) || mutating) return
@@ -333,6 +400,7 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
   }
 
   async function remove(tile: Tile, fromGallery = false) {
+    if (quick && !window.confirm(t("Delete this screenshot from Quick Access?"))) return
     const reportError = fromGallery ? setError : setViewerError
     const trigger = previousTile.current
     setMutating(true)
@@ -420,9 +488,9 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
         const parameters = action === "save" ? image : { ...image, action }
         let result: { saved?: boolean; opened?: boolean; revealed?: boolean; detail?: string } | null
         if (native) {
-          result = await native.request("export", { id: session.id, kind: "session-image", ...parameters })
+          result = await native.request("export", { id: session?.id ?? tile.id, kind: "session-image", ...(quick ? { screenshot: true } : {}), ...parameters })
         } else {
-          const response = await fetch(`/api/portable/sessions/${session.id}/image-export`, {
+          const response = await fetch(`/api/portable/sessions/${session?.id ?? tile.id}/image-export`, {
             method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(parameters),
           })
           result = await response.json().catch(() => null)
@@ -453,11 +521,11 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
     }
   }
 
-  return <section className="session-images" aria-label={t("Session images")}>
+  return <section className={quick ? "session-images quick-access" : "session-images"} aria-label={t(quick ? "Quick Access" : "Session images")}>
     <div className="session-images-bar">
-      <Button ref={galleryToggle} variant="ghost" size="sm" aria-controls={`images-${session.id}`} aria-expanded={expanded}
+      <Button ref={galleryToggle} variant="ghost" size="sm" aria-controls={`images-${owner}`} aria-expanded={expanded}
         onClick={() => setExpanded(value => !value)}>
-        <Images aria-hidden="true" />{t("Images")} <span className="session-images-count">{tiles.length}</span>
+        <Images aria-hidden="true" />{t(quick ? "Quick Access" : "Images")} <span className="session-images-count">{history.length}</span>
         <ChevronDown aria-hidden="true" className="session-images-chevron" />
       </Button>
       <div className="session-images-actions">
@@ -468,13 +536,14 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
             void add(files)
           }} />
           {screenshots.length > 0 ? <DropdownMenu.Root open={imageMenuOpen} onOpenChange={setImageMenuOpen}>
-            <ActionTooltip label={t("Add images")}>
+            <ActionTooltip label={quick ? label + " · " + prefix + "1" : label}>
               <DropdownMenu.Trigger asChild>
-                <Button variant="outline" size="icon-sm" aria-label={t("Add images")}
+                <Button variant="outline" size={quick ? "sm" : "icon-sm"} aria-label={label}
+                  aria-keyshortcuts={quick ? (native ? "Meta+Shift+1" : "Control+Shift+1") : undefined}
                   disabled={loading || mutating} onClick={event => {
                     // Accessibility can activate a button with a click that has no pointer or key event.
                     if (event.detail === 0) setImageMenuOpen(open => !open)
-                  }}><ImagePlus aria-hidden="true" /></Button>
+                  }}>{quick ? <><Camera aria-hidden="true" />{label}</> : <ImagePlus aria-hidden="true" />}</Button>
               </DropdownMenu.Trigger>
             </ActionTooltip>
             <DropdownMenu.Portal>
@@ -482,7 +551,10 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
                 <DropdownMenu.Item onSelect={() => input.current?.click()}><ImagePlus aria-hidden="true" />{t("Choose image files…")}</DropdownMenu.Item>
                 <DropdownMenu.Separator />
                 {screenshotOptions.filter(({ source }) => screenshots.includes(source)).map(({ source, icon: Icon, label }) =>
-                  <DropdownMenu.Item key={source} onSelect={() => void capture(source)}><Icon aria-hidden="true" />{t(label)}</DropdownMenu.Item>)}
+                  <DropdownMenu.Item key={source} onSelect={() => void capture(source)}>
+                    <Icon aria-hidden="true" />{t(label)}
+                    {quick && source === direct && <kbd className="ms-auto ps-4 text-xs" aria-hidden="true">{prefix}2</kbd>}
+                  </DropdownMenu.Item>)}
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
           </DropdownMenu.Root> : <ActionTooltip label={t("Add images")}>
@@ -490,7 +562,7 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
               disabled={loading || mutating} onClick={() => input.current?.click()}><ImagePlus aria-hidden="true" /></Button>
           </ActionTooltip>}
         </>}
-        {(native || portableOpenCode) && complete && <AnnotationAgentPicker native={native} id={session.id}
+        {session && (native || portableOpenCode) && complete && <AnnotationAgentPicker native={native} id={session.id}
           annotation={!!session.annotation} disabled={mutating} allowOpenCode={openCodeAllowed}
           onChanged={(agent, message) => {
             setStatus(message ?? "")
@@ -498,11 +570,17 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
           }} />}
       </div>
     </div>
-    {!expanded && tiles[0] && <button className="session-images-preview" type="button"
+    {!quick && !expanded && tiles[0] && <button className="session-images-preview" type="button"
       aria-label={t("Expand images")} onClick={() => setExpanded(true)}><TileImage tile={tiles[0]} /></button>}
-    <div id={`images-${session.id}`} hidden={!expanded}>
-      {!!tiles.length && expanded && <div className="session-images-grid">
-        {tiles.map(tile => <GalleryTile key={tile.id} tile={tile} busy={!!viewerAction || mutating}
+    <div id={`images-${owner}`} hidden={!expanded}>
+      {!!history.length && expanded && <div className="session-images-grid">
+        {history.slice(0, quick ? visibleCount : history.length).map(item => {
+          if ("movie" in item) return <button type="button" className="quick-movie" key={item.movie.id}
+            disabled={quick?.busy} onClick={() => quick?.open(item.movie.id)} title={item.movie.name}>
+            <Film aria-hidden="true" /><strong>{item.movie.name}</strong><span>{stamp.format(item.created)}</span>
+          </button>
+          const tile = item.tile
+          return <GalleryTile key={tile.id} tile={tile} busy={!!viewerAction || mutating}
           onPreview={trigger => { previousTile.current = trigger; openImage(tile) }}
           onMenu={trigger => { previousTile.current = trigger }}
           onMenuClose={event => {
@@ -534,22 +612,25 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
             <ContextMenu.Separator />
             <ContextMenu.Item onSelect={() => void remove(tile, true)}><Trash2 aria-hidden="true" />{t("Remove image")}</ContextMenu.Item>
           </>}
-        </GalleryTile>)}
+        </GalleryTile>
+        })}
+        {quick && history.length > visibleCount && <Button variant="ghost" size="sm"
+          onClick={() => setVisibleCount(count => count + 12)}>{t("Show more")}</Button>}
       </div>}
-      {expanded && !tiles.length && <p className="session-image-message">{t("No images attached.")}</p>}
+      {!quick && expanded && !tiles.length && <p className="session-image-message">{t("No images attached.")}</p>}
     </div>
     {status && <p className="session-image-message" role="status">{status}</p>}
-    {(managed || portableOpenCode === "managed") && <p className="session-image-message" role="status">{t("OpenCode processing is managed by your organization.")}</p>}
+    {session && (managed || portableOpenCode === "managed") && <p className="session-image-message" role="status">{t("OpenCode processing is managed by your organization.")}</p>}
     {error && !sourcePicker && !capturePreview && <p className="session-image-message" role="alert">{error}</p>}
     {children}
-    {(native || portableOpenCode) && session.annotation && <AnnotationDeliveryLog native={native} id={session.id} revision={revision} remoteEnabled={openCodeAllowed} />}
+    {(native || portableOpenCode) && session?.annotation && <AnnotationDeliveryLog native={native} id={session.id} revision={revision} remoteEnabled={openCodeAllowed} />}
     <Dialog.Root open={!!sourcePicker} onOpenChange={open => { if (!open && !mutating) setSourcePicker(undefined) }}>
       <Dialog.Portal>
         <Dialog.Overlay className="note-language-scrim" />
         <Dialog.Content className="note-language-confirm" onInteractOutside={event => event.preventDefault()}
           onEscapeKeyDown={event => { if (mutating) event.preventDefault() }}>
           <Dialog.Title>{sourcePicker?.source === "window" ? t("Choose a window to capture") : t("Choose a display to capture")}</Dialog.Title>
-          <Dialog.Description>{sourcePicker?.source === "window" ? t("Choose the window to add to this session.")
+          <Dialog.Description>{quick ? t("Choose a source for the screenshot.") : sourcePicker?.source === "window" ? t("Choose the window to add to this session.")
             : t("You have three seconds to switch windows after choosing a display.")}</Dialog.Description>
           <div className="portable-screen-targets">
             {sourcePicker?.targets.map(target => <Button key={target.id} size="sm" variant="ghost" title={target.label} disabled={mutating}
@@ -587,7 +668,7 @@ export function SessionImages({ session, children }: { session: SavedSession; ch
                 disabled={!!viewerAction || mutating}><X aria-hidden="true" /></Button>
             </Dialog.Close>
           </div>
-          <Dialog.Description className="sr-only">{t("Image from this session")}</Dialog.Description>
+          <Dialog.Description className="sr-only">{t(quick ? "Screenshot" : "Image from this session")}</Dialog.Description>
           {viewer && (compositionBase ? <Suspense fallback={<p role="status">{t("Opening image…")}</p>}>
             <ImageComposer key={compositionVersion} base={compositionBase} busy={!!viewerAction} escapeRef={compositionEscape} onBack={() => {
               closeComposition()

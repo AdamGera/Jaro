@@ -3,6 +3,7 @@
 
 static NSString *const connectedKey = @"JardCalendarConnected";
 static NSString *const remindersKey = @"JardCalendarReminders";
+static NSString *const hideUnansweredKey = @"JardCalendarHideUnanswered";
 static NSString *const menuBarKey = @"JardCalendarMenuBar";
 static NSString *const leadKey = @"JardCalendarLead";
 static NSString *const exclusionsKey = @"JardCalendarExclusions";
@@ -138,7 +139,7 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
 @property(nonatomic, copy) NSArray<NSDictionary *> *calendars;
 @property(nonatomic, strong) NSMutableSet<NSString *> *exclusions;
 @property(nonatomic, strong) NSDate *nextRead, *snapshotDate;
-@property(nonatomic) BOOL requesting, grantedHere, deniedHere, connected, reminders, menuBar, reading, closed;
+@property(nonatomic) BOOL requesting, grantedHere, deniedHere, connected, reminders, menuBar, hideUnanswered, reading, closed;
 @property(nonatomic) NSInteger lead;
 @property(nonatomic) NSUInteger generation;
 @end
@@ -155,6 +156,7 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
     _connected = [defaults boolForKey:connectedKey];
     _reminders = [defaults objectForKey:remindersKey] ? [defaults boolForKey:remindersKey] : YES;
     _menuBar = [defaults boolForKey:menuBarKey];
+    _hideUnanswered = [defaults boolForKey:hideUnansweredKey];
     _lead = [defaults objectForKey:leadKey] ? [defaults integerForKey:leadKey] : 1;
     if (![@[@0, @1, @2, @5] containsObject:@(_lead)]) _lead = 1;
     _exclusions = [NSMutableSet setWithArray:[defaults stringArrayForKey:exclusionsKey] ?: @[]];
@@ -172,7 +174,7 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
 - (NSArray<JardCalendarMeeting *> *)meetings {
     if (!self.connected || ![[self access] isEqual:@"granted"]) return @[];
     return [self.snapshot filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(JardCalendarMeeting *event, NSDictionary *bindings) {
-        return ![self.exclusions containsObject:event.calendar];
+        return !(self.hideUnanswered && event.unanswered) && ![self.exclusions containsObject:event.calendar];
     }]];
 }
 
@@ -206,7 +208,8 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
             @"included": @(![self.exclusions containsObject:entry[@"id"]])}];
     }
     return @{@"access": access, @"connected": @(visible), @"reminders": @(self.reminders), @"lead": @(self.lead),
-        @"upcoming": upcoming, @"calendars": calendars, @"menuBar": @(self.menuBar)};
+        @"upcoming": upcoming, @"calendars": calendars, @"menuBar": @(self.menuBar),
+        @"hideUnanswered": @(self.hideUnanswered)};
 }
 
 - (void)clearReader {
@@ -256,6 +259,12 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
 - (void)setReminders:(BOOL)enabled {
     _reminders = enabled;
     [NSUserDefaults.standardUserDefaults setBool:enabled forKey:remindersKey];
+    if (self.changed) self.changed();
+}
+
+- (void)setHideUnanswered:(BOOL)enabled {
+    _hideUnanswered = enabled;
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:hideUnansweredKey];
     if (self.changed) self.changed();
 }
 
@@ -324,9 +333,13 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
                 if (event.allDay || event.status == EKEventStatusCanceled || event.availability == EKEventAvailabilityFree)
                     continue;
                 NSMutableArray *names = NSMutableArray.array;
-                BOOL declined = NO;
+                BOOL declined = NO, unanswered = NO;
                 for (EKParticipant *person in event.attendees) {
-                    if (person.isCurrentUser) { declined |= person.participantStatus == EKParticipantStatusDeclined; continue; }
+                    if (person.isCurrentUser) {
+                        declined |= person.participantStatus == EKParticipantStatusDeclined;
+                        unanswered |= person.participantStatus == EKParticipantStatusPending;
+                        continue;
+                    }
                     if (person.participantType == EKParticipantTypeRoom || person.participantType == EKParticipantTypeResource) continue;
                     if (person.name.length && names.count < 32) [names addObject:person.name];
                     else if (person.URL.resourceSpecifier.length && names.count < 32) [names addObject:person.URL.resourceSpecifier];
@@ -334,6 +347,7 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
                 JardCalendarMeeting *meeting = JardCalendarOccurrence(event.eventIdentifier ?: event.calendarItemIdentifier,
                     event.title, event.calendar.calendarIdentifier, event.startDate, event.endDate, declined, names,
                     @[event.URL.absoluteString ?: @"", event.location ?: @"", event.notes ?: @""]);
+                meeting.unanswered = unanswered;
                 if (meeting && [meeting.availableUntil compare:now] == NSOrderedDescending)
                     [meetings addObject:meeting];
                 if (meetings.count >= 200) break;

@@ -62,6 +62,7 @@ export type DictationPreferences = {
   enabled: boolean
   onboarding: DictationStep
   mode: "holdDouble" | "hold" | "tap" | "doubleTap"
+  rawMode?: "same" | "holdDouble" | "hold" | "tap" | "doubleTap"
   sound: boolean
   placement: "top" | "bottom" | "cursor" | "off"
   output: "paste" | "copy" | "type"
@@ -71,12 +72,22 @@ export type DictationPreferences = {
   spokenFormatting: boolean
   vocabularyMenu: boolean
   showHistoryStats: boolean
+  audioLimit: 0 | 1 | 5 | 10 | 25 | 50 | 100
   retention: 0 | 1 | 7 | 30
   languages: string[]
   inputDevice: string
   avoidBluetooth: boolean
   vocabulary: string
   livePreview: boolean
+  holdTranslation?: string
+  speakTranslation?: boolean
+  stopToggleImmediately?: boolean
+  onlyMyLanguages?: boolean
+  backupMicrophone?: boolean
+  screenContext?: boolean
+  screenContextAllowed?: boolean
+  pasteAudio?: boolean
+  openCodeAudioAllowed?: boolean
   keepMicrophoneReady: boolean
   noiseCleanup: boolean
   speechCleanup?: boolean
@@ -98,6 +109,8 @@ export type DictationStatus = DictationPreferences & {
   cancelLabel: string
   annotateLabel?: string
   annotationEnabled?: boolean
+  screenshotShortcuts?: boolean
+  macScreenshotKeys?: boolean
   annotationShowOverlays?: boolean
   annotationListener?: boolean
   annotationRecorderAvailable?: boolean
@@ -145,6 +158,7 @@ export type DictationHistoryEntry = {
     fallbacks?: ("rewrite" | "transformations" | "cleanup")[]
   }
   seconds?: number
+  speechEngine?: "gemini" | "gemini-local"
   inferenceMs?: number
   totalMs?: number
   audioExpiresAt?: number
@@ -187,6 +201,7 @@ export type DictationAction =
   | { action: "status" | "microphone" | "accessibility" | "repairAccessibility" | "inputMonitoring" | "reopen" | "cancelShortcut" | "clearRawShortcut" | "resetShortcut" | "resetCancelShortcut" | "resetPasteShortcut" | "copyLast" | "chooseOutputScript" | "clearOutputScript" | "requestMediaAccess" | "openMediaAutomationSettings" }
   | { action: "cancelAnnotationShortcut" | "resetAnnotationShortcut" }
   | { action: "setAnnotationEnabled"; enabled: boolean }
+  | { action: "setScreenshotShortcuts"; enabled: boolean; macKeys?: boolean }
   | { action: "setAnnotationOverlays"; show: boolean }
   | { action: "requestBrowserAccess" | "openBrowserAutomationSettings" }
   | { action: "previewSound"; cue: DictationSoundCue; style?: DictationPreferences["soundSet"] }

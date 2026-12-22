@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS preferences (
     language TEXT NOT NULL DEFAULT '',
     windowsShortcutMode TEXT NOT NULL DEFAULT 'hold',
     linuxShortcutMode TEXT NOT NULL DEFAULT 'tap',
+    rawShortcutMode TEXT NOT NULL DEFAULT 'same',
     x11Shortcut TEXT NOT NULL DEFAULT '',
     x11RawShortcut TEXT NOT NULL DEFAULT '',
     x11AnnotationShortcut TEXT NOT NULL DEFAULT '',
@@ -53,6 +54,7 @@ CREATE TABLE IF NOT EXISTS preferences (
     windowsRawShortcut TEXT NOT NULL DEFAULT '',
     shortcutEnabled INTEGER NOT NULL DEFAULT 0 CHECK (shortcutEnabled IN (0,1)),
     portalShortcutEnabled INTEGER NOT NULL DEFAULT 0 CHECK (portalShortcutEnabled IN (0,1)),
+    compositorKeys TEXT NOT NULL DEFAULT '',
     portalRawShortcut INTEGER NOT NULL DEFAULT 0 CHECK (portalRawShortcut IN (0,1)),
     kdePendingShortcuts TEXT NOT NULL DEFAULT '',
     pasteRestoreToken TEXT NOT NULL DEFAULT '',
@@ -68,6 +70,8 @@ CREATE TABLE IF NOT EXISTS preferences (
     noiseCleanup INTEGER NOT NULL DEFAULT 0 CHECK (noiseCleanup IN (0,1)),
     speechCleanup INTEGER NOT NULL DEFAULT 0 CHECK (speechCleanup IN (0,1)),
     boostMicrophone INTEGER NOT NULL DEFAULT 0 CHECK (boostMicrophone IN (0,1)),
+    screenshotShortcuts INTEGER NOT NULL DEFAULT 0 CHECK (screenshotShortcuts IN (0,1)),
+    onlyMyLanguages INTEGER NOT NULL DEFAULT 0 CHECK (onlyMyLanguages IN (0,1)),
     virtualPasteEnabled INTEGER NOT NULL DEFAULT 0 CHECK (virtualPasteEnabled IN (0,1))
 );
 INSERT OR IGNORE INTO preferences(singleton) VALUES (1);
@@ -120,6 +124,8 @@ class PortableDictationHistory:
         with self.connection(write=True, create=True) as db, db:
             db.executescript(SCHEMA)
             columns = {row["name"] for row in db.execute("PRAGMA table_info(preferences)")}
+            if "audioLimit" not in columns:
+                db.execute("ALTER TABLE preferences ADD COLUMN audioLimit INTEGER NOT NULL DEFAULT 0 CHECK (audioLimit IN (0,1,5,10,25,50,100))")
             if "desktopCommands" not in columns:
                 db.execute("ALTER TABLE preferences ADD COLUMN desktopCommands INTEGER NOT NULL DEFAULT 0 CHECK (desktopCommands IN (0,1))")
             if "microphone" not in columns:
@@ -128,6 +134,8 @@ class PortableDictationHistory:
                 db.execute("ALTER TABLE preferences ADD COLUMN language TEXT NOT NULL DEFAULT ''")
             if "windowsShortcutMode" not in columns:
                 db.execute("ALTER TABLE preferences ADD COLUMN windowsShortcutMode TEXT NOT NULL DEFAULT 'hold'")
+            if "rawShortcutMode" not in columns:
+                db.execute("ALTER TABLE preferences ADD COLUMN rawShortcutMode TEXT NOT NULL DEFAULT 'same'")
             if "linuxShortcutMode" not in columns:
                 db.execute("ALTER TABLE preferences ADD COLUMN linuxShortcutMode TEXT NOT NULL DEFAULT 'tap'")
             if "x11Shortcut" not in columns:
@@ -152,6 +160,8 @@ class PortableDictationHistory:
                            "CHECK (indicatorPosition IN ('top','bottom','off'))")
             if "soundEnabled" not in columns:
                 db.execute("ALTER TABLE preferences ADD COLUMN soundEnabled INTEGER NOT NULL DEFAULT 1 CHECK (soundEnabled IN (0,1))")
+            if "compositorKeys" not in columns:
+                db.execute("ALTER TABLE preferences ADD COLUMN compositorKeys TEXT NOT NULL DEFAULT ''")
             if "soundStyle" not in columns:
                 db.execute("ALTER TABLE preferences ADD COLUMN soundStyle TEXT NOT NULL DEFAULT 'classic'")
             if "soundVolume" not in columns:
@@ -161,7 +171,7 @@ class PortableDictationHistory:
             if "otherAudioPercent" not in columns:
                 db.execute("ALTER TABLE preferences ADD COLUMN otherAudioPercent INTEGER NOT NULL DEFAULT 20 "
                            "CHECK (otherAudioPercent BETWEEN 0 AND 100)")
-            for column in ("shortcutEnabled", "portalShortcutEnabled", "portalRawShortcut", "noiseCleanup", "speechCleanup", "boostMicrophone", "virtualPasteEnabled",
+            for column in ("shortcutEnabled", "portalShortcutEnabled", "portalRawShortcut", "noiseCleanup", "speechCleanup", "boostMicrophone", "onlyMyLanguages", "screenshotShortcuts", "virtualPasteEnabled",
                            "x11AnnotationEnabled", "windowsAnnotationEnabled"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE preferences ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0 CHECK ({column} IN (0,1))")
@@ -196,6 +206,8 @@ class PortableDictationHistory:
             if db is not None:
                 db.execute("BEGIN")
             settings = self.preferences(db)
+            if db is not None and required:
+                settings["audioLimit"] = self.audio_limit(db)
             found = last_id is None or (db is not None and db.execute(
                 "SELECT 1 FROM dictations WHERE id=? AND time>=?", (last_id, self.cutoff(settings, time()))
             ).fetchone() is not None)
@@ -275,6 +287,16 @@ class PortableDictationHistory:
                 continue
             self._unlink_audio(self.audio_dir / name)
 
+    @staticmethod
+    def audio_limit(db):
+        # The CLI may open a pre-migration history before the app has upgraded it.
+        try:
+            return db.execute("SELECT audioLimit FROM preferences").fetchone()[0]
+        except sqlite3.OperationalError as error:
+            if "no such column" not in str(error):
+                raise
+            return 0
+
     def _sweep_audio(self, db, now):
         """Run under the history writer lock, including when invoked by jardctl."""
         try:
@@ -284,10 +306,18 @@ class PortableDictationHistory:
         except (OSError, ValueError):
             logger.warning("Could not check retained dictation audio.", exc_info=True)
             return False, None
-        keep = {f'{row["id"]}.wav': row["time"] + SECONDS_PER_DAY for row in db.execute(
-            "SELECT id, time FROM dictations WHERE time > ?", (now - SECONDS_PER_DAY,))}
+        clips = {clip.name: clip for clip in self.audio_dir.glob("*.wav")}
+        limit = self.audio_limit(db)
+        keep = {}
+        for row in db.execute("SELECT id, time FROM dictations WHERE time > ? ORDER BY time DESC, id DESC",
+                              (now - SECONDS_PER_DAY,)):
+            name = f'{row["id"]}.wav'
+            if name in clips and not clips[name].is_symlink() and clips[name].is_file():
+                keep[name] = row["time"] + SECONDS_PER_DAY
+                if limit and len(keep) >= limit:
+                    break
         changed, next_expiry = False, None
-        for clip in self.audio_dir.glob("*.wav"):
+        for clip in clips.values():
             try:
                 self._clip_name(clip.stem)
             except ValueError:
@@ -334,6 +364,10 @@ class PortableDictationHistory:
         with self.connection(required=True) as db:
             return db.execute("SELECT windowsShortcutMode FROM preferences").fetchone()[0]
 
+    def raw_shortcut_mode(self):
+        with self.connection(required=True) as db:
+            return db.execute("SELECT rawShortcutMode FROM preferences").fetchone()[0]
+
     def linux_shortcut_mode(self):
         with self.connection(required=True) as db:
             return db.execute("SELECT linuxShortcutMode FROM preferences").fetchone()[0]
@@ -353,6 +387,14 @@ class PortableDictationHistory:
         with self.connection(required=True) as db:
             return bool(db.execute(f"SELECT {column} FROM preferences").fetchone()[0])
 
+    def screenshot_shortcuts(self):
+        with self.connection(required=True) as db:
+            return bool(db.execute("SELECT screenshotShortcuts FROM preferences").fetchone()[0])
+
+    def save_screenshot_shortcuts(self, enabled):
+        with self.connection(write=True, required=True) as db, db:
+            db.execute("UPDATE preferences SET screenshotShortcuts=?", (int(enabled),))
+
     def annotation_shortcut(self, *, windows=False):
         prefix = "windows" if windows else "x11"
         with self.connection(required=True) as db:
@@ -368,6 +410,15 @@ class PortableDictationHistory:
         column = "portalShortcutEnabled" if portal else "shortcutEnabled"
         with self.connection(write=True, required=True) as db, db:
             db.execute(f"UPDATE preferences SET {column}=?", (int(enabled),))
+
+    def compositor_keys(self):
+        with self.connection(required=True) as db:
+            return set(db.execute("SELECT compositorKeys FROM preferences").fetchone()[0].split())
+
+    def save_compositor_keys(self, keys):
+        with self.connection(write=True, required=True) as db, db:
+            db.execute("UPDATE preferences SET compositorKeys=?,portalShortcutEnabled=?",
+                       (" ".join(sorted(keys)), int(bool(keys))))
 
     def portal_raw_shortcut(self):
         with self.connection(required=True) as db:
@@ -404,7 +455,7 @@ class PortableDictationHistory:
 
     def voice_input(self):
         with self.connection(required=True) as db:
-            row = db.execute("SELECT noiseCleanup, speechCleanup, boostMicrophone FROM preferences").fetchone()
+            row = db.execute("SELECT noiseCleanup, speechCleanup, boostMicrophone, onlyMyLanguages FROM preferences").fetchone()
             return {key: bool(row[key]) for key in row.keys()}
 
     def indicator_position(self):
@@ -460,7 +511,7 @@ class PortableDictationHistory:
         values = {key: row[column] for key, column in PORTABLE_COLUMNS.items()}
         values.update({key: bool(values[key]) for key in PORTABLE_BOOLEANS})
         language = values["dictation.languages"]
-        values["dictation.languages"] = [language] if language else []
+        values["dictation.languages"] = language.split(",") if language else []
         return values
 
     def apply_cli_settings(self, changes):
@@ -470,7 +521,7 @@ class PortableDictationHistory:
                 if key == "dictation.retention":
                     continue
                 if key == "dictation.languages":
-                    value = value[0] if value else ""
+                    value = ",".join(value)
                 db.execute(f"UPDATE preferences SET {PORTABLE_COLUMNS[key]}=?", (value,))
             if "dictation.retention" in changes:
                 self._change_retention(db, changes["dictation.retention"])
@@ -480,13 +531,18 @@ class PortableDictationHistory:
             CASE WHEN ?=0 THEN previousRetention ELSE ? END, revision=revision+1""", (days, days, days))
         self._expire(db, self.preferences(db), time())
 
-    def configure(self, *, retention=None, terminal=None, commands=None, microphone=None, language=None,
-                  windows_shortcut_mode=None, linux_shortcut_mode=None, noise_cleanup=None, speech_cleanup=None,
-                  boost_microphone=None, indicator_position=None):
+    def configure(self, *, retention=None, audio_limit=None, terminal=None, commands=None, microphone=None, language=None,
+                  windows_shortcut_mode=None, linux_shortcut_mode=None, raw_shortcut_mode=None, noise_cleanup=None, speech_cleanup=None,
+                  boost_microphone=None, indicator_position=None, only_my_languages=None):
         if retention is not None and retention not in RETENTION_LABELS:
             raise ValueError("Choose History off, 1 day, 7 days, or 30 days.")
         with self.connection(write=True, required=True) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if audio_limit is not None:
+                if type(audio_limit) is not int or audio_limit not in (0, 1, 5, 10, 25, 50, 100):
+                    raise ValueError("Choose an audio limit.")
+                db.execute("UPDATE preferences SET audioLimit=?, revision=revision+1", (audio_limit,))
+                self._sweep_audio(db, time())
             if retention is not None:
                 self._change_retention(db, retention)
             if terminal is not None:
@@ -497,6 +553,8 @@ class PortableDictationHistory:
                 db.execute("UPDATE preferences SET microphone=?", (microphone,))
             if language is not None:
                 db.execute("UPDATE preferences SET language=?", (language,))
+            if raw_shortcut_mode is not None:
+                db.execute("UPDATE preferences SET rawShortcutMode=?", (raw_shortcut_mode,))
             if windows_shortcut_mode is not None:
                 db.execute("UPDATE preferences SET windowsShortcutMode=?", (windows_shortcut_mode,))
             if linux_shortcut_mode is not None:
@@ -505,6 +563,8 @@ class PortableDictationHistory:
                 db.execute("UPDATE preferences SET noiseCleanup=?", (int(noise_cleanup),))
             if speech_cleanup is not None:
                 db.execute("UPDATE preferences SET speechCleanup=?", (int(speech_cleanup),))
+            if only_my_languages is not None:
+                db.execute("UPDATE preferences SET onlyMyLanguages=?", (int(only_my_languages),))
             if boost_microphone is not None:
                 db.execute("UPDATE preferences SET boostMicrophone=?", (int(boost_microphone),))
             if indicator_position is not None:
@@ -536,6 +596,8 @@ class PortableDictationHistory:
             if (audio is not None and entry["time"] + SECONDS_PER_DAY > now
                     and not any(row["id"] == entry["id"] for row in trimmed)):
                 self._save_audio(entry["id"], audio)
+                if self.audio_limit(db):
+                    self._sweep_audio(db, now)
             db.execute("UPDATE preferences SET revision=revision+1")
             return True, epoch
 

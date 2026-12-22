@@ -47,7 +47,10 @@ export function LanguagePicker({
         items={languages}
         value={selected}
         disabled={disabled}
-        onValueChange={onChange}
+        onValueChange={(items, details) => {
+          // Escape after the popup unmounts must not erase saved languages.
+          if (details.reason !== "escape-key") onChange(items)
+        }}
         itemToStringLabel={(language) => language.name}
         itemToStringValue={(language) => language.code}
         filter={(language, query) => {

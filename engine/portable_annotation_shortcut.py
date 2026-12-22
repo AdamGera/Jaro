@@ -4,6 +4,7 @@ import asyncio
 from contextlib import suppress
 import logging
 import os
+import sqlite3
 from pathlib import Path
 import subprocess
 from time import monotonic
@@ -15,6 +16,71 @@ from portable_capture import CaptureError
 
 logger = logging.getLogger(__name__)
 HOLD_SECONDS = .3
+
+
+class ScreenshotShortcut:
+    """A global binding only opens a picker. Capture remains in the owned workspace."""
+    def __init__(self, state, action, dispatch):
+        self.state, self.action, self.dispatch = state, action, dispatch
+
+    def tap(self):
+        if self.state.draining or self.state.screenshot_pending or self.state.portable_screencast:
+            return False
+        try:
+            self.dispatch(self.state, self.action)
+            return True
+        except (HTTPException, ManagedFeatureError):
+            return False
+
+    def edge(self, down):
+        return down and self.tap()
+
+    def release(self, *, cancel=False):
+        pass
+
+
+class ScreenshotBindings:
+    """Acquire both global chords transactionally. Never steal an occupied chord."""
+    def __init__(self, state, factory):
+        self.history = state.portable_dictation.history
+        self.control = asyncio.Lock()
+        self.bindings = [factory(state.screenshot_actions[key]) for key in ("menu", "direct")]
+        self.message = ""
+
+    @property
+    def enabled(self):
+        return all(binding.status()["enabled"] for binding in self.bindings)
+
+    async def restore(self):
+        try:
+            if await asyncio.to_thread(self.history.screenshot_shortcuts):
+                await self.configure(True, store=False)
+        except (CaptureError, OSError, ValueError, sqlite3.Error) as error:
+            self.message = str(error)
+
+    async def configure(self, enabled, *, store=True):
+        async with self.control:
+            await self._configure(enabled, store=store)
+
+    async def _configure(self, enabled, *, store):
+        if enabled and not self.enabled:
+            try:
+                for index, binding in enumerate(self.bindings, 1):
+                    await binding.configure(enabled=True, shortcut=f"Ctrl+Shift+{index}", store=False)
+                if store:
+                    await asyncio.to_thread(self.history.save_screenshot_shortcuts, True)
+            except BaseException:
+                await self.close()
+                raise
+        elif not enabled:
+            if store:
+                await asyncio.to_thread(self.history.save_screenshot_shortcuts, False)
+            await self.close()
+        self.message = ""
+
+    async def close(self):
+        for binding in self.bindings:
+            await binding.close()
 
 
 class AnnotationShortcut:

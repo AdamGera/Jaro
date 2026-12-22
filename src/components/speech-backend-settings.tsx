@@ -3,6 +3,7 @@ import { AudioLines, Languages } from "lucide-react"
 import { Popover } from "radix-ui"
 import { useInterfaceLanguage } from "@/interface-language"
 import { SettingGroup, SettingRow } from "./settings-rows"
+import { GeminiSettings } from "./gemini-settings"
 import { Button } from "./ui/button"
 
 const endpoint = "/api/settings/speech-model"
@@ -51,12 +52,26 @@ function ModelLanguageMenu({ model, codes }: { model: Model; codes: string[] }) 
 }
 
 export function SpeechBackendSettings() {
+  return <><LocalSpeechSettings /><GeminiSettings /></>
+}
+
+function LocalSpeechSettings() {
   const { t } = useInterfaceLanguage()
   const descriptionId = useId()
   const [settings, setSettings] = useState<SpeechSettings>()
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   const pending = settings?.pending
+  const [menuRevision, setMenuRevision] = useState(0)
+  useEffect(() => {
+    const changed = () => setMenuRevision(value => value + 1)
+    window.addEventListener("native-sdk:jard-speech-model", changed)
+    window.addEventListener("focus", changed)
+    return () => {
+      window.removeEventListener("focus", changed)
+      window.removeEventListener("native-sdk:jard-speech-model", changed)
+    }
+  }, [])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -79,7 +94,7 @@ export function SpeechBackendSettings() {
     if (pending) timer = setTimeout(() => void refresh(), 1500)
     else void refresh()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [pending])
+  }, [pending, menuRevision])
 
   async function select(model: Model) {
     setSaving(true)
@@ -108,7 +123,7 @@ export function SpeechBackendSettings() {
   const languages = settings?.supportedLanguages?.[selected]
   const description = settings?.cohereAvailable === false
     ? t("Cohere models require the Jaro speech runtime.")
-    : t("Used for dictation and meetings.")
+    : t("Used for live previews and local transcription.")
   return <SettingGroup id="transcription-backend-title" title={t("Transcription backend")}>
     <SettingRow icon={AudioLines} title={title} anchor="transcription-model" label={false}
       detail={<span id={descriptionId}>{description}</span>}>

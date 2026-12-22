@@ -45,6 +45,7 @@ class PortalFixture:
         self.paste_label = RECOVERY_LABEL
         self.cancel_label = None
         self.annotation_label = None
+        self.screenshot_label = None
         self.raw_label = None
         self.listed_raw = None
         self.reject_raw = False
@@ -67,10 +68,10 @@ class PortalFixture:
         self.bus.add_message_handler(self.route)
 
     @staticmethod
-    def labels(primary, recovery=None, cancel=None, annotate=None, raw=None):
+    def labels(primary, recovery=None, cancel=None, annotate=None, raw=None, screenshot=None):
         return [[key, {"trigger_description": Variant("s", label)}]
                 for key, label in ((SHORTCUT, primary), (PASTE_LAST, recovery), (CANCEL, cancel),
-                                   (ANNOTATE, annotate), (RAW, raw)) if label is not None]
+                                   (ANNOTATE, annotate), (RAW, raw), ("screenshot-menu", screenshot)) if label is not None]
 
     def send(self, path, interface, member, signature="", body=None):
         self.bus.send(Message(path=path, interface=interface, member=member, signature=signature,
@@ -130,7 +131,7 @@ class PortalFixture:
             return self.response(message, code,
                                  {"shortcuts": Variant("a(sa{sv})", self.labels(
                                      self.primary_label, self.paste_label, self.cancel_label,
-                                     self.annotation_label, self.raw_label))})
+                                     self.annotation_label, self.raw_label, self.screenshot_label))})
         if message.interface == SHORTCUTS and message.member == "ListShortcuts":
             self.list_count += 1
             return self.response(message, 0, {"shortcuts": Variant("a(sa{sv})", self.labels(
@@ -359,6 +360,70 @@ class WaylandShortcutTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(CaptureError, "Add GNOME shortcuts"):
                     await dictation.run_command("gnome-annotate")
                 self.assertEqual(annotation.tap.call_count, 2)
+
+    @unittest.skipUnless(os.getenv("JARO_TEST_HOTKEY_SERVER"), "requires the isolated xx-hotkey test server")
+    async def test_compiled_compositor_keys_respect_denial_and_revocation(self):
+        server = Path(os.environ["JARO_TEST_HOTKEY_SERVER"])
+        with TemporaryDirectory() as root, patch.dict(os.environ, XDG_RUNTIME_DIR=root, WAYLAND_DISPLAY="test-keys",
+                                                       JARO_COMPOSITOR_KEYS=str(server.with_name("jaro-compositor-keys"))):
+            fixture = await asyncio.create_subprocess_exec(server, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE)
+            history = PortableDictationHistory(root)
+            history.initialize()
+            actions = {"menu": Mock(), "direct": Mock()}
+            controller = WaylandDictation(SimpleNamespace(draining=False, screenshot_actions=actions), None, history)
+            controller.shortcut_edge = Mock()
+            try:
+                async with asyncio.timeout(6):
+                    self.assertEqual(await fixture.stdout.readline(), b"ready\n")
+                    controller.enable(compositor=True)
+                    await controller.approval
+                    self.assertEqual(controller.shortcut, "Ctrl+Alt+Shift+D", controller.feedback)
+                    self.assertIn("screenshot-menu", history.compositor_keys())
+                    self.assertNotIn("screenshot-direct", history.compositor_keys())
+                    await controller.close_portal()
+                    controller.enable(restoring=True)
+                    await controller.approval
+                    self.assertTrue(controller.enabled)
+                    self.assertNotIn("screenshot-direct", dict((k, v) for k, v, _ in controller.portal.definitions))
+                    fixture.stdin.write(b"dduu")
+                    while controller.shortcut_edge.call_count < 2:
+                        await asyncio.sleep(.01)
+                    fixture.stdin.write(b"r")
+                    while controller.portal is not None:
+                        await asyncio.sleep(.01)
+                    self.assertEqual([c.args for c in controller.shortcut_edge.call_args_list], [(True,), (False,)])
+                    self.assertFalse(history.compositor_keys())
+                    self.assertFalse(history.shortcut_enabled(portal=True))
+            finally:
+                await controller.close()
+                fixture.stdin.close()
+                await fixture.wait()
+
+    async def test_screenshot_grant_and_independent_raw_mode(self):
+        with TemporaryDirectory() as folder:
+            history = PortableDictationHistory(folder)
+            history.initialize()
+            actions = {"menu": Mock(), "direct": Mock()}
+            state = SimpleNamespace(draining=False, screenshot_actions=actions)
+            self.desktop.screenshot_label = "Ctrl+Shift+1"
+            dictation = WaylandDictation(state, None, history)
+            await dictation.change_mode("hold", raw=True)
+            await dictation.close()
+            dictation = WaylandDictation(state, None, history)
+            self.addAsyncCleanup(dictation.close)
+            self.assertEqual(dictation.binding_mode(True), "hold")
+            self.assertEqual(dictation.binding_mode(False), "tap")
+            dictation.enable()
+            await dictation.approval
+            self.assertTrue({"screenshot-menu", "screenshot-direct"}.issubset(dict(self.desktop.bound)))
+            for key in ("screenshot-direct", "screenshot-menu", "screenshot-menu"):
+                self.desktop.notify("Activated", shortcut=key)
+            self.desktop.notify("Deactivated", shortcut="screenshot-menu")
+            async with asyncio.timeout(2):
+                while not actions["menu"].tap.called or dictation.portal.held:
+                    await asyncio.sleep(.01)
+            actions["menu"].tap.assert_called_once_with()
+            actions["direct"].tap.assert_not_called()
 
     async def test_new_take_invalidates_earlier_portal_paste_destination(self):
         from wayland_paste import PASTE_FALLBACK
@@ -631,6 +696,8 @@ class WaylandShortcutTests(unittest.IsolatedAsyncioTestCase):
             await wait_until(lambda: dictation.phase == "idle" and not dictation.action_pending())
             self.assertEqual(transcribe.await_args.kwargs["vocabulary"], ())
             self.assertEqual(keyboard.paste.await_args.args[0], "original speech")
+            # Delivery and stop-print can finish before the background SQLite write.
+            await dictation.drain_history()
             self.assertEqual(history.page()["entries"][0]["kind"], "raw")
 
             keyboard.active = False
@@ -642,6 +709,7 @@ class WaylandShortcutTests(unittest.IsolatedAsyncioTestCase):
                              {"status": "transcript", "text": "Printed words as heard."})
             keyboard.paste.assert_awaited_once()
             self.assertEqual(dictation.snapshot()["text"], "original speech")
+            await dictation.drain_history()
             self.assertEqual(history.page()["entries"][0]["kind"], "printed")
             keyboard.active = True
             transcribe.return_value = {"text": "original speech", "inferenceMs": 10}
@@ -655,6 +723,7 @@ class WaylandShortcutTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await dictation.run_command("stop"), "transcribing")
             await wait_until(lambda: dictation.phase == "idle" and not dictation.action_pending())
             self.assertEqual(keyboard.paste.await_args.args[0], "original speech")
+            await dictation.drain_history()
             self.assertEqual([entry["kind"] for entry in history.page()["entries"]], ["raw", "printed", "raw"])
 
             submitted = asyncio.Event()

@@ -1,7 +1,9 @@
 """Capture Linux audio through the local Pulse server."""
 import asyncio
 from contextlib import suppress
+import hashlib
 import json
+import re
 import os
 from pathlib import Path
 
@@ -70,6 +72,76 @@ async def microphone_inputs():
              "default": source["name"] == default} for source in sources]
 
 
+DIRECT_PREFIX = "jaro-airpods:"
+AAP_UUID = "74ec2172-0bad-4d01-8f77-997b2be0722a"
+BEATS_PRODUCTS = {0x2003, 0x2005, 0x2006, 0x2009, 0x200B, 0x200C, 0x200D, 0x2010, 0x2011,
+                  0x2012, 0x2016, 0x2017, 0x201D, 0x2025, 0x2026, 0x202F, 0x2038}
+
+
+def airpods_targets(objects):
+    """Accept only paired and currently connected BlueZ devices advertising AAP."""
+    devices = {}
+    for interfaces in objects.values():
+        props = {key: variant.value for key, variant in interfaces.get("org.bluez.Device1", {}).items()}
+        if not props.get("Paired") or not props.get("Connected") or not props.get("ServicesResolved", True):
+            continue
+        if AAP_UUID not in (u.lower() for u in props.get("UUIDs", [])):
+            continue
+        product = re.match(r"bluetooth:v004cp([0-9a-f]{4})", props.get("Modalias", ""), re.I)
+        if product and int(product[1], 16) in BEATS_PRODUCTS:
+            continue
+        address = props.get("Address", "").upper()
+        if not re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", address):
+            continue
+        # Keep the hardware address out of workspace settings, logs and process arguments.
+        device = DIRECT_PREFIX + hashlib.sha256(address.encode("ascii")).hexdigest()
+        devices[device] = (address, (props.get("Alias") or "AirPods")[:100])
+    return devices
+
+
+def airpods_helper():
+    path = Path(os.environ.get("JARO_AIRPODS", ""))
+    return path if path.is_absolute() and path.is_file() else None
+
+
+async def connected_airpods():
+    if not airpods_helper():
+        return {}
+    from dbus_fast import BusType, Message, MessageType
+    from dbus_fast.aio import MessageBus
+    from dbus_fast.errors import DBusError
+
+    bus = None
+    try:
+        async with asyncio.timeout(.65):
+            bus = MessageBus(bus_type=BusType.SYSTEM)
+            await bus.connect()
+            response = await bus.call(Message(destination="org.bluez", path="/",
+                                              interface="org.freedesktop.DBus.ObjectManager", member="GetManagedObjects"))
+            if response.message_type == MessageType.METHOD_RETURN and response.signature == "a{oa{sa{sv}}}":
+                return airpods_targets(response.body[0])
+    except (DBusError, OSError, EOFError, ValueError, AttributeError, TypeError, IndexError):
+        pass
+    finally:
+        if bus:
+            bus.disconnect()
+    return {}
+
+
+async def dictation_inputs():
+    try:
+        regular = await microphone_inputs()
+    except CaptureError:
+        direct = await connected_airpods()
+        if not direct:
+            raise
+        regular = []
+    else:
+        direct = await connected_airpods()
+    return regular + [{"id": device, "label": f"{alias} (AirPods Direct)", "default": False}
+                      for device, (_, alias) in direct.items()]
+
+
 async def uncorked_audio_streams(kind):
     streams = json.loads(await pulse_info("--format=json", "list", kind))
     if not isinstance(streams, list):
@@ -114,19 +186,31 @@ async def playback_users():
     return set(await audio_stream_processes("sink-inputs"))
 
 
-async def default_microphone():
+async def microphone_device(selected):
+    if selected:
+        for source in await microphone_sources():
+            if source["name"] == selected:
+                return source
+        raise CaptureError("The selected microphone is unavailable.")
     source = await default_device("source")
     if not microphone_source(source):
         raise CaptureError("Select a microphone in your system sound settings, then try again.")
-    return source["name"]
+    return source
+
+
+async def default_microphone():
+    return await resolve_microphone("")
 
 
 async def resolve_microphone(selected):
-    if not selected:
-        return await default_microphone()
-    if not any(source["name"] == selected for source in await microphone_sources()):
-        raise CaptureError("The selected microphone is unavailable.")
-    return selected
+    return (await microphone_device(selected))["name"]
+
+
+def is_bluetooth(source):
+    properties = source.get("properties") or {}
+    return (source["name"].startswith(("bluez_input.", "bluez_source."))
+            or properties.get("device.bus") == "bluetooth"
+            or properties.get("device.api") in ("bluez", "bluez5"))
 
 
 async def active_playback_sinks():
@@ -174,8 +258,28 @@ def pulse_capture_options(source, dictation):
 
 class LinuxRecording(PortableRecording):
     async def spawn(self):
-        if self.watch_microphone:
-            self.capture_source = await resolve_microphone(self.microphone)
+        if self.dictation and self.mode == "mic" and self.microphone.startswith(DIRECT_PREFIX):
+            helper = airpods_helper()
+            device = (await connected_airpods()).get(self.microphone)
+            if not helper or not device:
+                raise CaptureError("The selected AirPods are unavailable.")
+            self.bluetooth_microphone = True
+            process = await asyncio.create_subprocess_exec(
+                helper, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+            try:
+                process.stdin.write(device[0].encode("ascii"))
+                await process.stdin.drain()
+                process.stdin.close()
+                return process
+            except BaseException:
+                with suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
+                raise
+        if self.watch_microphone or (self.dictation and self.mode == "mic"):
+            source = await microphone_device(self.microphone)
+            self.capture_source = source["name"]
+            self.bluetooth_microphone = is_bluetooth(source)
             options = pulse_capture_options(self.capture_source, self.dictation)
         else:
             options = await capture_args(self.mode, self.microphone, dictation=self.dictation)

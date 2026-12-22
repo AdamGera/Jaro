@@ -38,17 +38,24 @@ class LinuxDictation(PortableDictation):
     def snapshot(self):
         return {**super().snapshot(), "shortcutMode": self.shortcut_mode}
 
-    async def change_mode(self, mode):
+    def binding_mode(self, raw):
+        return self.raw_mode if raw and self.raw_mode != "same" else self.shortcut_mode
+
+    async def change_mode(self, mode, *, raw=False):
         if self.busy or self.action_pending() or self.pressed_at is not None or self.tap_timer is not None:
             raise CaptureError("Finish the current dictation before changing the shortcut mode.")
         self.changing_shortcut = True
         try:
-            await run_in_threadpool(self.history.configure, linux_shortcut_mode=mode)
+            setting = "raw_shortcut_mode" if raw else "linux_shortcut_mode"
+            await run_in_threadpool(self.history.configure, **{setting: mode})
         except HISTORY_ERRORS as failure:
             raise CaptureError("Could not save the Linux dictation shortcut mode.") from failure
         finally:
             self.changing_shortcut = False
-        self.shortcut_mode = mode
+        if raw:
+            self.raw_mode = mode
+        else:
+            self.shortcut_mode = mode
         self.last_tap.clear()
 
     def action_pending(self):
@@ -103,7 +110,7 @@ class LinuxDictation(PortableDictation):
         return self.schedule(released_at=released_at, raw=raw)
 
     def start_sound(self, **_options):
-        if self.shortcut_mode == "holdDouble" and self.shortcut_take == "held":
+        if self.binding_mode(self.pressed_raw) == "holdDouble" and self.shortcut_take == "held":
             if self.pressed_at is not None:
                 super().start_sound(delay=max(0, self.pressed_at + TAP_LIMIT - monotonic()),
                                     while_valid=lambda: self.pressed_at is not None or self.shortcut_take == "locked")
@@ -117,7 +124,7 @@ class LinuxDictation(PortableDictation):
             return
         if self.pressed_at is not None and self.pressed_raw != raw:
             return
-        if self.shortcut_mode == "tap":
+        if self.binding_mode(raw) == "tap":
             if pressed:
                 starting = self.capture is None
                 if (starting or self.shortcut_owner is not None or not raw) and self.toggle_from_shortcut(
@@ -147,7 +154,7 @@ class LinuxDictation(PortableDictation):
         previous = self.last_tap.pop(raw, None)
         second_tap = previous is not None and now - previous <= DOUBLE_TAP_WINDOW
         self.pressed_at, self.pressed_raw = now, raw
-        if self.shortcut_mode == "doubleTap" and not second_tap:
+        if self.binding_mode(raw) == "doubleTap" and not second_tap:
             return
         self.shortcut_take = "locked" if second_tap else "held"
         if self.toggle_from_shortcut(released_at=now, raw=raw):
@@ -158,11 +165,11 @@ class LinuxDictation(PortableDictation):
         if pressed_at is None or self.shortcut_take == "locked":
             return
         brief = now - pressed_at < TAP_LIMIT
-        if self.shortcut_mode == "doubleTap":
+        if self.binding_mode(raw) == "doubleTap":
             if brief:
                 self.last_tap[raw] = now
         elif self.shortcut_take == "held":
-            if self.shortcut_mode == "holdDouble" and brief:
+            if self.binding_mode(raw) == "holdDouble" and brief:
                 # Reuse the microphone opening if the second tap arrives in time.
                 self.tap_timer = asyncio.get_running_loop().call_later(DOUBLE_TAP_WINDOW, self.expire_tap)
             else:

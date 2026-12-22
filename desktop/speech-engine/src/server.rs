@@ -11,13 +11,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{delete, get, post};
-use axum::Router;
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -140,6 +140,8 @@ struct TranscribeQuery {
     screen_speech: bool,
     #[serde(default)]
     include_ln_post: bool,
+    #[serde(default)]
+    only_my_languages: bool,
     vocabulary: Option<String>,
 }
 
@@ -204,7 +206,10 @@ pub async fn serve(
         loop {
             interval.tick().await;
             let expired: Vec<(u64, CancelToken)> = {
-                let mut streams = reaper_state.streams.lock().unwrap_or_else(|e| e.into_inner());
+                let mut streams = reaper_state
+                    .streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 let mut dead = Vec::new();
                 streams.retain(|&id, stream| {
                     if !stream.finished && stream.last_activity.elapsed() > STREAM_LEASE {
@@ -227,6 +232,10 @@ pub async fn serve(
         .route("/health", get(health))
         .route("/capabilities", get(capabilities))
         .route("/v1/prewarm", post(prewarm))
+        .route(
+            "/v1/processing",
+            post(process_text).layer(DefaultBodyLimit::max(320 * 1024)),
+        )
         .route("/v1/config", post(update_config))
         .route(
             "/v1/transcribe",
@@ -314,6 +323,19 @@ fn check_stream_owner(headers: &HeaderMap, stream: &ActiveStream) -> Result<(), 
     }
 }
 
+async fn process_text(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<crate::processing::Request>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    check_auth(&headers, state.token.as_deref())?;
+    let text = tokio::task::spawn_blocking(move || request.apply())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    Ok(Json(serde_json::json!({"processed": text})))
+}
+
 async fn health(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -357,7 +379,9 @@ async fn diarize_load(
             )
         })?;
     match result {
-        Ok(device) => Ok(Json(serde_json::json!({ "loaded": true, "device": device }))),
+        Ok(device) => Ok(Json(
+            serde_json::json!({ "loaded": true, "device": device }),
+        )),
         Err(err) => Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": format!("{err:#}") })),
@@ -373,16 +397,15 @@ async fn diarize_create_session(
     check_auth(&headers, state.token.as_deref())
         .map_err(|s| (s, Json(serde_json::json!({ "error": "unauthorized" }))))?;
     let diarizer = state.diarizer.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        diarizer.create_session(body.model_path, body.live)
-    })
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-    })?;
+    let result =
+        tokio::task::spawn_blocking(move || diarizer.create_session(body.model_path, body.live))
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+            })?;
     match result {
         Ok((id, device)) => Ok((
             StatusCode::CREATED,
@@ -487,7 +510,11 @@ async fn update_config(
         .map_err(|s| (s, Json(serde_json::json!({ "error": "unauthorized" }))))?;
     let engine = state.engine.clone();
     let result = tokio::task::spawn_blocking(move || {
-        engine.update_config(body.faster_live_text, body.idle_unload_secs, body.model_path)
+        engine.update_config(
+            body.faster_live_text,
+            body.idle_unload_secs,
+            body.model_path,
+        )
     })
     .await
     .map_err(|e| {
@@ -521,7 +548,7 @@ async fn transcribe_offline(
         )
     })?;
 
-    let vocabulary: Vec<String> = query
+    let mut vocabulary: Vec<String> = query
         .vocabulary
         .as_deref()
         .map(|raw| {
@@ -532,6 +559,28 @@ async fn transcribe_offline(
                 .collect()
         })
         .unwrap_or_default();
+
+    // Never put screen-derived text in URLs. Keep personal vocabulary first.
+    if let Some(value) = headers
+        .get("x-jaro-screen-terms")
+        .filter(|h| h.len() <= 6144)
+        && let Ok(words) = serde_json::from_slice::<Vec<String>>(value.as_bytes())
+    {
+        for term in words.into_iter().take(16) {
+            if vocabulary.len() >= 32 {
+                break;
+            }
+            if !term.is_empty()
+                && term.len() <= 48
+                && term.chars().all(char::is_alphabetic)
+                && !vocabulary
+                    .iter()
+                    .any(|item| item.eq_ignore_ascii_case(&term))
+            {
+                vocabulary.push(term);
+            }
+        }
+    }
 
     let mut languages: Vec<String> = query
         .languages
@@ -545,7 +594,11 @@ async fn transcribe_offline(
         })
         .unwrap_or_default();
     if languages.is_empty()
-        && let Some(lang) = query.language.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(lang) = query
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         languages.push(lang.to_string());
     }
@@ -561,7 +614,10 @@ async fn transcribe_offline(
             prompt,
             vocabulary,
             screen_speech,
-            include_ln_post,
+            crate::session::OfflineOptions {
+                include_ln_post,
+                only_my_languages: query.only_my_languages,
+            },
         )
     })
     .await
@@ -585,8 +641,9 @@ async fn transcribe_offline(
                 "lnPostDim": res.ln_post_dim,
             });
             let meta_bytes = serde_json::to_vec(&meta).unwrap_or_default();
-            let mut payload =
-                Vec::with_capacity(4 + meta_bytes.len() + res.ln_post.len() * std::mem::size_of::<f32>());
+            let mut payload = Vec::with_capacity(
+                4 + meta_bytes.len() + res.ln_post.len() * std::mem::size_of::<f32>(),
+            );
             payload.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
             payload.extend_from_slice(&meta_bytes);
             for value in &res.ln_post {
@@ -636,7 +693,11 @@ async fn create_stream(
     let caps = state.engine.capabilities();
     let mut languages = body.languages;
     if languages.is_empty()
-        && let Some(lang) = body.language.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(lang) = body
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         languages.push(lang.to_string());
     }

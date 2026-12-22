@@ -1,4 +1,5 @@
 #import "jard_interface_language.h"
+#import <AppKit/AppKit.h>
 
 NSString *const JardInterfaceLanguagePreferenceKey = @"JardInterfaceLanguage";
 
@@ -52,7 +53,13 @@ NSDictionary *JardInterfaceLanguageStatus(void) {
     NSDictionary *data = catalog();
     NSDictionary *choices = data[@"choices"];
     NSString *selected = selectedLanguage(), *resolved = resolvedLanguage(selected, choices);
-    return @{@"selected": selected, @"resolved": resolved, @"choices": choices, @"messages": data[@"messages"][resolved] ?: @{}};
+    // The user can override the hour cycle independently of the display language.
+    NSString *pattern = [NSDateFormatter dateFormatFromTemplate:@"j" options:0 locale:NSLocale.currentLocale];
+    BOOL twelve = [pattern rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"hK"]].location != NSNotFound;
+    CGFloat body = [NSFont preferredFontForTextStyle:NSFontTextStyleBody options:@{}].pointSize;
+    return @{@"selected": selected, @"resolved": resolved, @"choices": choices,
+             @"textScale": @(lround(100 * body / NSFont.systemFontSize)),
+             @"clock": twelve ? @"12" : @"24", @"messages": data[@"messages"][resolved] ?: @{}};
 }
 
 BOOL JardSetInterfaceLanguage(id choice) {

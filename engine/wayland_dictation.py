@@ -1,8 +1,9 @@
-"""Portal-approved Wayland global shortcuts for local dictation."""
+"""Wayland shortcuts through the desktop portal or an opt-in compositor connection."""
 import asyncio
 from contextlib import suppress
 import logging
 import os
+from pathlib import Path
 from time import monotonic
 
 from dbus_fast import Variant
@@ -29,6 +30,7 @@ RAW = "raw-dictation"
 PASTE_LAST = "paste-last"
 CANCEL = "cancel-dictation"
 ANNOTATE = "annotate"
+SCREENSHOTS = {"screenshot-menu": "menu", "screenshot-direct": "direct"}
 SHORTCUT_DEFINITIONS = (
     (SHORTCUT, "Start or finish Jaro dictation", "CTRL+ALT+SHIFT+d"),
     (PASTE_LAST, "Paste last dictation", "CTRL+ALT+v"),
@@ -44,7 +46,7 @@ def supported():
 def shortcut_labels(shortcuts):
     labels = {}
     for key, props in shortcuts:
-        if key not in (SHORTCUT, RAW, PASTE_LAST, CANCEL, ANNOTATE):
+        if key not in (SHORTCUT, RAW, PASTE_LAST, CANCEL, ANNOTATE, *SCREENSHOTS):
             continue
         description = props.get("trigger_description")
         if description and description.signature == "s" and description.value.strip():
@@ -58,7 +60,7 @@ def assigned_shortcuts(result):
 
 
 class GlobalShortcuts(DesktopPortal):
-    def __init__(self, edge, change, closed, *, annotation=False, raw=False, history=None):
+    def __init__(self, edge, change, closed, *, annotation=False, raw=False, screenshots=False, history=None):
         super().__init__(closed)
         self.edge = edge
         self.change = change
@@ -68,6 +70,9 @@ class GlobalShortcuts(DesktopPortal):
         self.assigned = {}
         self.history = history
         self.definitions = SHORTCUT_DEFINITIONS
+        if screenshots:
+            self.definitions += (("screenshot-menu", "Open screenshot menu", "CTRL+SHIFT+1"),
+                                 ("screenshot-direct", "Choose screenshot area", "CTRL+SHIFT+2"))
         if annotation:
             self.definitions += ((ANNOTATE, "Record, save, or draw on the screen with Jaro", "CTRL+ALT+SHIFT+s"),)
         if raw:
@@ -122,7 +127,7 @@ class GlobalShortcuts(DesktopPortal):
             kde_approval = await self.prepare_kde_approval()
         await self.create_session(SHORTCUTS)
         definitions = self.definitions
-        primary_keys = self.requested & {SHORTCUT, RAW, ANNOTATE}
+        primary_keys = self.requested & {SHORTCUT, RAW, ANNOTATE, *SCREENSHOTS}
         previous = set()
         if restoring:
             listed = assigned_shortcuts(await self.request(SHORTCUTS, "ListShortcuts", "oa{sv}", [self.session]))
@@ -194,12 +199,98 @@ class GlobalShortcuts(DesktopPortal):
                     self.edge(key, False)
 
 
+class CompositorShortcuts:
+    """A connection-scoped xx-hotkey-v1 grant. No raw keyboard access."""
+    version = 0
+
+    def __init__(self, definitions, edge, history):
+        self.definitions = definitions
+        self.edge, self.history = edge, history
+        self.held = set()
+        self.assigned = {}
+        self.process = None
+
+    @staticmethod
+    def helper():
+        path = Path(os.environ.get("JARO_COMPOSITOR_KEYS", ""))
+        return path if path.is_absolute() and path.is_file() else None
+
+    async def event(self):
+        line = await self.process.stdout.readline()
+        if not line:
+            raise EOFError
+        action, index = line.decode("ascii").strip().split()
+        if not index.isdecimal() or int(index) >= len(self.definitions):
+            raise ValueError("Unknown hotkey")
+        return action, self.definitions[int(index)]
+
+    async def bind(self, *, restoring, add_raw=False, active_assignments=None):
+        path = self.helper()
+        if not path:
+            raise CaptureError("Compositor shortcuts are unavailable. Use Enable shortcut to try the desktop portal.")
+        if restoring:
+            keys = active_assignments if active_assignments is not None else await asyncio.to_thread(self.history.compositor_keys)
+            self.definitions = [d for d in self.definitions if d[0] in keys or (add_raw and d[0] == RAW)]
+        if not self.definitions:
+            raise CaptureError("Enable the shortcuts again to grant access.")
+        args = [value for _, description, trigger in self.definitions for value in (trigger, description)]
+        self.process = await asyncio.create_subprocess_exec(path, *args, stdin=asyncio.subprocess.PIPE,
+                                                            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        pending = {key for key, _, _ in self.definitions}
+        try:
+            async with asyncio.timeout(5):
+                while pending:
+                    event, (key, _, trigger) = await self.event()
+                    if event == "revoked":
+                        await asyncio.to_thread(self.history.save_compositor_keys, set())
+                        raise CaptureError("A compositor shortcut was revoked. Enable it again to reconnect.")
+                    if event not in ("bound", "denied") or key not in pending:
+                        continue
+                    pending.remove(key)
+                    if event == "bound":
+                        self.assigned[key] = "+".join(part.title() for part in trigger.split("+"))
+        except EOFError as failure:
+            raise CaptureError("This compositor did not offer xx-hotkey-v1. Try Enable shortcut instead.") from failure
+        if SHORTCUT not in self.assigned:
+            if restoring:
+                await asyncio.to_thread(self.history.save_compositor_keys, set())
+            raise CaptureError("The compositor declined the dictation shortcut. Check for a conflict.")
+        return self.assigned
+
+    async def monitor(self):
+        while True:
+            event, (key, _, _) = await self.event()
+            if key not in self.assigned:
+                continue
+            if event == "revoked":
+                # Never re-commit a revoked key on restart. Cancel held input without dispatching a release.
+                await asyncio.to_thread(self.history.save_compositor_keys, set())
+                return
+            if event == "down" and key not in self.held:
+                self.held.add(key)
+                self.edge(key, True)
+            elif event == "up" and key in self.held:
+                self.held.discard(key)
+                self.edge(key, False)
+
+    async def close(self):
+        if self.process is None:
+            return
+        self.process.stdin.close()
+        if self.process.returncode is None:
+            with suppress(ProcessLookupError):
+                self.process.terminate()
+        await self.process.wait()
+
+
 class WaylandDictation(LinuxDictation):
     platform = "wayland"
 
     def __init__(self, state, transcribe, history):
         super().__init__(state, transcribe, history)
         self.portal = None
+        self.compositor = False
+        self.compositor_available = CompositorShortcuts.helper() is not None
         self.approval = None
         self.monitor = None
         self.portal_lost = None
@@ -221,6 +312,7 @@ class WaylandDictation(LinuxDictation):
         self.raw_shortcut_requested = False
         try:
             self.raw_shortcut_requested = history.portal_raw_shortcut()
+            self.compositor = bool(history.compositor_keys())
         except HISTORY_ERRORS:
             logger.warning("Could not read the Wayland raw dictation shortcut preference.", exc_info=True)
         self.cancel_shortcut = ""
@@ -249,13 +341,14 @@ class WaylandDictation(LinuxDictation):
                 "savedVirtualPaste": self.saved_virtual_paste,
                 "commandPrefix": self.command_prefix,
                 "commandMode": self.command_mode, "recoveryShortcut": self.recovery_shortcut,
+                "compositorAvailable": self.compositor_available,
                 "portalRawShortcut": self.raw_shortcut, "portalRawRequested": self.raw_shortcut_requested,
                 "cancelShortcut": self.cancel_shortcut, "annotationShortcut": self.annotation_shortcut,
                 "gnomeShortcutAvailable": self.gnome is not None, "gnomeShortcuts": self.gnome_enabled,
                 "gnomeAnnotation": self.gnome_annotation,
                 "gnomeShortcutsNeedUpdate": self.gnome_shortcuts_need_update}
 
-    def enable(self, *, restoring=False):
+    def enable(self, *, restoring=False, compositor=False):
         if self.command_mode or self.portal is not None or self.authorizing:
             return
         if self.gnome_enabled:
@@ -263,6 +356,8 @@ class WaylandDictation(LinuxDictation):
             return
         self.authorizing = True
         self.feedback = ""
+        if not restoring:
+            self.compositor = compositor
         self.approval = asyncio.create_task(self.ask_shortcut(restoring=restoring))
 
     async def ask_shortcut(self, *, restoring=False, active_assignments=None):
@@ -270,7 +365,7 @@ class WaylandDictation(LinuxDictation):
                                      active_assignments=active_assignments):
             return
         # A cancelled change should recover the saved shortcuts without another assignment prompt.
-        if active_assignments is not None:
+        if active_assignments is not None and not self.compositor:
             feedback = self.feedback
             if await self.bind_shortcuts(restoring=True, active_assignments=active_assignments):
                 self.feedback = feedback
@@ -279,10 +374,17 @@ class WaylandDictation(LinuxDictation):
         self.authorizing = True
         portal = GlobalShortcuts(self.on_shortcut, self.shortcut_changed, self.disconnected,
                                  annotation=bool(getattr(self.state, "portable_annotation_shortcut", None)),
+                                 screenshots=bool(getattr(self.state, "screenshot_actions", None)),
                                  raw=self.raw_shortcut_requested, history=self.history)
+        if self.compositor:
+            portal = CompositorShortcuts(portal.definitions, self.on_shortcut, self.history)
         self.portal = portal
         try:
-            self.shortcut_changed(await portal.bind(restoring=restoring, add_raw=add_raw, active_assignments=active_assignments))
+            assigned = await portal.bind(restoring=restoring, add_raw=add_raw, active_assignments=active_assignments)
+            if self.compositor:
+                await asyncio.to_thread(self.history.save_compositor_keys, set(assigned))
+                self.shortcut_requested = True
+            self.shortcut_changed(assigned)
             self.configurable = portal.version >= 2
             self.monitor = asyncio.create_task(self.wait_for_disconnect(portal))
             if self.enabled and not self.keyboard_allowed:
@@ -296,7 +398,7 @@ class WaylandDictation(LinuxDictation):
             self.feedback = str(failure)
         except TimeoutError:
             self.feedback = "The desktop shortcut request timed out."
-        except (DBusError, OSError, ValueError, EOFError):
+        except (DBusError, *HISTORY_ERRORS, EOFError):
             logger.info("Could not bind the Wayland dictation shortcut.", exc_info=True)
             self.feedback = "Could not connect to the desktop shortcut service. Use Start dictation in Jaro."
         finally:
@@ -330,8 +432,12 @@ class WaylandDictation(LinuxDictation):
 
     async def wait_for_disconnect(self, portal):
         try:
-            await portal.bus.wait_for_disconnect()
-        except (OSError, EOFError):
+            if isinstance(portal, CompositorShortcuts):
+                await portal.monitor()
+                self.shortcut_requested = False
+            else:
+                await portal.bus.wait_for_disconnect()
+        except (*HISTORY_ERRORS, EOFError):
             pass
         self.disconnected()
 
@@ -378,6 +484,11 @@ class WaylandDictation(LinuxDictation):
             self.feedback = ""
 
     def on_shortcut(self, key, pressed):
+        if key in SCREENSHOTS:
+            if pressed and not self.authorizing and self.portal and key in self.portal.assigned:
+                if action := getattr(self.state, "screenshot_actions", {}).get(SCREENSHOTS[key]):
+                    action.tap()
+            return
         if key == ANNOTATE:
             if self.annotation_shortcut and not self.authorizing:
                 self.state.portable_annotation_shortcut.edge(pressed)

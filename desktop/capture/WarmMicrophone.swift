@@ -115,6 +115,8 @@ private final class WarmMicrophone {
     private var recent: [MicrophonePacket] = []
     private var standbyStartedAt = 0.0
     private var take: Recorder?
+    private var backup: MicrophoneStream?
+    private var gate = JaroBackupMic()
     private var previousRoute: DictationInputRoute?
     private var savedRetry = WarmMicrophoneRetry()
     private var retry = WarmMicrophoneRetry()
@@ -515,7 +517,7 @@ private final class WarmMicrophone {
         locked {
             guard streamGeneration == generation else { return }
             delivery?.failed = true
-            take?.microphoneFailed(message)
+            if !gate.active { take?.microphoneFailed(message) }
         }
     }
 
@@ -524,7 +526,7 @@ private final class WarmMicrophone {
             guard generation == streamGeneration else { return }
             let now = hostSeconds()
             if delivery?.receive(at: now) == false {
-                take?.microphoneFailed("The microphone stopped delivering audio.", stalled: true)
+                if !gate.active { take?.microphoneFailed("The microphone stopped delivering audio.", stalled: true) }
                 return
             }
             if now < meterUntil && !samples.isEmpty {
@@ -538,7 +540,9 @@ private final class WarmMicrophone {
             // Also bound memory if the device's clock is interrupted.
             let overflow = recent.count - 256
             if overflow > 0 { recent.removeFirst(overflow) }
-            take?.enqueue(samples, at: time, from: .mic)
+            if backup == nil || jaro_select_mic(&gate, false, time, samples, samples.count) {
+                take?.enqueue(samples, at: time, from: .mic)
+            }
             annotationNarration?.enqueue(samples, at: time)
             sharedMeeting?.enqueue(samples, at: time, from: .mic, microphoneGeneration: generation)
         }
@@ -628,6 +632,11 @@ private final class WarmMicrophone {
               "sharedMeeting": meeting.uuidString.lowercased()])
     }
 
+    func controlMeeting(_ command: String) {
+        let recorder = locked { sharedMeeting }
+        recorder?.meetingControl(command)
+    }
+
     func copyMeeting(_ request: UUID) {
         let recorder = locked { sharedMeeting }
         recorder?.markMeetingCopy(request)
@@ -673,11 +682,48 @@ private final class WarmMicrophone {
         if (connected ?? device).isInternalMicrophone && MicrophoneLid.closed {
             locked { take?.microphoneFailed(MicrophoneLid.unavailableMessage) }
         } else if connected == nil {
-            locked { take?.microphoneFailed("The microphone disconnected during dictation.") }
+            locked { if !gate.active { take?.microphoneFailed("The microphone disconnected during dictation.") } }
         }
     }
 
-    func begin(path: String, preRoll: Bool, queuedAt: Double?, stop: AsyncStream<String>.Continuation) throws {
+    // Opening a second HAL unit can block. Keep this off the command loop
+    // and bind every callback to the requesting take, even on a fast cancel.
+    private func openBackup(for recorder: Recorder) {
+        #if !JARD_CAPTURE_FIXTURE
+        opener.async { [weak self, weak recorder] in
+            guard let self, let recorder, self.locked({ self.take === recorder }),
+                  !MicrophoneLid.closed, let input = InputDevice.available().first(where: { $0.isInternalMicrophone })
+                  else { return }
+            let converter = MonoConverter()
+            guard let stream = try? MicrophoneStream(input, receive: { [weak self, weak recorder] buffer, timestamp in
+                guard let self, let recorder else { return }
+                try? converter.append(buffer, at: timestamp) { samples, time in
+                    self.locked {
+                        guard self.take === recorder, self.backup != nil else { return }
+                        let active = self.gate.active
+                        if jaro_select_mic(&self.gate, true, time, samples, samples.count) {
+                            if !active { emit(["event": "sourceChanged", "microphone": input.name, "message": "Using the built-in backup microphone."]) }
+                            recorder.enqueue(samples, at: time, from: .mic)
+                        }
+                    }
+                }
+            }, interrupted: { [weak self, weak recorder] message in
+                guard let self, let recorder else { return }
+                self.locked {
+                    if self.take === recorder && self.gate.active { recorder.microphoneFailed(message) }
+                }
+            }) else { return }
+            let accepted = self.locked {
+                guard self.take === recorder else { return false }
+                self.backup = stream
+                return true
+            }
+            if accepted { stream.activate() } else { stream.close() }
+        }
+        #endif
+    }
+
+    func begin(path: String, backupRequested: Bool, preRoll: Bool, queuedAt: Double?, stop: AsyncStream<String>.Continuation) throws {
         try locked {
             guard take == nil else { throw CaptureError("A warm take is already recording.") }
             let recorder = Recorder(mode: .mic, path: path, stopReason: stop, externalMicrophone: true, detailedMeter: true)
@@ -705,6 +751,8 @@ private final class WarmMicrophone {
             for packet in fresh { recorder.enqueue(packet.samples, at: packet.time, from: .mic) }
             #endif
             take = recorder
+            gate = JaroBackupMic()
+            if backupRequested && !device.isInternalMicrophone { openBackup(for: recorder) }
         }
     }
 
@@ -712,6 +760,10 @@ private final class WarmMicrophone {
         let recorder = locked {
             let recorder = take
             take = nil
+            if let closing = backup {
+                backup = nil
+                retire(WarmInputStream(closing))
+            }
             standbyStartedAt = hostSeconds()
             return recorder
         }
@@ -773,6 +825,7 @@ private enum WarmEvent {
 
 private struct WarmStart: Decodable {
     let start: String
+    let backupMicrophone: Bool?
     let preRoll: Bool?
     let queuedAt: Double?
 }
@@ -871,7 +924,7 @@ func runWarmMicrophone(uid: String?, avoidBluetooth: Bool, onDemand: Bool) async
             let ready = try mic.prepare(retryNow: retryNow, firstDemand: !startedInput)
             guard ready, let start = pending else { return }
             let (reasons, continuation) = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingOldest(1))
-            try mic.begin(path: start.start, preRoll: startedInput && (start.preRoll ?? true), queuedAt: start.queuedAt, stop: continuation)
+            try mic.begin(path: start.start, backupRequested: start.backupMicrophone == true, preRoll: startedInput && (start.preRoll ?? true), queuedAt: start.queuedAt, stop: continuation)
             startedInput = true
             pending = nil
             stop = continuation
@@ -940,6 +993,9 @@ func runWarmMicrophone(uid: String?, avoidBluetooth: Bool, onDemand: Bool) async
                     }
                 } else if meeting?.id == request.meeting, let command = request.command {
                     if command == "stop" { meeting?.stop.yield("Stopped") }
+                    else if ["pause", "resume", "mute", "unmute", "exclude", "include"].contains(command) {
+                        mic.controlMeeting(command)
+                    }
                     else if command.hasPrefix("copy "), let id = UUID(uuidString: String(command.dropFirst(5))) {
                         mic.copyMeeting(id)
                     } else if command.hasPrefix("input "),

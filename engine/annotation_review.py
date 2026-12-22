@@ -1,5 +1,6 @@
 """Generate offline visual excerpts from a saved annotation movie."""
 import asyncio
+from bisect import bisect_right
 from contextlib import contextmanager
 import math
 from pathlib import Path
@@ -107,9 +108,9 @@ async def extract_frames(detail, library_root, args):
             start, end, count = frame_range(args.start, args.end, args.fps, duration)
             with output_folder(args.output, library_root, detail) as folder:
                 options = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
-                sampling = ("-t", f"{end - start:.6f}", "-vf", f"fps={args.fps}:start_time=0:round=up") if end > start else ()
+                sampling = ("-vf", f"fps={args.fps}:start_time=0:round=up")
                 process = await asyncio.create_subprocess_exec(
-                    codec_binary("ffmpeg"), "-hide_banner", "-v", "error", "-nostdin", "-ss", f"{start:.6f}",
+                    codec_binary("ffmpeg"), "-hide_banner", "-v", "error", "-nostdin", "-noaccurate_seek", "-ss", f"{start:.6f}",
                     "-threads", "2", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov", "-i", movie,
                     "-map", "0:v:0", "-an", "-sn", "-dn", *sampling, "-frames:v", str(count),
                     "-c:v", "ppm", "-threads", "1", "-f", "image2pipe", "pipe:1",
@@ -176,6 +177,52 @@ def mark_crop(document, mark):
     return left, top, width, height
 
 
+async def presentation_times(movie, samples):
+    """Map requested times to the last frame already on screen, including B-frames."""
+    windows = []
+    for time in samples:
+        if windows and windows[-1][1] >= time:
+            windows[-1][1] = time + 1
+        else:
+            windows.append([max(0., time - .5), time + 1])
+    intervals = ",".join(f"{start:.6f}%{end:.6f}" for start, end in windows)
+    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    probe = await asyncio.create_subprocess_exec(
+        codec_binary("ffprobe"), "-v", "error", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov",
+        "-select_streams", "v:0", "-read_intervals", intervals, "-show_entries", "packet=pts_time:format=start_time",
+        "-of", "compact=p=1:nk=1", movie, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, **options)
+    pts, origin = [], None
+    try:
+        async for line in probe.stdout:
+            fields = line.split(b"|")
+            if len(fields) < 2:
+                continue
+            try:
+                value = float(fields[1])
+            except ValueError:
+                continue
+            if not math.isfinite(value):
+                continue
+            if fields[0] == b"format":
+                origin = value
+            elif fields[0] == b"packet":
+                pts.append(value)
+                if len(pts) > 32768:
+                    return samples
+        if await probe.wait() or origin is None:
+            return samples
+    finally:
+        await stop_process(probe)
+    pts.sort()
+    result = []
+    for time in samples:
+        index = bisect_right(pts, time + origin + .000001)
+        actual = max(0., pts[index - 1] - origin) if index else time
+        if not result or actual != result[-1]:
+            result.append(actual)
+    return result
+
+
 async def zoom(detail, document, library_root, args):
     if not number(args.span, .2, MAX_TIMELINE_SECONDS):
         raise ValueError("Choose a span of at least 0.2 seconds within the annotation timeline.")
@@ -204,13 +251,24 @@ async def zoom(detail, document, library_root, args):
             start = max(0., min(duration - span, center - span / (2 if mark else 4)))
             end = start + span
             codec = codec_binary("ffmpeg")
+            samples = [start + span * (i + .25) / args.frames for i in range(args.frames)]
+            samples[min(range(args.frames), key=lambda i: abs(samples[i] - focus))] = focus
+            samples = await presentation_times(movie, samples)
             frames = []
-            for index in range(args.frames):
-                # Sample within each cell of the window and report decoded presentation times.
-                sample = start + span * (index + .25) / args.frames
-                frame = await read_preview_frame(movie, sample, codec, crop=crop)
-                if frame and (not frames or frame[0] > frames[-1][0]):
-                    frames.append(frame)
+            for offset in range(0, len(samples), 2):
+                pair = await asyncio.gather(*(read_preview_frame(movie, t, codec, crop=crop)
+                                              for t in samples[offset:offset + 2]))
+                for frame in pair:
+                    if frame and (not frames or frame[0] > frames[-1][0]):
+                        frames.append(frame)
+            # Seeking to the exclusive end of the stream may produce no frame.
+            if not frames or (len(frames) < args.frames and focus >= duration - .1 and frames[-1][0] < focus - .1):
+                for back in (.04, .12, .5, 1.):
+                    frame = await read_preview_frame(movie, max(0., focus - back), codec, crop=crop)
+                    if frame:
+                        if not frames or frame[0] > frames[-1][0]:
+                            frames.append(frame)
+                        break
             if not frames:
                 raise ValueError("No frames could be decoded around that moment.")
             with output_folder(args.output, library_root, detail) as folder:
@@ -218,9 +276,8 @@ async def zoom(detail, document, library_root, args):
                 write_sheet(sheet, frames, columns=4)
     except TimeoutError as error:
         raise ValueError("The contact sheet took too long. Try fewer frames.") from error
-    spoken = [text for first, last, text in timed_text(transcript["segments"]) if first < end and last >= start]
-    if not spoken:
-        spoken = [text for first, last, text in timed_text(transcript["words"]) if first < end and last >= start]
+    timings = list(timed_text(transcript["words"])) or timed_text(transcript["segments"])
+    spoken = [text.strip() for first, last, text in timings if first < end and last >= start]
     return {"id": detail["id"], "path": str(sheet), "from": round(start, 3), "to": round(end, 3),
             "frames": [frame[0] for frame in frames], "narration": " ".join(spoken),
             **({"stroke": mark["stroke"]} if mark else {})}

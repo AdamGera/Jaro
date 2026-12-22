@@ -28,7 +28,10 @@ static const struct {
 
 static UINT taskbar_created;
 static NOTIFYICONDATAW icon;
-static unsigned phase, update_state;
+static unsigned phase, update_state, models;
+enum { FIRST_MODEL = 30 };
+static const wchar_t *model_titles[] = {L"Rumble2 Flash", L"Cohere Transcribe 2 Nano", L"Cohere Transcribe 2"};
+static const char *model_commands[] = {"model-rumble", "model-cohere-nano", "model-cohere"};
 static BOOL can_copy;
 static DWORD workspace_pid;
 
@@ -66,6 +69,18 @@ static void menu(HWND window, POINT where) {
         AppendMenuW(popup, MF_STRING | (can_copy ? 0 : MF_GRAYED), COPY_COMMAND, L"Copy last meeting transcript");
         AppendMenuW(popup, MF_SEPARATOR, 0, NULL);
     }
+    if (models & 7) {
+        HMENU submenu = CreatePopupMenu();
+        if (submenu) {
+            for (unsigned i = 0; i < ARRAYSIZE(model_titles); ++i) {
+                if (!(models & (1u << i))) continue;
+                BOOL checked = (models & (8u << i)) != 0;
+                AppendMenuW(submenu, MF_STRING | (checked ? MF_CHECKED : 0) |
+                            (checked || (models & 64) ? MF_GRAYED : 0), FIRST_MODEL + i, model_titles[i]);
+            }
+            if (!AppendMenuW(popup, MF_POPUP, (UINT_PTR)submenu, L"Speech model")) DestroyMenu(submenu);
+        }
+    }
     unsigned offered_update = update_state;
     if (updates[offered_update].title)
         AppendMenuW(popup, MF_STRING | (updates[offered_update].command ? 0 : MF_GRAYED),
@@ -75,6 +90,11 @@ static void menu(HWND window, POINT where) {
     UINT selected = TrackPopupMenu(popup, TPM_RIGHTBUTTON | TPM_RETURNCMD, where.x, where.y, 0, window, NULL);
     PostMessageW(window, WM_NULL, 0, 0);
     DestroyMenu(popup);
+    if (selected >= FIRST_MODEL && selected < FIRST_MODEL + ARRAYSIZE(model_commands)) {
+        unsigned i = selected - FIRST_MODEL;
+        if ((models & (1u << i)) && !(models & (64u | (8u << i)))) send(model_commands[i]);
+        return;
+    }
     switch (selected) {
     case OPEN_COMMAND: open_workspace(); break;
     case RECORD_COMMAND: if (phase == IDLE) send("record"); break;
@@ -99,7 +119,8 @@ static LRESULT CALLBACK handle(HWND window, UINT message, WPARAM w, LPARAM l) {
     if (message == UPDATE_MENU) {
         phase = LOBYTE(LOWORD(w));
         update_state = HIBYTE(LOWORD(w));
-        can_copy = HIWORD(w) != 0;
+        can_copy = LOBYTE(HIWORD(w)) != 0;
+        models = HIBYTE(HIWORD(w));
         workspace_pid = (DWORD)l;
         return 0;
     }
@@ -134,10 +155,12 @@ static DWORD WINAPI read_state(void *window) {
     unsigned copy;
     unsigned long pid;
     while (fgets(line, sizeof(line), stdin)) {
-        int fields = sscanf(line, "%15s %u %lu %15s", status, &copy, &pid, update);
+        unsigned choices = 0;
+        int fields = sscanf(line, "%15s %u %lu %15s %u", status, &copy, &pid, update, &choices);
+        if (choices > 127) continue;
         if (fields < 3 || copy > 1) continue;
         unsigned state = 0;
-        if (fields == 4)
+        if (fields >= 4)
             for (unsigned i = 1; i < ARRAYSIZE(updates); ++i)
                 if (!strcmp(updates[i].state, update)) {
                     state = i;
@@ -145,7 +168,7 @@ static DWORD WINAPI read_state(void *window) {
                 }
         for (unsigned i = 0; i < ARRAYSIZE(states); ++i) {
             if (!strcmp(states[i], status)) {
-                PostMessageW(window, UPDATE_MENU, MAKEWPARAM(MAKEWORD(i, state), copy), (LPARAM)pid);
+                PostMessageW(window, UPDATE_MENU, MAKEWPARAM(MAKEWORD(i, state), MAKEWORD(copy, choices)), (LPARAM)pid);
                 break;
             }
         }

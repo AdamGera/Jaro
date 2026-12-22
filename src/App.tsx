@@ -1221,7 +1221,7 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
       } : portableDesktop || portableUpdates || portableLogin || hasPortableAudio || hasDesktopAnnotationSettings || hasPortableDictation || portableAgentSetup ? {
         general: <div className="dictation-preferences">
           {portableUpdates && <DesktopUpdateSettings controls={desktopUpdate} busy={updateBusy} />}
-          {portableLogin && <PortableApplicationSettings />}
+          {(portableDesktop || portableLogin) && <PortableApplicationSettings />}
           <SpeechBackendSettings />
           {modelSetup?.additional && <PortableModelSetup setup={modelSetup} onStarted={() => setModelStatusRequest(value => value + 1)} />}
           {portableAgentSetup && <AgentSetupSettings />}

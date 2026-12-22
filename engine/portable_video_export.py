@@ -46,7 +46,7 @@ async def trim_video(source, target, start_ms, end_ms):
     raise ValueError("Jaro could not export the selected video range.")
 
 
-async def save_annotation_video(library, dialog, key, span):
+async def save_annotation_video(library, dialog, key, span, *, edits=None):
     session = await asyncio.to_thread(library.get, key)
     annotation = session.get("annotation")
     if not annotation or annotation.get("missingVideo") or not session.get("audioUrl"):
@@ -56,6 +56,11 @@ async def save_annotation_video(library, dialog, key, span):
         raise ValueError("The annotation video is unavailable.")
     stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", Path(session["audioName"]).stem)[:120].strip(" .")
     name = (stem or "Screen recording") + ("-clip.mp4" if span else ".mp4")
+    camera = None
+    if edits and edits.corner and not edits.recordedCamera:
+        camera = await choose_file(dialog, "--choose-camera")
+        if camera is None:
+            return {"saved": False}
     destination = await choose_file(dialog, name)
     if destination is None:
         return {"saved": False}
@@ -64,7 +69,12 @@ async def save_annotation_video(library, dialog, key, span):
         raise ValueError("Choose an export destination outside the session library.")
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".jaro-export-") as folder:
         partial = Path(folder) / "video.mp4"
-        if span:
+        if span and edits:
+            from video_editor import render
+            if camera and resolved == camera.resolve():
+                raise ValueError("Choose a destination separate from the camera recording.")
+            await render(source, partial, *span, edits, camera)
+        elif span:
             await trim_video(source, partial, *span)
         else:
             await asyncio.to_thread(shutil.copyfile, source, partial)

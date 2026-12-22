@@ -8,16 +8,17 @@ import android.view.ViewGroup
 import android.widget.LinearLayout
 import android.widget.TextView
 import ai.jard.jaro.R
+import ai.jard.jaro.speech.LetterCase
 import ai.jard.jaro.useInter
 import kotlin.math.roundToInt
 
 /** Both callouts live inside the input window. No popup takes focus away from the editor. */
-internal class LetterFeedback(private val host: ViewGroup) {
+internal class LetterFeedback(private val host: ViewGroup, private val paints: KeyPaints) {
     private val context = host.context
     private fun dp(n: Int) = (context.resources.displayMetrics.density * n).roundToInt()
-    private fun face(id: Int, radius: Int, border: Boolean = false) = GradientDrawable().apply {
-        setColor(context.getColor(id)); cornerRadius = dp(radius).toFloat()
-        if (border) setStroke(dp(1), context.getColor(R.color.modifier))
+    private fun face(color: Int, radius: Int, border: Boolean = false) = GradientDrawable().apply {
+        setColor(color); cornerRadius = dp(radius).toFloat()
+        if (border) setStroke(dp(1), paints.popupRim)
     }
     private var panel: LinearLayout? = null
     // While a held key's list is open the keys behind it fade, as Gboard's do, so the list's edges never
@@ -54,12 +55,14 @@ internal class LetterFeedback(private val host: ViewGroup) {
     fun present(key: View, options: List<String>) = show(key, listOf(options), 0, options.size > 1)
     /** A held key's options in rows, the first row nearest the key, with [default] of it under the finger;
      * held with a single option, that option still types on lifting. */
-    fun hold(key: View, options: List<List<String>>, default: Int = 0) = show(key, options, default, true)
-    private fun show(key: View, options: List<List<String>>, default: Int, hold: Boolean) {
+    fun hold(key: View, options: List<List<String>>, default: Int = 0, ordered: Boolean = false) = show(key, options, default, true, ordered)
+    /** [ordered]: a one-row list keeps its order left to right wherever the key is (SwiftKey layout's period, whose
+     * flicks pick by direction), instead of reading away from the nearer edge. */
+    private fun show(key: View, options: List<List<String>>, default: Int, hold: Boolean, ordered: Boolean = false) {
         clear()
         if (host.width <= 0 || options.firstOrNull().isNullOrEmpty() || !inHost(key)) return
         val r = Rect(0, 0, key.width, key.height); host.offsetDescendantRectToMyCoords(key, r)
-        val reverse = hold && options.size == 1 && options[0].size > 1 && r.centerX() > host.width * .52
+        val reverse = !ordered && hold && options.size == 1 && options[0].size > 1 && r.centerX() > host.width * .52
         rows = if (reverse) listOf(options[0].reversed()) else options
         holding = hold; row = 0
         index = (if (reverse) rows[0].lastIndex - default else default).coerceIn(0, rows[0].lastIndex)
@@ -72,12 +75,12 @@ internal class LetterFeedback(private val host: ViewGroup) {
         bottom = y + h
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            background = face(R.color.sheet, 10, true); setPadding(pad, pad, pad, pad)
+            background = face(paints.popup, 10, true); setPadding(pad, pad, pad, pad)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
         for (line in rows.asReversed()) bar.addView(LinearLayout(context).apply {
             for (s in line) addView(TextView(context).apply {
-                text = s; gravity = Gravity.CENTER; setTextColor(context.getColor(R.color.ink))
+                text = s; gravity = Gravity.CENTER; setTextColor(paints.ink)
                 useInter(500); textSize = if (hold) 21f else 27f; includeFontPadding = false
             }, LinearLayout.LayoutParams(cell, -1))
         }, LinearLayout.LayoutParams(-1, rowHeight))
@@ -101,8 +104,8 @@ internal class LetterFeedback(private val host: ViewGroup) {
             for (i in line.indices) {
                 val label = cells.getChildAt(i) as TextView
                 val on = holding && r == row && i == index
-                label.background = if (on) face(R.color.ink, 7) else null
-                label.setTextColor(context.getColor(if (on) R.color.page else R.color.ink))
+                label.background = if (on) face(paints.choice, 7) else null
+                label.setTextColor(if (on) paints.choiceInk else paints.ink)
             }
         }
     }
@@ -110,8 +113,24 @@ internal class LetterFeedback(private val host: ViewGroup) {
         private val accents = mapOf('e' to "eèéêëēėę", 'a' to "aàáâäæãåā", 'i' to "iìíîïīį",
             'o' to "oôöòóœøōõ", 'u' to "uûüùúū", 'y' to "yÿ", 'n' to "nñń", 'c' to "cçćč",
             's' to "sßśš", 'z' to "zžźż", 'l' to "lł", 'ñ' to "ñn")
+        /** Apple's Arabic callouts (iOS 26.5 simulator, iPhone Jaro's Arabic): ا has أ إ آ, ي and ى have ئ, و has ؤ,
+         * ه has ة, ء has the four seats, and ل has لا. A letter not listed holds nothing. */
+        private val arabicHolds = mapOf(
+            'ا' to listOf("ا", "أ", "إ", "آ"),
+            'ي' to listOf("ي", "ئ"),
+            'ى' to listOf("ى", "ئ"),
+            'و' to listOf("و", "ؤ"),
+            'ه' to listOf("ه", "ة"),
+            'ء' to listOf("ء", "أ", "إ", "ؤ", "ئ"),
+            'ل' to listOf("ل", "لا"),
+        )
         fun options(c: Char, language: String): List<String> {
-            val lower = c.lowercaseChar()
+            // Türkçe's I is ı's capital and İ is i's, so a shifted key still finds its own holds.
+            val lower = LetterCase.lower(c, language)
+            // Labs › Keyboard › Arabic layout: the hamza seats and the forms Arabic writes a letter in, as Apple's
+            // Arabic keyboard holds them (iPhone Jaro's Arabic, #2433). Arabic has no capitals, and لا is a form of
+            // its own rather than two letters.
+            if (language == "ar") return arabicHolds[lower].orEmpty()
             val raw = when (language) {
                 "es" -> when (lower) {
                     'a' -> "aáàäâãåąæāª"; 'e' -> "eéèëêęėē"; 'i' -> "iíïìîįī"; 'o' -> "oóòöôõøœōº"; 'u' -> "uúüùûū"; else -> accents[lower]
@@ -132,67 +151,129 @@ internal class LetterFeedback(private val host: ViewGroup) {
                 "de" -> when (lower) {
                     'a' -> "aàáâæãåā"; 'o' -> "oôòóœøōõ"; 'u' -> "uûùúū"; else -> accents[lower]
                 }
+                // Labs › Keyboard › Compact German layout: no umlaut keys, so each umlaut is its letter's first hold.
                 KeyboardLetters.COMPACT_GERMAN -> when (lower) {
                     'a' -> "aäàáâæãåā"; 'o' -> "oöôòóœøōõ"; 'u' -> "uüûùúū"; else -> accents[lower]
                 }
+                // iPhone Jaro's Portuguese long presses (KeyboardLanguage.swift), Portugal's and Brazil's
+                // letters first; other letters hold nothing.
                 "pt" -> when (lower) {
-                    'a' -> "aáãàâäåæª"; 'e' -> "eéêèęėēë"; 'i' -> "iíîìïįī"
-                    'o' -> "oôóõòöœøōº"; 'u' -> "uúüùûū"; 'c' -> "cç"; 'n' -> "nñ"; else -> null
+                    'a' -> "aáãàâäåæª"; 'e' -> "eéêèęėēë"; 'i' -> "iíîìïįī"; 'o' -> "oôóõòöœøōº"; 'u' -> "uúüùûū"
+                    'c' -> "cç"; 'n' -> "nñ"; else -> null
                 }
-                "ru" -> when (lower) {
-                    'е' -> "её"; 'ь' -> "ьъ"; else -> null
+                // ЙЦУКЕН's two letters without keys of their own, held as on iPhone Jaro.
+                "ru" -> when (lower) { 'е' -> "её"; 'ь' -> "ьъ"; else -> null }
+                // iPhone Jaro's Hungarian holds (KeyboardLanguage.swift), the same on QWERTZ and QWERTY: its own
+                // accent right after the base (ó ö ő on o, ú ü ű on u), then the neighbouring Latin ones. Its
+                // consonants hold nothing.
+                "hu", KeyboardLetters.HUNGARIAN_QWERTY -> when (lower) {
+                    'a' -> "aáàâäæãåąā"; 'e' -> "eéèêëěėęē"; 'i' -> "iíîïìįī"; 'o' -> "oóöőôòõœøō"; 'u' -> "uúüűûùū"
+                    else -> null
+                }
+                // iPhone Jaro's Svenska holds (KeyboardLanguage.swift), Apple's Swedish options: each letter's own
+                // accents, Ö holding Ø and Ä holding Æ, and the other consonants nothing. No danish ä on a, since
+                // Swedish has ä's own key.
+                "sv" -> when (lower) {
+                    'a' -> "aáàâãāạæ"; 'e' -> "eêëéèēẽėęǝẹ"; 'i' -> "iïíìîĩīị"; 'o' -> "oőọȯøōôóœòõ"
+                    'u' -> "uụūûúüùũů"; 'y' -> "yẏȳŷýÿỳỹẙɏ"; 't' -> "tŧțṱṯþ"; 's' -> "sßśšŝṣș"
+                    'd' -> "dđðḓď"; 'g' -> "gǥǧģ"; 'k' -> "kǩḵķ"; 'l' -> "lł"; 'ö' -> "öø"; 'ä' -> "äæ"
+                    'z' -> "zžʒǯ"; 'c' -> "cçčĉ"; 'n' -> "nñňṋṉŋ"
+                    else -> null
+                }
+                // Türkçe: the circumflex first, then the other i, then loanwords' accents. ğ, ü, ş, ö and ç have
+                // keys of their own, so they hold nothing and no vowel or consonant offers them again.
+                "tr" -> when (lower) {
+                    'a' -> "aâäàáãåæ"; 'e' -> "eêëèéə"; 'ı' -> "ıiîïìí"; 'i' -> "iîıïìí"; 'o' -> "oôœòóõø"
+                    'u' -> "uûùúū"; 'c' -> "cćč"; 's' -> "sßśš"; 'n' -> "nñń"; 'y' -> "yÿ"; 'z' -> "zžźż"; 'l' -> "lł"
+                    else -> null
                 }
                 else -> accents[lower]
             }
-            return raw.orEmpty().map { (if (c.isUpperCase()) (if (it == 'ß') 'ẞ' else it.uppercaseChar()) else it).toString() }
+            return raw.orEmpty().map { (if (c.isUpperCase()) (if (it == 'ß') 'ẞ' else LetterCase.upper(it, language)) else it).toString() }
         }
 
         /** What a held letter offers: on row 1 its digit first, under the finger (Gboard types the digit
          * when a held q to p lifts), then its accents with the letter itself. With [symbolsOnLetters], a
-         * letter with no digit to show offers its symbol first instead: SwiftKey's on the second and third
+         * letter with no digit to show offers its symbol first instead: Gboard's on the second and third
          * rows. On the top row, while the number row holds its digit, Gboard's set only fills in for a
-         * letter with no home- or bottom-row symbol of its own. */
+         * letter with no home- or bottom-row symbol of its own. [currency] is Labs › Keyboard › Local
+         * currency's symbol, which takes $'s place on d as it does on the ?123 page. With [swiftKey] (Labs ›
+         * Keyboard › SwiftKey layout) the symbol is SwiftKey's instead ([swiftKeySymbol]), the digit still first. */
         fun holds(c: Char, language: String, digit: Char?, symbolsOnLetters: Boolean = false,
-                  topRow: Boolean = false): List<String> {
+                  topRow: Boolean = false, currency: Char? = null, swiftKey: Boolean = false): List<String> {
             val accents = options(c, language)
-            val first = digit?.toString() ?: (if (symbolsOnLetters) letterSymbol(c, topRow)?.toString() else null)
-            if (language == KeyboardLetters.COMPACT_GERMAN && c.lowercaseChar() in "aou") {
-                return listOf(accents[1]) + listOfNotNull(first) + accents.filterIndexed { index, _ -> index != 1 }
+            val symbol = when {
+                swiftKey -> swiftKeySymbol(c, topRow, currency)
+                symbolsOnLetters -> letterSymbol(c, topRow, currency)
+                else -> null
             }
+            val first = digit?.toString() ?: symbol?.toString()
             return if (first == null) accents else listOf(first) + accents
         }
 
-        // SwiftKey's symbols on the second and third letter rows, keyed by letter so every layout keeps
-        // them wherever it draws that letter. A row-1 letter with none of its own keeps the digit Jaro
-        // already offers.
-        private val letterSymbols = mapOf('a' to '@', 's' to '#', 'd' to '&', 'f' to '*', 'g' to '-',
-            'h' to '+', 'j' to '=', 'k' to '(', 'l' to ')', 'z' to '_', 'x' to '$', 'c' to '"', 'v' to '\'',
-            'b' to ':', 'n' to ';', 'm' to '/')
-        // Gboard's top row, which the number row leaves without digits: r's = is the one j already holds.
-        // Keyed by letter too, but offered only while the letter is drawn on row 1, so AZERTY's q/w and
-        // QWERTZ's y keep none where their layouts draw them lower.
+        // Gboard's symbols on the second and third letter rows, the same the ?123 page draws there, keyed
+        // by letter so every layout keeps them wherever it draws that letter. A row-1 letter with none of
+        // its own keeps the digit Jaro already offers. Español's tenth home-row key, ñ, holds Gboard's /.
+        private val letterSymbols = mapOf('a' to '@', 's' to '#', 'd' to '$', 'f' to '_', 'g' to '&',
+            'h' to '-', 'j' to '+', 'k' to '(', 'l' to ')', 'ñ' to '/', 'z' to '*', 'x' to '"', 'c' to '\'',
+            'v' to ':', 'b' to ';', 'n' to '!', 'm' to '?')
+        // Gboard's top row, which the number row leaves without digits. Keyed by letter too, but offered
+        // only while the letter is drawn on row 1, so AZERTY's q/w and QWERTZ's y keep none where their
+        // layouts draw them lower. Türkçe Q draws dotless ı where QWERTY draws i, so it holds i's symbol; its
+        // shifted I already finds it as i.
         private val topRowSymbols = mapOf('q' to '%', 'w' to '\\', 'e' to '|', 'r' to '=', 't' to '[',
-            'y' to ']', 'u' to '<', 'i' to '>', 'o' to '{', 'p' to '}')
-        fun letterSymbol(c: Char, topRow: Boolean = false): Char? =
-            letterSymbols[c.lowercaseChar()] ?: (if (topRow) topRowSymbols[c.lowercaseChar()] else null)
+            'y' to ']', 'u' to '<', 'i' to '>', 'ı' to '>', 'o' to '{', 'p' to '}')
+        fun letterSymbol(c: Char, topRow: Boolean = false, currency: Char? = null): Char? {
+            val lower = c.lowercaseChar()
+            // A local currency replaces Gboard's $ on d, as it does on the ?123 page's own key.
+            if (lower == 'd' && currency != null) return currency
+            return letterSymbols[lower] ?: (if (topRow) topRowSymbols[lower] else null)
+        }
 
-        // Gboard's held symbols (Pixel 8 emulator, API 36, black box) on the keys Jaro's pages share with
-        // its: the option Gboard selects first, then the rest left to right. Digits offer themselves first.
+        // Labs › Keyboard › SwiftKey layout: Microsoft SwiftKey's held symbols (English QWERTY, Android), keyed by
+        // letter as Gboard's are. The top row's are offered only while the number row shows the digits; otherwise
+        // row 1 keeps its digit, as SwiftKey's does.
+        private val swiftKeySymbols = mapOf('a' to '@', 's' to '#', 'd' to '&', 'f' to '*', 'g' to '-',
+            'h' to '+', 'j' to '=', 'k' to '(', 'l' to ')', 'z' to '_', 'x' to '$', 'c' to '"',
+            'v' to '\'', 'b' to ':', 'n' to ';', 'm' to '/')
+        private val swiftKeyTopRow = mapOf('q' to '%', 'w' to '^', 'e' to '~', 'r' to '|', 't' to '[',
+            'y' to ']', 'u' to '<', 'i' to '>', 'ı' to '>', 'o' to '{', 'p' to '}')
+        /** A letter's SwiftKey symbol; [topRow] while the letter is drawn on row 1 beside the number row. A local
+         * currency takes $'s place on x, as it does on the 123 page. */
+        fun swiftKeySymbol(c: Char, topRow: Boolean = false, currency: Char? = null): Char? {
+            val lower = c.lowercaseChar()
+            if (lower == 'x' && currency != null) return currency
+            return swiftKeySymbols[lower] ?: (if (topRow) swiftKeyTopRow[lower] else null)
+        }
+
+        // Gboard's held symbols (Pixel 8 emulator, API 36, black box): the option Gboard selects first,
+        // then the rest left to right. Digits offer themselves first. Each key here is drawn on one of the
+        // two symbol pages, < and > as the =< page's keys beside space; ? and ! hold Spanish's ¿ and ¡,
+        // which neither page has a key of its own for.
         private val symbols = mapOf('1' to "1½⅓¼⅕⅙⅐⅛⅑⅒", '2' to "2⅔⅖", '3' to "3⅗¾⅜", '4' to "4⅘", '5' to "5⅝⅚",
-            '7' to "7⅞", '0' to "0∅ⁿ", '#' to "№", '$' to "¢€£₹¥₱", '-' to "_—–·", '+' to "±", '(' to "<[{",
+            '7' to "7⅞", '0' to "0∅ⁿ", '#' to "№", '$' to "¢€£₹¥₱₺", '-' to "_—–·", '+' to "±", '(' to "<[{",
             ')' to ">]}", '*' to "†★‡", '"' to "”„“«»", '\'' to "’‚‘‹›", '!' to "¡", '?' to "¿‽", '.' to "…",
             '%' to "‰℅", '^' to "↑←↓→", '=' to "≠∞≈", '<' to "≤«‹⟨", '>' to "≥⟩»›", '•' to "♪♣♠♥♦")
         /** A symbol key's held options. With a Labs local currency in [currency]'s place, that key offers the
-         * $ it replaced first and the list has no duplicate of itself. */
+         * $ it replaced first and the list has no duplicate of itself. العربية's ١ to ٠ also offer the Latin
+         * digit they stand for, so a code or a number can still be typed in Jaro's Arabic digits' layout. */
         fun symbolHolds(c: Char, currency: Char? = null): List<String> {
+            arabicDigits[c]?.let { return listOf(c.toString(), it.toString()) }
             val held = if (currency != null && c == currency) "\$" + symbols.getValue('$') else symbols[c].orEmpty()
             return held.filter { it != currency }.map { it.toString() }
         }
+
+        /** العربية's Eastern Arabic digits as the Latin ones they stand for, held second on the ?123 page. */
+        private val arabicDigits = "١٢٣٤٥٦٧٨٩٠".withIndex().associate { (i, c) -> c to "1234567890"[i] }
 
         /** The period key's held punctuation on the letters page, as Gboard's three rows (nearest the key
          * first), with the comma under the finger. */
         val periodHolds = listOf(listOf("(", ")", "#", "!", ",", "?"), listOf("-", ":", "@", "'", "/", ";"),
             listOf("·", "_", "&", "%", "\"", "+"))
         const val PERIOD_DEFAULT = 4
+
+        /** SwiftKey layout's held period: one row, the period under the finger. A sideways flick picks at once. */
+        val swiftKeyPeriodHolds = listOf(listOf("!", ",", ".", "?"))
+        const val SWIFTKEY_PERIOD_DEFAULT = 2
     }
 }

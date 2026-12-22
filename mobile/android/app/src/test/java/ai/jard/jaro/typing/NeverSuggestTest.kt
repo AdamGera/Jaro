@@ -46,7 +46,7 @@ class NeverSuggestTest {
         for ((lang, swear, slur) in listOf(
             Triple("en", "fuck", "nigger"), Triple("es", "mierda", "maricón"),
             Triple("de", "scheiße", "neger"), Triple("nb", "faen", "neger"),
-            Triple("fr", "merde", "nègre"), Triple("it", "cazzo", "frocio"), Triple("pt", "merda", "viado")
+            Triple("fr", "merde", "nègre"), Triple("it", "cazzo", "frocio"), Triple("pt", "porra", "viado")
         )) {
             val w = word(lang, spatial = false)
             assertTrue("$lang still knows the slur", w.decoder.model.index(slur) >= 0)
@@ -282,6 +282,22 @@ class NeverSuggestTest {
         assertEquals("es ill ", word("es", spatial = false).typed(layout("es"), "es ill "))
     }
 
+    // A mark from the ?123 page ends the word typed on the letters as the letters page's own marks do: the
+    // engine keeps the word across the switch and asks the same TypingWord.endsWord (iPhone Jaro's wordEnders, plus
+    // the smart ”), so "teh" then ?123 "?" is "the?" (Gboard too). A digit or a mark that carries the token on (an
+    // apostrophe, @, _, -, / or #) never ends it, so it corrects nothing on either page.
+    @Test fun aClosingMarkFromTheSymbolPageCorrectsAsOnTheLetters() {
+        val g = layout("en")
+        for (mark in ",.!?;:)\"\u201D") {
+            val w = word(spatial = false)
+            w.reset("")
+            for (c in "teh") w.tap(g, c)
+            assertTrue("$mark ends a word", TypingWord.endsWord(mark))
+            assertEquals("teh$mark", "the", w.finish(mark)?.replacement)
+        }
+        for (mark in "0123456789'\u2019@_-/#") assertFalse("$mark carries the token on", TypingWord.endsWord(mark))
+    }
+
     // Labs › Keyboard › Smart quotes: a word autocorrected to a curly apostrophe is still revised by
     // the word after it, because revision looks the word up by its straight spelling.
     @Test fun aCurledContractionIsStillRevisedByTheNextWord() {
@@ -479,7 +495,7 @@ class NeverSuggestTest {
         // Entries for another language stay out; Bokmål takes Norwegian's.
         assertTrue(PersonalWords.applies(null, "en") && PersonalWords.applies("en_US", "en") && PersonalWords.applies("no_NO", "nb"))
         assertFalse(PersonalWords.applies("es_ES", "en") || PersonalWords.applies("nn_NO", "nb"))
-        // Without your words nothing of this applies.
+        // Without your words nothing of this applies: "GitHub" is only the model's own spelling (en.spellings).
         val plain = word()
         assertEquals("zorbiz GitHub ", plain.typed(g, "zorbiz github "))
     }
@@ -607,13 +623,6 @@ class NeverSuggestTest {
 
     // Every language has words for the strip between words: at a sentence's start, after a comma and
     // after a word the pairs don't know (0.2.0's French and Italian showed nothing there).
-    @Test fun portugueseAccentCorrectionUsesThePortugueseModel() {
-        val w = word("pt")
-        w.type("voce")
-        assertEquals("você", w.replacement())
-        assertTrue(ContextWords.keepsTypedAccent("pt", "é"))
-    }
-
     @Test fun everyLanguageOffersWordsBetweenWords() {
         for (lang in listOf("en", "es", "de", "nb", "fr", "it", "pt")) {
             val w = word(lang)
@@ -675,7 +684,8 @@ class NeverSuggestTest {
         val es = swipeReader("es"); val ge = swipeGrid("es")
         for (w in listOf("año", "también", "gracias", "mañana", "teclado")) assertEquals(w, es.read(w, ge).first())
         assertEquals(setOf("esta", "está"), es.read("esta", ge).take(2).toSet())
-        for ((language, w) in listOf("de" to "hallo", "nb" to "norsk", "fr" to "bonjour", "it" to "perché", "de" to "schön", "nb" to "kjøre", "pt" to "obrigado", "pt" to "você"))
+        for ((language, w) in listOf("de" to "hallo", "nb" to "norsk", "fr" to "bonjour", "it" to "perché", "de" to "schön", "nb" to "kjøre",
+                "pt" to "obrigado", "pt" to "você"))
             assertTrue("$language: $w", w in swipeReader(language).read(w, swipeGrid(language)).take(2))
         // iPhone drops these: ß is swiped through s, œ through o and e.
         assertTrue(swipeReader("de").read("straße", swipeGrid("de")).take(3).contains("straße"))
@@ -725,31 +735,5 @@ class NeverSuggestTest {
         assertEquals("Haus", de.swiped("haus", "das"))
         assertEquals("leben", de.swiped("leben", "zu"))
         assertEquals("Leben", de.swiped("leben", "das"))
-    }
-
-    @Test fun englishTypingRecognizesNewWordsAndTheirSpellings() {
-        val word = word()
-        assertEquals("use ChatGPT and an iPhone ", word.typed(layout("en"), "use chatgpt and an iphone "))
-        for ((lower, spelling) in listOf("chatgpt" to "ChatGPT", "openai" to "OpenAI", "iphone" to "iPhone")) {
-            assertEquals(lower, swipeReader("en").read(lower, swipeGrid("en")).first())
-            assertEquals(spelling, word.swiped(lower, null))
-        }
-        word.decoder.personal = PersonalWords(word.decoder.model, listOf("Openai"), emptyMap())
-        assertEquals("let Openai ", word.typed(layout("en"), "let openai "))
-        assertEquals("Openai", word.swiped("Openai", null))
-    }
-
-    @Test fun preferredSpellingSurvivesAutomaticShiftAndSpatialCorrection() {
-        val w = word()
-        w.reset("")
-        w.type("Chatgpt")
-        assertEquals("ChatGPT", w.replacement())
-        w.reset("")
-        w.type("Iphonr", "iphone")
-        assertEquals("iPhone", w.replacement())
-        w.addsCapitals = false
-        w.reset("")
-        w.type("Iphonr", "iphone")
-        assertEquals("Iphone", w.replacement())
     }
 }

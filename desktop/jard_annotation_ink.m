@@ -120,26 +120,44 @@ static BOOL writeAnnotationPNG(CGImageRef image, NSURL *path) {
     return saved;
 }
 
-static NSArray<NSNumber *> *writeContactSheet(AVURLAsset *asset, NSURL *folder, NSArray<NSNumber *> *times,
-                                                id *firstFrame, NSArray<NSNumber *> **keyframes) {
-    if (!times.count) return @[];
+// Batch ordered requests so AVFoundation can reuse decoding work. A mark
+// may only last one frame. Keep the presentation time returned by the decoder.
+static void decodeAnnotationFrames(AVURLAsset *asset, NSArray<NSNumber *> *times,
+    void (^completion)(NSDictionary<NSNumber *, id> *)) {
+    if (!times.count) { completion(@{}); return; }
     AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
     generator.appliesPreferredTrackTransform = YES;
     generator.maximumSize = CGSizeMake(1280, 800);
-    generator.requestedTimeToleranceBefore = generator.requestedTimeToleranceAfter = CMTimeMake(1, 5);
+    generator.requestedTimeToleranceBefore = generator.requestedTimeToleranceAfter = kCMTimeZero;
+    NSMutableArray *requests = [NSMutableArray arrayWithCapacity:times.count];
+    NSMutableDictionary *decoded = NSMutableDictionary.dictionary;
+    dispatch_group_t pending = dispatch_group_create();
+    for (NSNumber *seconds in times) {
+        [requests addObject:[NSValue valueWithCMTime:CMTimeMakeWithSeconds(seconds.doubleValue, 60000)]];
+        dispatch_group_enter(pending);
+    }
+    [generator generateCGImagesAsynchronouslyForTimes:requests completionHandler:^(CMTime requested, CGImageRef frame,
+        CMTime actual, AVAssetImageGeneratorResult result, NSError *error) {
+        double time = CMTimeGetSeconds(actual);
+        if (result == AVAssetImageGeneratorSucceeded && frame && isfinite(time) && time >= 0) {
+            @synchronized (decoded) { decoded[@(time)] = (__bridge id)frame; }
+        }
+        dispatch_group_leave(pending);
+    }];
+    dispatch_group_notify(pending, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        (void)generator; // Keep the generator alive through the last callback.
+        completion(decoded);
+    });
+}
+
+static NSArray<NSNumber *> *writeContactSheet(NSDictionary<NSNumber *, id> *decoded, NSURL *folder,
+                                                id *firstFrame, NSArray<NSNumber *> **keyframes) {
     NSMutableArray *images = NSMutableArray.array;
     NSMutableArray<NSNumber *> *sampled = NSMutableArray.array;
-    for (NSNumber *seconds in times) {
-        CMTime actual = kCMTimeInvalid;
-        CGImageRef frame = [generator copyCGImageAtTime:CMTimeMakeWithSeconds(seconds.doubleValue, 600) actualTime:&actual error:nil];
-        if (!frame) continue;
-        double time = CMTimeGetSeconds(actual);
-        if (!isfinite(time) || time < 0 || (sampled.count && frameTenths(time) <= frameTenths(sampled.lastObject.doubleValue))) {
-            CGImageRelease(frame);
-            continue;
-        }
-        [images addObject:CFBridgingRelease(frame)];
-        [sampled addObject:@(time)];
+    for (NSNumber *time in [decoded.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        if (sampled.count && frameTenths(time.doubleValue) <= frameTenths(sampled.lastObject.doubleValue)) continue;
+        [images addObject:decoded[time]];
+        [sampled addObject:time];
     }
     if (!images.count) return @[];
     const size_t cellWidth = 436, cellHeight = 282;
@@ -183,33 +201,24 @@ static NSArray<NSNumber *> *writeContactSheet(AVURLAsset *asset, NSURL *folder, 
 }
 
 void JardAnnotationMovieHasFrame(NSURL *movie, void (^completion)(BOOL)) {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        BOOL playable = NO;
-        if (movie) {
-            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:movie options:nil];
-            AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
-            generator.maximumSize = CGSizeMake(32, 32);
-            CGImageRef frame = [generator copyCGImageAtTime:kCMTimeZero actualTime:NULL error:nil];
-            playable = frame != NULL;
-            if (frame) CGImageRelease(frame);
-        }
+    if (!movie) { dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); }); return; }
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:movie options:nil];
+    AVAssetImageGenerator *generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:asset];
+    generator.maximumSize = CGSizeMake(32, 32);
+    [generator generateCGImageAsynchronouslyForTime:kCMTimeZero completionHandler:^(CGImageRef frame, CMTime time, NSError *error) {
+        BOOL playable = frame != NULL;
         dispatch_async(dispatch_get_main_queue(), ^{ completion(playable); });
-    });
+    }];
 }
 
 void JardWriteAnnotationAssets(NSURL *media, NSString *source, NSDictionary *origin, NSArray<NSDictionary *> *events,
     NSString *missingVideo, void (^completion)(NSImage *preview, NSError *error)) {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    void (^save)(NSDictionary *) = ^(NSDictionary *decoded) {
         @autoreleasepool {
             NSURL *folder = media.URLByDeletingLastPathComponent;
             id firstFrame = nil;
-            NSArray *frames = @[];
             NSArray<NSNumber *> *keyframes = @[];
-            if (!missingVideo) {
-                AVURLAsset *asset = [AVURLAsset URLAssetWithURL:media options:nil];
-                NSArray *times = JardAnnotationFrameTimes(events, CMTimeGetSeconds(asset.duration));
-                frames = writeContactSheet(asset, folder, times, &firstFrame, &keyframes);
-            }
+            NSArray *frames = writeContactSheet(decoded, folder, &firstFrame, &keyframes);
             NSMutableArray *serialized = [NSMutableArray arrayWithCapacity:events.count];
             for (NSDictionary *event in events) {
                 if ([event[@"clear"] boolValue]) { [serialized addObject:event]; continue; }
@@ -232,6 +241,12 @@ void JardWriteAnnotationAssets(NSURL *media, NSString *source, NSDictionary *ori
                 completion(preview, error);
             });
         }
+    };
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (missingVideo) { save(@{}); return; }
+        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:media options:nil];
+        NSArray *times = JardAnnotationFrameTimes(events, CMTimeGetSeconds(asset.duration));
+        decodeAnnotationFrames(asset, times, save);
     });
 }
 

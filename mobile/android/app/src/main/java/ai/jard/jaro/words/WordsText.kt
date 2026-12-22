@@ -3,7 +3,7 @@ package ai.jard.jaro.words
 import java.text.Normalizer
 import java.util.Locale
 
-/** The Jaro words file's text rules ("Cleaning text"), the same on every platform:
+/** The Jaro words file's text rules (docs/specs/jaro-words.md, "Cleaning text"), the same on every platform:
  * Unicode NFC, the exact White_Space set (never Java's own test, which leaves out U+00A0 and adds
  * U+001C–U+001F), code points rather than UTF-16 units, and a key lowercased with [Locale.ROOT] then with
  * every final sigma made σ. */

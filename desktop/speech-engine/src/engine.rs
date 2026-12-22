@@ -21,7 +21,7 @@ use crate::pause_segmenter::{PauseSegmenter, SAMPLE_RATE};
 use crate::session::{GgufSession, ModelInfo};
 use crate::vad::SpeechDetector;
 
-const IDLE_POLL: Duration = Duration::from_secs(2);
+use crate::recovery::Evidence;
 /// Minimum audio before triggering a rolling preview decode on non-streaming models (~1.4 s).
 const ROLLING_MIN_DELTA_SAMPLES: usize = SAMPLE_RATE * 14 / 10;
 /// Cap how long a non-streaming clip stays uncommitted before forcing a commit at quiet cut.
@@ -123,7 +123,7 @@ enum Command {
         prompt: Option<String>,
         vocabulary: Vec<String>,
         screen_speech: bool,
-        include_ln_post: bool,
+        offline: crate::session::OfflineOptions,
         reply: Sender<Result<TranscriptionResult>>,
     },
     BeginStream {
@@ -233,7 +233,7 @@ impl SpeechEngine {
             prompt,
             vocabulary,
             screen_speech,
-            false,
+            Default::default(),
         )
     }
 
@@ -244,7 +244,7 @@ impl SpeechEngine {
         prompt: Option<String>,
         vocabulary: Vec<String>,
         screen_speech: bool,
-        include_ln_post: bool,
+        offline: crate::session::OfflineOptions,
     ) -> Result<TranscriptionResult> {
         let (tx, rx) = mpsc::channel();
         self.commands
@@ -254,7 +254,7 @@ impl SpeechEngine {
                 prompt,
                 vocabulary,
                 screen_speech,
-                include_ln_post,
+                offline,
                 reply: tx,
             })
             .map_err(|_| anyhow!("speech engine worker stopped"))?;
@@ -343,7 +343,12 @@ struct Worker {
 impl Worker {
     fn run(&mut self, rx: Receiver<Command>) {
         loop {
-            let cmd = match rx.recv_timeout(IDLE_POLL) {
+            // Once unloaded (or if expiry is disabled), only work can wake us.
+            let received = match self.idle_unload_secs.filter(|_| self.session.is_some()) {
+                Some(limit) => rx.recv_timeout(Duration::from_secs(limit).saturating_sub(self.idle_since.elapsed())),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            let cmd = match received {
                 Ok(cmd) => cmd,
                 Err(RecvTimeoutError::Timeout) => {
                     if let Some(limit) = self.idle_unload_secs
@@ -375,7 +380,7 @@ impl Worker {
                     prompt,
                     vocabulary,
                     screen_speech,
-                    include_ln_post,
+                    offline,
                     reply,
                 } => {
                     let result = self.run_offline(
@@ -384,7 +389,7 @@ impl Worker {
                         prompt.as_deref(),
                         &vocabulary,
                         screen_speech,
-                        include_ln_post,
+                        offline,
                     );
                     self.idle_since = Instant::now();
                     self.publish_caps();
@@ -464,10 +469,11 @@ impl Worker {
         prompt: Option<&str>,
         vocabulary: &[String],
         screen_speech: bool,
-        include_ln_post: bool,
+        offline: crate::session::OfflineOptions,
     ) -> Result<TranscriptionResult> {
         let duration_ms = (samples.len() as u64) * 1_000 / (SAMPLE_RATE as u64);
-        if screen_speech && !self.vad.contains_speech(samples) {
+        let evidence = if screen_speech { self.vad.evidence(samples, 1000) } else { Evidence::Detected };
+        if evidence == Evidence::Silent {
             return Ok(TranscriptionResult {
                 text: String::new(),
                 language: None,
@@ -488,8 +494,11 @@ impl Worker {
             prompt,
             vocabulary,
             None,
-            include_ln_post,
+            offline,
         )?;
+        if evidence == Evidence::Unconfirmed && !evidence.accepts(&out.text) {
+            return Ok(TranscriptionResult { duration_ms, source: "vad-silence".into(), ..Default::default() });
+        }
         Ok(TranscriptionResult {
             text: out.text,
             language: out.language,
@@ -622,7 +631,21 @@ impl Worker {
         };
 
         let duration_ms = (all_samples.len() as u64) * 1_000 / (SAMPLE_RATE as u64);
-        if config.screen_speech && !self.vad.contains_speech(&all_samples) {
+        let heard_preview = Evidence::Unconfirmed.accepts(&last_partial.stable)
+            || Evidence::Unconfirmed.accepts(&last_partial.tentative);
+        let evidence = if !config.screen_speech {
+            Evidence::Detected
+        } else if heard_preview {
+            // Confirm short, ambiguous phrases with VAD only when needed.
+            match &stream_outcome {
+                Ok(Ok(Some(text))) if Evidence::Unconfirmed.accepts(text) => Evidence::Unconfirmed,
+                _ if self.vad.contains_speech(&all_samples) => Evidence::Detected,
+                _ => Evidence::Unconfirmed,
+            }
+        } else {
+            self.vad.evidence(&all_samples, 1000)
+        };
+        if evidence == Evidence::Silent {
             let res = TranscriptionResult {
                 text: String::new(),
                 inference_ms: 0,
@@ -641,7 +664,7 @@ impl Worker {
         }
 
         match stream_outcome {
-            Ok(Ok(Some(text))) if !text.is_empty() => {
+            Ok(Ok(Some(text))) if evidence.accepts(&text) => {
                 let res = TranscriptionResult {
                     text,
                     inference_ms: finish_started.elapsed().as_millis() as u64,
@@ -665,10 +688,13 @@ impl Worker {
                     config.prompt.as_deref(),
                     &config.vocabulary,
                     false,
-                    false,
+                    Default::default(),
                 );
                 match fallback {
                     Ok(mut res) => {
+                        if !evidence.accepts(&res.text) {
+                            res.text.clear();
+                        }
                         res.source = "fallback".into();
                         let _ = events.send(StreamEvent::Final {
                             text: res.text.clone(),
@@ -708,6 +734,7 @@ impl Worker {
         let mut committed_through: usize = 0;
         let mut last_preview_len: usize = 0;
         let mut committed_parts: Vec<String> = Vec::new();
+        let mut heard_preview = false;
 
         loop {
             match rx.recv() {
@@ -725,9 +752,11 @@ impl Worker {
                     if let Some(cut) = pause_cut
                         && cut > committed_through + SAMPLE_RATE
                         && cut <= all_samples.len()
+                        && cut - committed_through <= ROLLING_MAX_UNCOMMITTED_SAMPLES
                     {
                         let clause = &all_samples[committed_through..cut];
-                        if self.vad.contains_speech(clause)
+                        let evidence = if config.screen_speech { self.vad.evidence(clause, 300) } else { Evidence::Detected };
+                        if evidence != Evidence::Silent
                             && let Some(session) = self.session.as_mut()
                             && let Ok(text) = session.transcribe_offline(
                                 clause,
@@ -738,9 +767,14 @@ impl Worker {
                             )
                         {
                             let trimmed = text.trim();
-                            if !trimmed.is_empty() {
-                                committed_parts.push(trimmed.to_string());
+                            // An empty pause decode must stay in the uncommitted
+                            // range so the next phrase or release retries it in context.
+                            if !evidence.accepts(trimmed) {
+                                last_preview_len = cut;
+                                continue;
                             }
+                            committed_parts.push(trimmed.to_string());
+                            heard_preview = false;
                             committed_through = cut;
                             last_preview_len = cut;
                             let _ = events.send(StreamEvent::Partial {
@@ -758,7 +792,9 @@ impl Worker {
                         && uncommitted_len <= ROLLING_MAX_UNCOMMITTED_SAMPLES
                     {
                         let tail = &all_samples[committed_through..];
-                        if self.vad.contains_speech(tail)
+                        last_preview_len = all_samples.len();
+                        let evidence = if config.screen_speech { self.vad.evidence(tail, 300) } else { Evidence::Detected };
+                        if evidence != Evidence::Silent
                             && let Some(session) = self.session.as_mut()
                             && let Ok(tentative) = session.transcribe_offline(
                                 tail,
@@ -768,7 +804,8 @@ impl Worker {
                                 Some(&cancel),
                             )
                         {
-                            last_preview_len = all_samples.len();
+                            if !evidence.accepts(&tentative) { continue; }
+                            heard_preview |= Evidence::Unconfirmed.accepts(&tentative);
                             let stable = committed_parts.join(" ");
                             let tentative = if stable.is_empty() || tentative.is_empty() {
                                 tentative
@@ -788,21 +825,17 @@ impl Worker {
                     let started = Instant::now();
                     let duration_ms = (all_samples.len() as u64) * 1_000 / (SAMPLE_RATE as u64);
 
-                    let result = if config.screen_speech && !self.vad.contains_speech(&all_samples)
-                    {
-                        Ok(TranscriptionResult {
-                            text: String::new(),
-                            inference_ms: 0,
-                            duration_ms,
-                            source: "vad-silence".into(),
-                            ..Default::default()
-                        })
-                    } else if config.partials && committed_through > 0 {
-                        // Only decode the final uncommitted tail for long dictations!
+                    let result = if config.partials && committed_through > 0 {
+                        // Confirmed clauses need no second VAD pass over the entire recording.
                         let tail = &all_samples[committed_through..];
-                        let tail_text = if tail.len() >= SAMPLE_RATE / 5
-                            && self.vad.contains_speech(tail)
-                        {
+                        let evidence = if !config.screen_speech {
+                            Evidence::Detected
+                        } else if heard_preview {
+                            Evidence::Unconfirmed
+                        } else {
+                            self.vad.evidence(tail, 300)
+                        };
+                        let tail_text = if tail.len() >= SAMPLE_RATE / 5 && evidence != Evidence::Silent {
                             self.ensure_session().and_then(|s| {
                                 s.transcribe_offline(
                                     tail,
@@ -816,7 +849,7 @@ impl Worker {
                             Ok(String::new())
                         };
                         tail_text.map(|t| {
-                            if !t.trim().is_empty() {
+                            if evidence.accepts(&t) || (heard_preview && !t.trim().is_empty() && self.vad.contains_speech(tail)) {
                                 committed_parts.push(t.trim().to_string());
                             }
                             TranscriptionResult {
@@ -833,9 +866,17 @@ impl Worker {
                             &config.languages,
                             config.prompt.as_deref(),
                             &config.vocabulary,
-                            false,
-                            false,
-                        )
+                            config.screen_speech && !heard_preview,
+                            Default::default(),
+                        ).map(|mut result| {
+                            if heard_preview && config.screen_speech
+                                && !Evidence::Unconfirmed.accepts(&result.text)
+                                && !self.vad.contains_speech(&all_samples)
+                            {
+                                result.text.clear();
+                            }
+                            result
+                        })
                     };
 
                     match result {

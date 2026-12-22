@@ -1,10 +1,11 @@
+import { DictationLanguages } from "./dictation-languages"
 import { useInterfaceLanguage } from "@/interface-language"
 import { MicrophoneLevel } from "./microphone-level"
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react"
-import { Activity, ArrowLeft, ArrowRight, Bluetooth, BookOpen, Check, ChevronLeft, ChevronRight, CircleAlert, Clipboard, Clock, Copy, FileText, Keyboard, Languages, LockKeyhole, Mic, Play, Search, ShieldCheck, SlidersHorizontal, Sparkles, Square, Trash2, Type, Volume2, Zap } from "lucide-react"
+import { Activity, AudioLines, ArrowLeft, ArrowRight, Bluetooth, BookOpen, Check, ChevronLeft, ChevronRight, CircleAlert, Clipboard, Clock, Copy, FileText, Keyboard, LockKeyhole, Mic, Play, Search, ShieldCheck, SlidersHorizontal, Sparkles, Square, Trash2, Type, Volume2, Zap } from "lucide-react"
 import { AlertDialog, Dialog } from "radix-ui"
 import type { DesktopBridge, DesktopInputDevices } from "@/desktop"
-import { profileName, useNoiseCleanup, useSpeechCleanup, type DictationHistory, type DictationHistoryEntry, type DictationHistoryStats, type DictationPreferences, type DictationShortcutSide, type DictationStatus, type DictationStep, type SystemDictationControls } from "@/system-dictation"
+import { profileName, useNoiseCleanup, useSpeechCleanup, type DictationHistory, type DictationHistoryEntry, type DictationOutputPreview, type DictationHistoryStats, type DictationPreferences, type DictationShortcutSide, type DictationStatus, type DictationStep, type SystemDictationControls } from "@/system-dictation"
 import { OutputOverview, OutputProfiles } from "./dictation-output-profiles"
 import { DictationSoundPicker } from "./dictation-sound-picker"
 import { VocabularySetting } from "./dictation-vocabulary"
@@ -186,7 +187,7 @@ function DictationTourRun({ controls, modelReady, modelFailed, native, status, c
         <div key={showAccess ? `${step}-${accessStep}` : step} className="dictation-tour-scene" data-step={showAccess ? "access" : step}>
           <Dialog.Title ref={title} tabIndex={-1}>{t(heading)}</Dialog.Title>
           {step === "welcome" && <>
-            <Dialog.Description>{t("Hold a shortcut, speak, and watch your words land at the cursor. Your voice stays on your Mac.")}</Dialog.Description>
+            <Dialog.Description>{t("Hold a shortcut, speak, and watch your words land at the cursor. Dictation runs locally by default.")}</Dialog.Description>
             <div className="dictation-demo" aria-hidden="true">
               <div className="dictation-demo-note"><div><span/><span/><span/></div>
                 <strong>Project notes</strong>
@@ -200,7 +201,7 @@ function DictationTourRun({ controls, modelReady, modelFailed, native, status, c
             </div>
           </>}
           {showAccess && <>
-            <Dialog.Description>{t(accessAllowed ? "Your voice stays on your Mac." :
+            <Dialog.Description>{t(accessAllowed ? "Dictation runs locally by default." :
               "Two permissions connect your voice to the app you’re writing in.")}</Dialog.Description>
             <div className="dictation-permissions">
               {accessStep === "microphone" && <Permission icon={<Mic />} title={t("Microphone")}
@@ -213,7 +214,7 @@ function DictationTourRun({ controls, modelReady, modelFailed, native, status, c
                   "Listen for your shortcut and insert text at your cursor.")} ready={false}
                 button="Open settings" pending={pending} onClick={() => void run({ action: "accessibility" })} />}
               {accessStep === "model" && <Permission icon={<Activity />} title="Rumble2 Flash"
-                detail={t(modelFailed ? "The local speech model could not start." : "Transcribe directly on this Mac.")}
+                detail={t(modelFailed ? "The local speech model could not start." : "Ready for local transcription.")}
                 ready={modelReady} unavailable={modelFailed} />}
             </div>
             {accessStep === "accessibility" && status.accessibilityStale && status.splitPastePermission && <>
@@ -396,7 +397,7 @@ export function SystemDictationSettings({ openVocabulary, controls, native, lang
       <div className="dictation-settings-header">
         <div className="dictation-intro-title">
           <span className="dictation-intro-icon"><Mic aria-hidden="true" /></span>
-          <div><h2 id="system-dictation-title">{t("System Dictation")}</h2><p>Speak into the active app with Rumble2 Flash.</p></div>
+          <div><h2 id="system-dictation-title">{t("System Dictation")}</h2><p>{t("Dictate into the active app.")}</p></div>
         </div>
         <label className="dictation-setting-toggle" data-setting-title="Enable system dictation">
           <span>{status.enabled ? t("Enabled") : t("Disabled")}</span>
@@ -439,6 +440,12 @@ export function SystemDictationSettings({ openVocabulary, controls, native, lang
         </Button>
       </SettingRow>
       {visible && <ShortcutModePicker controls={controls} />}
+      {(status.mode === "tap" || (status.rawMode === "tap" && !!status.rawLabel)) &&
+        <SettingRow icon={Keyboard} title={t("Stop immediately in Toggle mode")}
+          detail={t("End recording on the second press, even if you’re still speaking.")}>
+          {labels => <input {...labels} type="checkbox" role="switch" checked={status.stopToggleImmediately ?? false} disabled={pending}
+            onChange={event => void set("stopToggleImmediately", event.target.checked)} />}
+        </SettingRow>}
       {status.shortcutSide && <SettingRow icon={Keyboard} title={t("Shortcut side")}>
         {labels => (
           <select {...labels} value={status.shortcutSide} disabled={pending || status.choosingShortcut}
@@ -447,7 +454,7 @@ export function SystemDictationSettings({ openVocabulary, controls, native, lang
           </select>
         )}
       </SettingRow>}
-      {status.mode === "tap" && <SettingRow icon={CircleAlert} title="Cancel shortcut" find="Discard the current take" detail="Discards the current take." label={false}>
+      {(status.mode === "tap" || (status.rawMode === "tap" && !!status.rawLabel)) && <SettingRow icon={CircleAlert} title="Cancel shortcut" find="Discard the current take" detail="Discards the current take." label={false}>
         <div className="dictation-row-actions">
           <Button className="dictation-keycap" size="sm" variant="outline" disabled={pending || !status.listener}
             aria-label={status.shortcutTarget === "cancel" ? "Stop recording Cancel shortcut" : `Change Cancel shortcut (${status.cancelLabel || "Escape"})`}
@@ -467,6 +474,13 @@ export function SystemDictationSettings({ openVocabulary, controls, native, lang
             {status.shortcutTarget === "raw" ? "Press a key or Esc" : status.rawLabel || "Off"}
           </Button>
         </SettingRow>
+        {!!status.rawLabel && <SettingRow icon={SlidersHorizontal} title={t("Raw shortcut mode")}>
+          {labels => <select {...labels} value={status.rawMode ?? "same"} disabled={pending}
+            onChange={event => void set("rawMode", event.target.value as DictationPreferences["rawMode"])}>
+            <option value="same">{t("Same as dictation")}</option>
+            {shortcutModes.map(mode => <option key={mode.id} value={mode.id}>{t(mode.title)}</option>)}
+          </select>}
+        </SettingRow>}
         <SettingRow icon={Clipboard} title="Paste Last" find="Paste your last dictation again" label={false}
           detail={status.shortcutTarget === "paste" ? "Press Delete to turn off." : !status.pasteLabel ? "Default shortcut is ⌥⇧V." : undefined}>
           <div className="dictation-row-actions">
@@ -487,17 +501,25 @@ export function SystemDictationSettings({ openVocabulary, controls, native, lang
     </SettingGroup>
 
     <SettingGroup id="dictation-input-title" title="Voice input">
-      <SettingRow icon={Languages} title={t("Language")}>
-        {labels => (
-          <select {...labels} disabled={pending} value={status.languages[0] || ""} onChange={event => void set("languages", event.target.value ? [event.target.value] : [])}>
-            <option value="">Detect automatically</option>
-            {languages.map(language => <option key={language.code} value={language.code}>{language.name}</option>)}
-          </select>
-        )}
+      <DictationLanguages languages={languages} selected={status.languages} disabled={pending}
+        onlyMyLanguages={status.onlyMyLanguages} onLimit={enabled => void set("onlyMyLanguages", enabled)}
+        onChange={codes => void set("languages", codes)} />
+      <SettingRow icon={AudioLines} title={t("Translate held dictation")}
+        detail={t("Hold the dictation shortcut to translate with the local writing model. Locked dictation and raw shortcuts keep the original language.")}>
+        {labels => <select {...labels} value={status.holdTranslation ?? ""} disabled={pending}
+          onChange={event => void set("holdTranslation", event.target.value)}>
+          <option value="">{t("Off")}</option>
+          {languages.map(({code, name}) => <option key={code} value={code}>{name}</option>)}
+        </select>}
       </SettingRow>
+      {status.holdTranslation && <SettingRow icon={AudioLines} title={t("Read translations aloud")}
+        detail={t("Play the translation using a voice available on this Mac. Starting another dictation stops playback.")}>
+        {labels => <input {...labels} type="checkbox" role="switch" checked={status.speakTranslation ?? false} disabled={pending}
+          onChange={event => void set("speakTranslation", event.target.checked)} />}
+      </SettingRow>}
       {(() => {
         const lang = status.languages[0] || ""
-        const isDetect = !lang
+        const isDetect = !lang || status.languages.length > 1
         const isEnglish = status.languages.length === 1 && lang.toLowerCase().split(/[-_]/)[0] === "en"
         const detail = status.speechCleanup && speechCleanupStatus === "downloading"
           ? t("Downloading 30 MB cleanup model. Dictation works normally during setup.")
@@ -506,7 +528,7 @@ export function SystemDictationSettings({ openVocabulary, controls, native, lang
             : status.speechCleanup && speechCleanupStatus === "unavailable"
               ? t("On-device speech cleanup is unavailable on this platform.")
               : status.speechCleanup && isDetect
-                ? t("Paused: dictation language is Detect automatically. Choose English to use cleanup.")
+                ? t("Cleanup runs when the local speech model detects English.")
                 : status.speechCleanup && !isEnglish
                   ? t("English only — paused for the current dictation language.")
                   : t("Removes ums, restarts, and spoken corrections, and formats numbers, emails, and links (English only).")
@@ -540,6 +562,21 @@ export function SystemDictationSettings({ openVocabulary, controls, native, lang
             onChange={event => void set("keepMicrophoneReady", event.target.checked)} />
         )}
       </SettingRow>
+      <SettingRow icon={AudioLines} title={t("Backup microphone")}
+        detail={t("Also open the built-in mic during dictation when using an external mic. Switch for the rest of the take if the external mic goes silent.")}>
+        {labels => <input {...labels} type="checkbox" role="switch" checked={status.backupMicrophone ?? false} disabled={pending}
+          onChange={event => void set("backupMicrophone", event.target.checked)} />}
+      </SettingRow>
+      {status.screenContextAllowed && <SettingRow icon={AudioLines} title={t("Use names from the focused window")}
+        detail={t("At dictation start, read visible names on this Mac to help local recognition. Requires screen recording permission. The screenshot isn’t saved.")}>
+        {labels => <input {...labels} type="checkbox" role="switch" checked={status.screenContext ?? false} disabled={pending}
+          onChange={event => void set("screenContext", event.target.checked)} />}
+      </SettingRow>}
+      {status.openCodeAudioAllowed && <SettingRow icon={AudioLines} title={t("Paste dictation audio into OpenCode")}
+        detail={t("Include the original microphone recording with the text when pasting into OpenCode Desktop. OpenCode may send audio to its model provider.")}>
+        {labels => <input {...labels} type="checkbox" role="switch" checked={status.pasteAudio ?? false} disabled={pending}
+          onChange={event => void set("pasteAudio", event.target.checked)} />}
+      </SettingRow>}
       <SettingDisclosure icon={Activity} title={t("Audio processing")}>
         <SettingRow icon={Sparkles} title={t("Noise cleanup (StuPASE)")}
           detail={status.noiseCleanup && cleanupStatus === "downloading" ? t("Downloading 2.3 GB. Dictation is available during setup.")
@@ -676,9 +713,11 @@ export function SystemDictationSettings({ openVocabulary, controls, native, lang
           onChange={event => void set("vocabularyMenu", event.target.checked)} />}
       </SettingRow>
       <HistoryStatsSetting status={status} run={run} pending={pending} />
+      <AudioLimitSetting value={status.audioLimit ?? 0} pending={pending}
+        onChange={value => void set("audioLimit", value)} />
     </SettingGroup>
     {error && <p className="dictation-error" role="alert">{error}</p>}
-    <p className="dictation-private"><ShieldCheck size={14} />Dictation runs on this Mac.</p>
+    <p className="dictation-private"><ShieldCheck size={14} />{t("Dictation runs locally unless you enable Gemini in General settings.")}</p>
   </section>
 }
 
@@ -741,6 +780,22 @@ export function SystemDictationWorkspace({ controls, native, settingsContent, ta
       onChange={value => void run({ action: "set", key: "retention", value })} />}>
     <DictationHistoryTab controls={controls} native={native} />
   </DictationWorkspaceShell>
+}
+
+export function AudioLimitSetting({ value, pending, onChange }: {
+  value: number
+  pending: boolean
+  onChange: (value: DictationPreferences["audioLimit"]) => void
+}) {
+  const { t } = useInterfaceLanguage()
+  return <SettingRow icon={Clock} title={t("Dictation audio limit")}
+    detail={t("Keep only the newest recordings for up to 24 hours. Lowering the limit removes older audio immediately and keeps the text.")}>
+    {labels => <select {...labels} value={value} disabled={pending}
+      onChange={event => onChange(Number(event.target.value) as DictationPreferences["audioLimit"])}>
+      <option value="0">{t("No count limit")}</option>
+      {[1, 5, 10, 25, 50, 100].map(limit => <option key={limit} value={limit}>{limit}</option>)}
+    </select>}
+  </SettingRow>
 }
 
 export function HistoryRetention({ value, pending, onChange }: {
@@ -808,6 +863,11 @@ function DictationHistoryTab({ controls, native }: Pick<SettingsProps, "controls
 
   return <section className="dictation-history-tab" aria-label={t("Dictation history")}>
     <DictationHistoryBrowser loadHistory={loadHistory} pending={pending}
+      preview={async text => {
+        const result = await native.request("systemDictation", { action: "tryOutput", text })
+        if (!("steps" in result)) throw new Error(t("Could not preview profiles."))
+        return result
+      }}
       copyHistory={ids => run({ action: "bulkHistory", operation: "copy", ids })}
       deleteHistory={ids => run(ids ? { action: "bulkHistory", operation: "delete", ids } : { action: "clearHistory" })}
       audio={{ playingID: status?.playingHistoryID, stop: stopAudio,
@@ -848,8 +908,59 @@ function HistoryProcessing({ processing }: Pick<DictationHistoryEntry, "processi
   return <div><dt>{t("Processing")}</dt><dd>{summary}</dd></div>
 }
 
-export function DictationHistoryBrowser({ loadHistory, copyHistory, deleteHistory, pending, historyRevision, audio, stats }: {
+function HistoryTransform({ source, preview }: {
+  source: string
+  preview: (text: string) => Promise<DictationOutputPreview>
+}) {
+  const { t } = useInterfaceLanguage()
+  const [output, setOutput] = useState<DictationOutputPreview>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState("")
+  const [copied, setCopied] = useState(false)
+  async function run() {
+    setBusy(true)
+    setError("")
+    setCopied(false)
+    setOutput(undefined)
+    try {
+      setOutput(await preview(source))
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : t("Could not preview profiles."))
+    } finally {
+      setBusy(false)
+    }
+  }
+  async function copy() {
+    if (!output?.text) return
+    try {
+      await navigator.clipboard.writeText(output.text)
+      setCopied(true)
+      setError("")
+    } catch {
+      setError(t("Could not copy the transformed text."))
+    }
+  }
+  if (!source.trim() || source.length > 8000) return null
+  return <details className="dictation-history-original">
+    <summary>{t("Transform and copy")}</summary>
+    <p>{t("Preview the default profile without changing saved history.")}</p>
+    <div className="dictation-row-actions">
+      <Button variant="outline" size="sm" disabled={busy} onClick={() => void run()}>{t("Preview result")}</Button>
+      {output && <Button variant="outline" size="sm" disabled={busy || !output.text}
+        onClick={() => void copy()}>{t(copied ? "Copied" : "Copy result")}</Button>}
+    </div>
+    {error && <p role="alert">{error}</p>}
+    {output && <div aria-live="polite">
+      <p dir="auto" className="dictation-history-text">{output.text}</p>
+      {!!output.skipped?.length && <p>{t("Skipped in preview")} · {output.skipped.join(", ")}</p>}
+      {output.warnings.map((warning, index) => <p key={index}>{warning}</p>)}
+    </div>}
+  </details>
+}
+
+export function DictationHistoryBrowser({ loadHistory, preview, copyHistory, deleteHistory, pending, historyRevision, audio, stats }: {
   loadHistory: (query: string, offset: number) => Promise<DictationHistory>
+  preview: (text: string) => Promise<DictationOutputPreview>
   copyHistory: (ids: string[], text: string) => Promise<boolean>
   deleteHistory: (ids?: string[]) => Promise<boolean>
   pending: boolean
@@ -1098,15 +1209,19 @@ export function DictationHistoryBrowser({ loadHistory, copyHistory, deleteHistor
           </div>
         </header>
         {entry && <div className="dictation-history-detail-body" role="region" aria-label="Transcript and details" tabIndex={0} key={entry.id}>
-          <p className="dictation-history-text" dir="auto">{entry.text}</p>
-          {entry.raw && entry.raw !== entry.text && <details className="dictation-history-original">
-            <summary>Original transcript</summary><p dir="auto">{entry.raw}</p>
-          </details>}
+          <div className="dictation-comparison">
+            <p className="dictation-history-text" dir="auto">{entry.text}</p>
+            {entry.raw && entry.raw !== entry.text && <details className="dictation-history-original">
+              <summary>{t("Original transcript")}</summary><p dir="auto">{entry.raw}</p>
+            </details>}
+          </div>
+          <HistoryTransform preview={preview} source={entry.raw || entry.text} />
           <dl className="dictation-history-meta">
             <div><dt>{t("Application")}</dt><dd dir="auto">{entry.app || "Unknown application"}</dd></div>
             {entry.mode && <div><dt>Output profile</dt><dd dir="auto">{profileName(entry.mode)}</dd></div>}
             <HistoryProcessing processing={entry.processing} />
-            <div><dt>{t("Speech model")}</dt><dd>Rumble2 Flash</dd></div>
+            <div><dt>{t("Speech model")}</dt><dd>{entry.speechEngine === "gemini" ? "Gemini Transcribe 1"
+              : entry.speechEngine === "gemini-local" ? t("Gemini Transcribe 1 and local") : "Rumble2 Flash"}</dd></div>
             <HistoryTiming {...entry} />
           </dl>
         </div>}

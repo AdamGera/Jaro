@@ -1,15 +1,25 @@
 [package]
 name = "jaro-cli"
-version = "0.0.22"
+default-run = "jaro-cli"
+version = "0.0.23"
 edition = "2024"
 rust-version = "1.97"
 publish = false
+
+[features]
+portable-library = []
+
+[[bin]]
+name = "jaro-library"
+path = "src/library.rs"
+required-features = ["portable-library"]
 
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 libc = "0.2"
 plist = "1"
+png = { version = "0.18", default-features = false }
 regex = "1"
 rusqlite = { version = "0.37", features = ["bundled", "functions"] }
 serde = { version = "1", features = ["derive"] }

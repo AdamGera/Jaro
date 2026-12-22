@@ -20,6 +20,8 @@ extern NSString *const JardShowDockIconPreferenceKey;
 BOOL JardShowDockIconEnabled(void);
 
 @interface JardSystemDictation : NSObject
+@property(nonatomic) BOOL openCodeAudioAllowed;
+@property(nonatomic) BOOL screenContextAllowed;
 @property(nonatomic, copy) void (^preferencesChanged)(NSDictionary *status);
 @property(nonatomic, copy) void (^microphonePreferenceChanged)(NSString *uid);
 @property(nonatomic, copy) void (^phaseChanged)(NSString *phase);
@@ -44,6 +46,8 @@ BOOL JardShowDockIconEnabled(void);
 - (void)setSystemAudioRecordingActive:(BOOL)active;
 - (void)setMeetingPasteAction:(void (^)(void))action;
 - (void)setMeetingPasteAvailable:(BOOL)available;
+@property(nonatomic, copy) void (^screenshotShortcut)(NSString *source);
+- (void)showScreenshotResult:(NSString *)error;
 - (void)setAnnotationInput:(JardAnnotationInput)input;
 - (BOOL)annotationEnabled;
 - (void)setAnnotationActive:(BOOL)active;

@@ -23,7 +23,8 @@ typedef struct {
 } ShortcutTrigger;
 
 static DWORD monitor_thread;
-static ShortcutMode mode;
+static ShortcutMode mode, raw_mode;
+static bool separate_raw_mode;
 static ShortcutTrigger triggers[2] = {{.key = VK_LMENU}, {0}};
 static ShortcutTrigger *gesture_trigger = &triggers[0], *tap_trigger;
 static bool mask_chord_alt, mask_chord_win;
@@ -257,17 +258,21 @@ static void end_dictation(UINT event) {
     PostThreadMessageW(monitor_thread, event, 0, 0);
 }
 
+static ShortcutMode gesture_mode(void) {
+    return separate_raw_mode && gesture_trigger == &triggers[1] ? raw_mode : mode;
+}
+
 static bool release_shortcut(DWORD now) {
     if (interrupted) return false;
     if (recording) {
         end_dictation(EVENT_FINISH);
         return true;
     }
-    if (mode == TAP) {
+    if (gesture_mode() == TAP) {
         start_dictation(true);
         return true;
     }
-    if (mode == HOLD || now - pressed_at >= HOLD_MS) {
+    if (gesture_mode() == HOLD || now - pressed_at >= HOLD_MS) {
         tap_armed = false;
         return false;
     }
@@ -697,7 +702,7 @@ static void poll_gesture(void) {
         else
             interrupt_hold();
         held = false;
-    } else if ((mode == HOLD || mode == HOLD_DOUBLE) && !interrupted && !recording
+    } else if ((gesture_mode() == HOLD || gesture_mode() == HOLD_DOUBLE) && !interrupted && !recording
                && GetTickCount() - pressed_at >= HOLD_MS) {
         start_dictation(false);
     }
@@ -948,6 +953,15 @@ bool dictation_activity_name(const char *token, char name[64]) {
     return true;
 }
 
+static bool parse_mode(const char *name, ShortcutMode *out) {
+    if (!strcmp(name, "hold")) *out = HOLD;
+    else if (!strcmp(name, "tap")) *out = TAP;
+    else if (!strcmp(name, "holdDouble")) *out = HOLD_DOUBLE;
+    else if (!strcmp(name, "doubleTap")) *out = DOUBLE_TAP;
+    else return false;
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "record-mouse")) {
         mouse_only = true;
@@ -963,11 +977,7 @@ int main(int argc, char **argv) {
         return monitor_annotation((WORD)key, (UINT)flags);
     }
     if (argc >= 2 && !strcmp(argv[1], "listen")) {
-        if (argc == 2 || !strcmp(argv[2], "hold")) mode = HOLD;
-        else if (!strcmp(argv[2], "tap")) mode = TAP;
-        else if (!strcmp(argv[2], "holdDouble")) mode = HOLD_DOUBLE;
-        else if (!strcmp(argv[2], "doubleTap")) mode = DOUBLE_TAP;
-        else return 2;
+        if (!parse_mode(argc == 2 ? "hold" : argv[2], &mode)) return 2;
         if (argc < 4) return monitor();
         int next = 4;
         if (next < argc && strcmp(argv[next], "--raw")) {
@@ -975,7 +985,9 @@ int main(int argc, char **argv) {
             next += 2;
         }
         if (next < argc) {
-            if (argc != next + 3 || strcmp(argv[next], "--raw") ||
+            separate_raw_mode = argc == next + 4;
+            if ((separate_raw_mode ? !parse_mode(argv[next + 3], &raw_mode) : argc != next + 3)
+                || strcmp(argv[next], "--raw") ||
                 !read_trigger(&triggers[1], argv[next + 1], argv[next + 2]) ||
                 (triggers[0].key == triggers[1].key && triggers[0].modifiers == triggers[1].modifiers))
                 return 2;

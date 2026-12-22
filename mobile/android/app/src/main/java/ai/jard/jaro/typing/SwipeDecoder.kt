@@ -130,11 +130,17 @@ internal class SwipeDecoder(val model: TypingModel, val parameters: Parameters =
         }
         val size get() = texts.size
         companion object {
-            /** A contraction's first word: "do" for "don't", "i" for "i'm". */
-            fun head(contraction: String): String? {
-                if (contraction.endsWith("n't")) return contraction.dropLast(3)
-                val apostrophe = contraction.indexOf('\'')
-                return if (apostrophe > 0) contraction.substring(0, apostrophe) else null
+            /** A contraction's first word: "do" for "don't", "will" for "won't", "i" for "i'm". */
+            fun head(contraction: String): String? = when (val lower = contraction.lowercase(java.util.Locale.ROOT).replace('\u2019', '\'')) {
+                "won't" -> "will"
+                "can't" -> "can"
+                "shan't" -> "shall"
+                "y'all" -> "you"
+                "ain't", "o'clock", "ma'am", "c'mon" -> null
+                else -> {
+                    if (lower.endsWith("n't")) lower.dropLast(3).takeIf { it.isNotEmpty() }
+                    else lower.indexOf('\'').let { if (it > 0) lower.substring(0, it) else null }
+                }
             }
         }
     }
@@ -633,7 +639,7 @@ internal class SwipeReader(private val spatial: SpatialDecoder) {
     /** The readings best first once a rare name or abbreviation costs [NAME_COST] more (iPhone's `SwipeTyping.ranked`):
      * the model's lowercase list holds names ("kent", "ut") a loose swipe of a common word could read as, and they
      * would go in capitalised mid-sentence. Common ones ("john", "york") and your own words cost nothing more, and nor
-     * does any in English, whose model holds SCOWL's names at their own counts. */
+     * does any in English, whose model holds SCOWL's names at their own counts (benchmark/typing/README.md › Swipe typing). */
     fun ranked(candidates: List<SwipeDecoder.Candidate>): List<String> {
         fun rareName(text: String): Boolean {
             // German's capitals list marks its nouns, not names, and English's names are words at their own counts.

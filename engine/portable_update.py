@@ -147,9 +147,87 @@ async def release_json(client, url):
     return json.loads(content)
 
 
+class WindowsDownload(httpx.AsyncByteStream):
+    def __init__(self, process):
+        self.process = process
+
+    async def __aiter__(self):
+        while data := await self.process.stdout.read(64 * 1024):
+            yield data
+        if await self.process.wait():
+            raise httpx.ReadError("The Windows transfer was interrupted.")
+
+    async def aclose(self):
+        if self.process.returncode is None:
+            with suppress(ProcessLookupError):
+                self.process.kill()
+            # Drain pending writes before waiting for completion of the pipe transport.
+            while await self.process.stdout.read(65536):
+                pass
+            await self.process.wait()
+
+
+MODEL_HOSTS = frozenset({
+    "github.com", "release-assets.githubusercontent.com", "huggingface.co", "cas-bridge.xethub.hf.co",
+    "cdn-lfs.hf.co", "cdn-lfs-us-1.hf.co", "cdn-lfs.huggingface.co",
+})
+UPDATE_HOSTS = frozenset({"github.com", "api.github.com", "release-assets.githubusercontent.com"})
+
+
+class WindowsUpdateTransport(httpx.AsyncBaseTransport):
+    """Opt-in WinHTTP. The Rust helper also limits paths separately for each use."""
+
+    def __init__(self, helper, proxy, *, models=False):
+        self.models = models
+        self.helper = helper
+        self.proxy = proxy
+
+    async def handle_async_request(self, request):
+        url = request.url
+        if (request.method != "GET" or url.scheme != "https" or url.userinfo or url.port not in (None, 443)
+                or url.host not in (MODEL_HOSTS if self.models else UPDATE_HOSTS)
+                or not re.fullmatch(r"[A-Za-z0-9.-]+:[0-9]{1,5}", self.proxy)):
+            raise httpx.ProxyError("Invalid Windows proxy or destination.")
+        byte_range = re.fullmatch(r"bytes=([0-9]+)-", request.headers.get("Range", "bytes=0-"))
+        if not byte_range:
+            raise httpx.RequestError("Invalid installer range.")
+        payload = b"\n".join([self.proxy.encode("ascii"), url.host.encode("ascii"), url.raw_path,
+                              byte_range[1].encode("ascii")])
+        if self.models:
+            payload = b"model\n" + payload
+        process = await asyncio.create_subprocess_exec(
+            self.helper, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        stream = WindowsDownload(process)
+        try:
+            process.stdin.write(payload)
+            await process.stdin.drain()
+            process.stdin.close()
+            async with asyncio.timeout(15):
+                head = await process.stdout.readuntil(b"\n\n")
+            status, *lines = head.rstrip().split(b"\n")
+            code = int(status.split()[1])
+            headers = [(key, value.strip()) for key, value in (line.split(b":", 1) for line in lines)]
+            return httpx.Response(code, headers=headers, stream=stream)
+        except BaseException as error:
+            await stream.aclose()
+            if isinstance(error, (ValueError, IndexError, EOFError, OSError, asyncio.LimitOverrunError)):
+                raise httpx.ProxyError("Could not connect through the Windows proxy.") from error
+            raise
+
+
+def release_client(timeout):
+    proxy = os.environ.get("JARO_WINDOWS_UPDATE_PROXY", "").strip()
+    if sys.platform == "win32" and proxy:
+        from engine_paths import WORKSPACE_ROOT
+        transport = WindowsUpdateTransport(WORKSPACE_ROOT / "bin/jaro-update-fetch.exe", proxy)
+        return httpx.AsyncClient(timeout=timeout, trust_env=False, transport=transport)
+    return httpx.AsyncClient(timeout=timeout, trust_env=False)
+
+
 async def latest_release(kind):
     architecture = linux_direct.MACHINE_ARCHITECTURES.get(platform.machine())
-    async with asyncio.timeout(15), httpx.AsyncClient(timeout=10, trust_env=False) as client:
+    async with asyncio.timeout(15), release_client(10) as client:
         version, offer = release_for(await release_json(client, FEED), kind, architecture)
         if offer:
             return version, offer
@@ -173,7 +251,7 @@ class IncompleteTransfer(OSError):
     """The response ended before the advertised download size."""
 
 
-async def installer_bytes(client, url, *, offset=0, size=None):
+async def installer_bytes(client, url, *, offset=0, size=None, models=False):
     headers = {"Accept-Encoding": "identity"}
     if offset:
         headers["Range"] = f"bytes={offset}-"
@@ -182,7 +260,8 @@ async def installer_bytes(client, url, *, offset=0, size=None):
             if response.is_redirect:
                 url = str(response.next_request.url)
                 destination = urlsplit(url)
-                if (destination.scheme != "https" or destination.netloc != "release-assets.githubusercontent.com"
+                hosts = MODEL_HOSTS if models else {"release-assets.githubusercontent.com"}
+                if (destination.scheme != "https" or destination.netloc not in hosts
                         or destination.username or destination.password):
                     raise ValueError("Unexpected installer download location.")
                 continue
@@ -282,7 +361,7 @@ async def stage_installer(release, directory, filename="installer.exe", *, cache
     if not offset:
         partial.unlink(missing_ok=True)
     try:
-        async with asyncio.timeout(600), httpx.AsyncClient(timeout=15, trust_env=False) as client:
+        async with asyncio.timeout(600), release_client(15) as client:
             if offset < release.size:
                 try:
                     offset = await receive_installer(client, release, partial, offset)

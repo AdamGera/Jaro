@@ -38,6 +38,12 @@ class WindowsAnnotationBinding:
     def check_dictation(self, value):
         if self.requested and windows_shortcut_parts(value)[1] == binding_parts(self.shortcut)[1]:
             raise CaptureError("This shortcut is already used for Annotate.")
+        screenshots = getattr(self.dictation.state, "screenshot_bindings", None)
+        if screenshots and any(
+            binding.status()["enabled"] and windows_shortcut_parts(value)[1] == binding_parts(binding.shortcut)[1]
+            for binding in screenshots.bindings
+        ):
+            raise CaptureError("This shortcut is already used for screenshots.")
 
     async def restore(self):
         try:

@@ -4,7 +4,7 @@ Download the matching x64 package for Debian 13 or Ubuntu 24.04 LTS from [GitHub
 
 ## Build from source
 
-Build on Ubuntu 24.04 with Python 3.12 or Debian 13 with Python 3.13. The builder produces an `amd64` or `arm64` package for the machine it runs on. Use the target distribution’s Python and pip, Git, desktop-file-utils, pkg-config, a C compiler, GTK4 and WebKitGTK 6.0 development files, `libx11-dev`, `libxext-dev`, `libwayland-dev`, `libwayland-bin`, `libxkbcommon-dev`, `libpulse-dev`, Bun, Node 24, the Native SDK CLI 0.11.1, and Zig 0.16.0.
+Build on Ubuntu 24.04 with Python 3.12 or Debian 13 with Python 3.13. Install Rust with edition 2024 support for the native media helpers. The builder produces an `amd64` or `arm64` package for the machine it runs on. Use the target distribution’s Python and pip, Git, desktop-file-utils, pkg-config, a C compiler, GTK4 and WebKitGTK 6.0 development files, `libx11-dev`, `libxext-dev`, `libwayland-dev`, `libwayland-bin`, `libxkbcommon-dev`, `libpulse-dev`, Bun, Node 24, the Native SDK CLI 0.11.1, and Zig 0.16.0.
 
 On Debian, install `libgtk4-layer-shell-dev`. On Ubuntu, install `curl`, `meson`, `ninja-build`, and `wayland-protocols`. The Ubuntu build verifies the pinned GTK4 layer-shell 1.0.4 source and bundles the compiled library for its overlay helpers. [GTK4 layer-shell source](https://github.com/wmww/gtk4-layer-shell/tree/v1.0.4)
 

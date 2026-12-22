@@ -18,7 +18,8 @@ internal sealed interface WordsRead {
                     val skipped: List<WordsSkip>) : WordsRead
 }
 
-/** Validates the size, encoding and structure of a Jaro words file. */
+/** Reads a Jaro words file's bytes exactly as docs/specs/jaro-words.md's "Reading, step by step" says. Pure: no
+ * file, log or network. */
 internal object WordsReader {
     const val MAX_BYTES = 8 * 1024 * 1024
     const val FORMAT = "jaro.words"

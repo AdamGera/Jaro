@@ -6,7 +6,9 @@ Include the Jaro build number, operating system and version, and a reproducible 
 
 ## Trust boundaries
 
-Jaro processes recordings and notes locally. First-run model setup and update checks contact their configured download services. The desktop bridge and transcription service use authenticated local control paths. The updater verifies its signed release feed and the candidate bundle before replacement.
+Jaro processes recordings and notes locally by default. First-run model setup and update checks contact their configured download services. The desktop bridge and transcription service use authenticated local control paths. The updater verifies its signed release feed and the candidate bundle before replacement.
+
+[Gemini Transcribe 1](docs/gemini-transcription.md) is optional. Meetings and dictation each require opt-in. The engine sends final audio chunks and selected language codes over HTTPS to Google. The workspace sends a user-entered key to the local engine for verification and storage. Only the engine retrieves the saved key, from the OS credential store or its launch environment. The settings API returns the credential source and switches. It never returns a key. Treat the workspace cookie as sensitive because an authorized workspace can turn on hosted processing.
 
 The mobile keyboards process speech on the device. The [mobile privacy guide](mobile/PRIVACY.md) describes microphone access, iOS Full Access, local typing data, and optional model downloads.
 

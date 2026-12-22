@@ -31,7 +31,7 @@ final class FullKeyboardEngine {
     private(set) var shift = ShiftStateMachine()
     var layerState = KeyboardLayerState()
     private(set) var field: KeyboardFieldKind = .text
-    private(set) var touches: [Int: ActiveTouch] = [:]
+    var touches: [Int: ActiveTouch] = [:]
     /// Touch ids in the order they went down.
     private var touchOrder: [Int] = []
     var lastSpaceAt: TimeInterval?
@@ -90,7 +90,13 @@ final class FullKeyboardEngine {
     let autocorrect: AutocorrectEngine
     /// Learn how I type (Experiments); nil while off.
     var journal: TypingJournal? {
-        didSet { syncLearning() }
+        didSet {
+            if journal == nil {
+                autocorrect.applyLearning(TypingLearning(), partner: TypingLearning())
+            } else {
+                syncLearning()
+            }
+        }
     }
 
     private var learning: TypingJournal? {
@@ -166,6 +172,15 @@ final class FullKeyboardEngine {
     /// Settings › Experiments › Quick accents (off by default): a held letter's callout opens
     /// on its language's preferred accent (`AccentCatalog.primaryVariant`, Spanish "o" → "ó"),
     /// so letting go types it; sliding into another cell still picks that one.
+    /// Settings › Labs › No comma key: the comma goes and the period stays (KeyboardLayout).
+    var noCommaKey = false {
+        didSet { if noCommaKey != oldValue { rebuildLayout(cause: "no_comma_key") } }
+    }
+
+    /// Settings › Labs › Punctuation on the period key (off by default): a held period on the
+    /// letters page offers `?` and `!` beside `…` (`AccentCatalog.options`), as SwiftKey's
+    /// does and as Android's period already holds them.
+    var periodPunctuation = false
     var quickAccentsEnabled = false
     var keyFlicksEnabled = true
     /// Whether the keys have the number row's band: its switch is on and this is an iPhone (the
@@ -205,6 +220,13 @@ final class FullKeyboardEngine {
     /// switches language (`onLanguageSwipe`) and the cursor slides once the space bar is held
     /// (`trackpadHoldDelay`), as on SwiftKey. With one, a slide before the hold is still a tap.
     var switchesLanguage = false
+    /// Settings › Labs › Hold space to dictate: a still hold on the space bar starts a dictation
+    /// where it moves the cursor (`holdSpace`), and a slide before the hold still switches
+    /// language. Off, the hold is Apple's trackpad.
+    var holdSpaceDictates = false
+    /// Called when a hold on the space bar should dictate (`holdSpaceDictates`), as the Jaro key's
+    /// own hold does.
+    var onHoldSpaceDictate: (() -> Void)?
     private(set) var layout = KeyboardLayout(width: 375)
 
     var clock: () -> TimeInterval = { CACurrentMediaTime() }
@@ -545,8 +567,12 @@ final class FullKeyboardEngine {
         let dx = touch.point.x - touch.startPoint.x
         let dy = touch.point.y - touch.startPoint.y
         guard (dx * dx + dy * dy).squareRoot() <= Self.accentSlop else { return false }
-        guard let options = AccentCatalog.options(for: base, uppercase: isUppercase, language: layout.language, letters: layout.letters),
-              options.count > 1 else { return false }
+        // The 123 and #+= pages keep their own lists: the lab is the letters page's period.
+        let punctuationOnPeriod = periodPunctuation && layerState.layer == .letters
+        guard let options = AccentCatalog.options(
+            for: base, uppercase: isUppercase, language: layout.language, letters: layout.letters,
+            periodPunctuation: punctuationOnPeriod
+        ), options.count > 1 else { return false }
         if let cell = layout.metrics.accentCellWidth {
             // Docked on an iPad: Apple's iPad menu, two rows, in place of the iPhone's arrangement.
             let arrangement = AccentMenu.padArrangement(options, opensLeft: touch.key.frame.midX > layout.width * 0.52)
@@ -554,7 +580,10 @@ final class FullKeyboardEngine {
                 for: touch.key.frame, arrangement: arrangement, in: layout.width, horizontalInset: layout.horizontalInset,
                 cellWidth: cell, cellHeight: AccentMenu.padCellHeight
             )
-        } else if let arrangement = AccentCatalog.arrangement(for: base, uppercase: isUppercase, language: layout.language, letters: layout.letters) {
+        } else if let arrangement = AccentCatalog.arrangement(
+            for: base, uppercase: isUppercase, language: layout.language, letters: layout.letters,
+            periodPunctuation: punctuationOnPeriod
+        ) {
             activeAccentMenu = AccentMenu.build(
                 for: touch.key.frame,
                 arrangement: arrangement,
@@ -764,6 +793,9 @@ final class FullKeyboardEngine {
                     TypingLogField("step", .int(step)),
                 ])
                 onLanguageSwipe?(step)
+            } else if touch.heldToDictate {
+                // The hold dictated instead of typing: the dictation puts its own words in.
+                typingLog?.ui("space_hold_end", [TypingLogField("id", .int(id))])
             } else if !touch.committed {
                 typeSpace(at: CGPoint(x: layout.unsplitX(touch.startPoint.x), y: touch.startPoint.y))
             }
@@ -1343,9 +1375,12 @@ final class FullKeyboardEngine {
     /// Hands what the journal learned (typos, rejected corrections) to autocorrect;
     /// nothing while Learn how I type is off.
     private func syncLearning() {
+        // Clear once when learning is disabled. Refreshing suggestions without
+        // a journal must not replace an explicitly supplied learning snapshot.
+        guard let journal else { return }
         autocorrect.applyLearning(
-            journal?.typingLearning(for: autocorrect.language) ?? TypingLearning(),
-            partner: journal?.typingLearning(for: autocorrect.partner?.language) ?? TypingLearning()
+            journal.typingLearning(for: autocorrect.language),
+            partner: autocorrect.partner.map { journal.typingLearning(for: $0.language) }
         )
     }
 
@@ -1539,6 +1574,7 @@ final class FullKeyboardEngine {
             joinsUnfoldedKeyboard: joinsUnfoldedKeyboard,
             dvorakPunctuation: dvorakPunctuation,
             commaPeriodKeys: commaPeriodKeys,
+            noCommaKey: noCommaKey,
             availableHeight: availableHeight
         )
         autocorrect.setKeys(layout.language, letters: layout.letters)

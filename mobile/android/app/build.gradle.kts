@@ -15,6 +15,20 @@ plugins {
 }
 
 // Resolved at build time only. A clean install works with airplane mode on.
+val soundAssets = layout.buildDirectory.dir("generated/sounds/assets")
+val prepareDictationSounds by tasks.registering(Sync::class) {
+    from(rootProject.file("../../desktop/assets/dictation-sounds")) {
+        include("*/*.wav")
+        exclude("*/success.wav")
+        into("sounds")
+    }
+    from(rootProject.file("../../desktop/assets/dictation-sounds")) {
+        include("start.wav", "stop.wav", "cancel.wav")
+        into("sounds/classic")
+    }
+    into(soundAssets)
+}
+
 val modelAssets = layout.buildDirectory.dir("generated/whisper/assets")
 val modelRevision = "5359861c739e955e79d9a303bcbc70fb988958b1"
 val modelSha256 = "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7"
@@ -153,8 +167,9 @@ android {
         applicationId = "ai.jard.jaro"
         minSdk = 31
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.0.12"
+        versionCode = 3
+        versionName = "0.0.23"
+        buildConfigField("boolean", "DIAGNOSTICS", "false")
         buildConfigField("boolean", "RUMBLE2_ENABLED", (rumbleLibrary != null).toString())
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild.cmake {
@@ -210,6 +225,7 @@ android {
     buildFeatures { compose = true; buildConfig = true }
     androidResources { noCompress += listOf("bin", "jarotm", "valid", "capitals", "spellings") }
     sourceSets["main"].assets.srcDir(modelAssets)
+    sourceSets["main"].assets.srcDir(soundAssets)
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -257,6 +273,7 @@ val verifyTypingModels by tasks.registering {
     }
 }
 tasks.named("preBuild").configure {
+    dependsOn(prepareDictationSounds)
     dependsOn(prepareSpeechModel, verifyInter, verifyTypingModels)
     if (rumbleLibrary != null) dependsOn(verifyRumbleLibrary, copyRumbleNotices)
 }

@@ -16,12 +16,14 @@ from portable_calls import meeting_capture_phase
 
 logger = logging.getLogger(__name__)
 COMMANDS = {"open", "record", "stop", "copy", "quit"}
+SPEECH_MODELS = ("rumble", "cohere-nano", "cohere")
 UPDATE_COMMANDS = {"check", "restart", "download"}
 
 
 class MeetingTray:
     def __init__(self, state, directory, busy, latest, copy, *, restart=None, meetings=True,
-                 shutdown_busy=None):
+                 shutdown_busy=None, switch_model=None):
+        self.switch_model = switch_model
         self.state = state
         self.directory = directory
         self.busy = busy
@@ -76,6 +78,20 @@ class MeetingTray:
             pid = 0
         return phase, can_copy, pid, self.update_view()
 
+    def model_view(self):
+        # Three availability bits and three check marks. No model downloads or
+        # directory polling on the tray's idle refresh path.
+        if not self.switch_model:
+            return 0
+        selected = self.state.speech_model
+        available = getattr(self.state, "tray_models", ())
+        mask = sum(1 << i for i, model in enumerate(SPEECH_MODELS) if model in available)
+        if selected in SPEECH_MODELS:
+            mask |= 8 << SPEECH_MODELS.index(selected)
+        if self.state.speech_model_setup or self.state.draining or self.busy():
+            mask |= 64
+        return mask
+
     def update_view(self):
         updater = getattr(self.state, "portable_updater", None)
         if self.restart is None or updater is None:
@@ -97,6 +113,15 @@ class MeetingTray:
             (self.directory / "open").touch()
 
     def submit(self, command):
+        if command.startswith("model-"):
+            model = command[6:]
+            if model not in SPEECH_MODELS:
+                return
+            flags = self.model_view()
+            bit = 1 << SPEECH_MODELS.index(model)
+            if flags & bit and not flags & (64 | (bit << 3)):
+                self.switch_model(model)
+            return
         if command in UPDATE_COMMANDS:
             if (self.update_job is None or self.update_job.done()) and command == self.update_view():
                 self.update_job = asyncio.create_task(self.update(command))
@@ -192,10 +217,10 @@ async def windows_tray(tray):
         tray.available(True)
         previous = None
         while child.returncode is None:
-            view = tray.view()
+            view = (*tray.view(), tray.model_view())
             if view != previous:
-                phase, can_copy, pid, update = view
-                child.stdin.write(f"{phase} {int(can_copy)} {pid} {update}\n".encode("ascii"))
+                phase, can_copy, pid, update, models = view
+                child.stdin.write(f"{phase} {int(can_copy)} {pid} {update} {models}\n".encode("ascii"))
                 await child.stdin.drain()
                 previous = view
             try:

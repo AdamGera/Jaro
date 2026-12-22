@@ -1,10 +1,23 @@
 # Windows x64 desktop package
 
+## Optional proxy for updates
+
+On a managed Windows network, set `JARO_WINDOWS_UPDATE_PROXY` to the trusted intranet HTTP proxy’s `host:port` before launching Jaro. Only use a proxy authorized by your organization. Windows may use your signed-in identity after a proxy challenge. The update helper requests Negotiate first and can use NTLM if that is the only supported choice. It leaves the [Windows intranet logon policy](https://learn.microsoft.com/en-us/windows/win32/winhttp/authentication-in-winhttp#automatic-logon-policy) in force for that retry. Leave the variable unset for the regular update client.
+
+This setting covers Jaro release checks and installer downloads. Redirect restrictions, installer checksums and publisher verification still apply.
+
+### Optional proxy for model downloads
+
+Set `JARO_WINDOWS_MODEL_PROXY` separately to a trusted intranet HTTP proxy in the same `host:port` format. The model installer uses the same Windows sign-in flow for pinned speech, speaker, cleanup and local writing assets. It accepts a limited set of GitHub and Hugging Face destinations. A rejected redirect or proxy failure stops the transfer. Retry to resume a partial file. The installer checks the expected byte count and SHA-256 digest before installing the file.
+
+Neither variable configures transcription providers or user scripts. Leave both unset to keep the standard download clients.
+
+
 This installer targets Windows 11 x64 and installs for the current user. Jaro uses the system Microsoft Edge WebView2 Evergreen runtime. If it is missing, the launcher can open Microsoft's download page. [Microsoft Edge WebView2 downloads](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section)
 
 The speech runtime requires the Microsoft Visual C++ x64 Redistributable. If it is missing, the launcher can open Microsoft's download page. [Microsoft Visual C++ downloads](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
 
-Build the web workspace with `bun install --frozen-lockfile` and `bun run build`. Use Native SDK CLI 0.11.1 and Zig 0.16.0 for the desktop host.
+Build the web workspace with `bun install --frozen-lockfile` and `bun run build`. Use Native SDK CLI 0.11.1, Zig 0.16.0 and Rust with edition 2024 support for the desktop host. On a Unix build machine install the Rust target with `rustup target add x86_64-pc-windows-gnu`.
 
 ```sh
 python desktop/portable/build.py windows

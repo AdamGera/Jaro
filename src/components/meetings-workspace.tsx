@@ -68,7 +68,7 @@ export function MeetingsWorkspace({
   tab?: "recordings" | "settings"
   onTabChange?: (tab: "recordings" | "settings") => void
 }) {
-  const { t, locale } = useInterfaceLanguage()
+  const { t, locale, language } = useInterfaceLanguage()
   const [internalTab, setInternalTab] = useState<"recordings" | "settings">("recordings")
   const activeTab = settingsContent ? (controlledTab ?? internalTab) : "recordings"
   const setTab = (next: string) => {
@@ -96,7 +96,7 @@ export function MeetingsWorkspace({
   const importDisabled = busy || importing || saving || pending ||
     (native ? !meeting || meeting.busy || !!options?.busy : !portable?.canStart)
   const dateFormat = new Intl.DateTimeFormat(locale, { dateStyle: "medium" })
-  const timeFormat = meetingTimeFormat(locale)
+  const timeFormat = meetingTimeFormat(locale, language?.clock)
   const now = new Date()
   const today = midnight(now)
   const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime()

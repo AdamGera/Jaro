@@ -10,7 +10,7 @@
 #import <ImageIO/ImageIO.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
-static NSData *screenshotJPEG(CGImageRef image) {
+NSData *JardScreenshotJPEG(CGImageRef image) {
     if (!image || CGImageGetWidth(image) > 1600 || CGImageGetHeight(image) > 1600) return nil;
     for (NSNumber *quality in @[@.90, @.68, @.46, @.28]) {
         NSMutableData *bytes = NSMutableData.data;
@@ -251,7 +251,12 @@ static NSVisualEffectView *annotationSurface(NSRect frame) {
     forStream:(SCStream *)stream { self.select(filter); }
 @end
 
-@interface JardAnnotation () <SCStreamDelegate, SCRecordingOutputDelegate>
+@interface JardAnnotation () <SCStreamDelegate, SCRecordingOutputDelegate, AVCaptureFileOutputRecordingDelegate>
+@property(nonatomic, strong) AVCaptureSession *cameraSession;
+@property(nonatomic, strong) AVCaptureMovieFileOutput *cameraWriter;
+@property(nonatomic, strong) dispatch_queue_t cameraQueue;
+@property(nonatomic) BOOL cameraPending, cameraStopping, awaitingCamera;
+@property(nonatomic, strong) NSNumber *cameraStartMs;
 @property(nonatomic, copy) JardDictationSend send;
 @property(nonatomic, copy) JardDictationReply screenshotReply;
 @property(nonatomic, copy) void (^changed)(NSDictionary *);
@@ -381,14 +386,23 @@ static NSString *const annotationAudioPreference = @"JaroAnnotationAudio";
 
 - (void)takeScreenshot:(NSString *)source reply:(JardDictationReply)reply {
     if (self.busy || self.closed) { reply(nil, @"Finish the current screen capture first."); return; }
-    if (![@[@"area", @"window", @"display"] containsObject:source]) {
+    if (![@[@"area", @"window", @"display", @"full"] containsObject:source]) {
         reply(nil, @"Choose an area, window, or display to capture.");
         return;
     }
     self.screenshotReply = reply;
     self.identifier = NSUUID.UUID.UUIDString.lowercaseString;
-    self.source = source;
-    [self beginSource:self.identifier quartzPointer:nil reply:nil];
+    BOOL full = [source isEqual:@"full"];
+    self.source = full ? @"display" : source;
+    NSValue *pointer = nil;
+    if ((full || [source isEqual:@"area"]) && CGPreflightScreenCaptureAccess()) {
+        CGEventRef cursor = CGEventCreate(NULL);
+        if (cursor) {
+            pointer = [NSValue valueWithPoint:CGEventGetLocation(cursor)];
+            CFRelease(cursor);
+        }
+    }
+    [self beginSource:self.identifier quartzPointer:pointer reply:nil];
 }
 
 - (void)finishScreenshot:(NSString *)jpeg error:(NSString *)error {
@@ -456,7 +470,7 @@ static NSString *const annotationAudioPreference = @"JaroAnnotationAudio";
         [self authorizePhone:identifier reply:reply];
         return;
     }
-    if (pointer && [self.source isEqual:@"display"]) {
+    if (pointer && ([self.source isEqual:@"display"] || (self.screenshotReply && [self.source isEqual:@"area"]))) {
         [self beginDisplayAtPoint:pointer.pointValue identifier:identifier reply:reply];
     } else if ([self.source isEqual:@"window"]) {
         [self beginWindowSelection:identifier reply:reply];
@@ -1011,7 +1025,7 @@ static NSScreen *screenForAnnotationWindow(NSRect target) {
     void (^capture)(SCContentFilter *) = ^(SCContentFilter *selection) {
         if (![self.identifier isEqual:identifier]) return;
         [SCScreenshotManager captureImageWithFilter:selection configuration:configuration completionHandler:^(CGImageRef frame, NSError *error) {
-            NSData *image = error ? nil : screenshotJPEG(frame);
+            NSData *image = error ? nil : JardScreenshotJPEG(frame);
             NSString *failure = error.localizedDescription ?: @"Could not prepare the screenshot.";
             NSString *jpeg = [image base64EncodedStringWithOptions:0];
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -1029,6 +1043,90 @@ static NSScreen *screenForAnnotationWindow(NSRect target) {
     });
 }
 
+- (void)prepareCamera:(dispatch_block_t)ready {
+    if (!self.includeCamera) { ready(); return; }
+    NSString *identifier = self.identifier;
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL allowed) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![self.identifier isEqual:identifier] || ![self.phase isEqual:@"starting"]) return;
+            if (!allowed) { [self fail:@"Allow Camera in System Settings or record without the camera." keepMovie:NO]; return; }
+            AVCaptureSession *session = AVCaptureSession.new;
+            AVCaptureMovieFileOutput *writer = AVCaptureMovieFileOutput.new;
+            self.cameraQueue = dispatch_queue_create("ai.jard.jaro.camera", DISPATCH_QUEUE_SERIAL);
+            self.cameraSession = session;
+            dispatch_async(self.cameraQueue, ^{
+                AVCaptureDevice *device = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
+                AVCaptureDeviceInput *input = device ? [AVCaptureDeviceInput deviceInputWithDevice:device error:nil] : nil;
+                if (input && [session canAddInput:input]) {
+                    [session addInput:input];
+                    if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720])
+                        session.sessionPreset = AVCaptureSessionPreset1280x720;
+                    if ([session canAddOutput:writer]) {
+                        [session addOutput:writer];
+                        [session startRunning];
+                    }
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (session != self.cameraSession || ![self.phase isEqual:@"starting"]) return;
+                    if (!session.running) { [self fail:@"Camera unavailable. Check the camera or record without it." keepMovie:NO]; return; }
+                    self.cameraWriter = writer;
+                    ready();
+                });
+            });
+        });
+    }];
+}
+
+- (void)startCamera {
+    AVCaptureMovieFileOutput *writer = self.cameraWriter;
+    if (!writer) return;
+    self.cameraPending = YES;
+    NSURL *file = [self.directory URLByAppendingPathComponent:@"Camera.mov"];
+    dispatch_async(self.cameraQueue, ^{ [writer startRecordingToOutputFileURL:file recordingDelegate:self]; });
+}
+
+- (void)captureOutput:(AVCaptureFileOutput *)output didStartRecordingToOutputFileAtURL:(NSURL *)url
+      fromConnections:(NSArray<AVCaptureConnection *> *)connections {
+    double elapsed = CMTimeGetSeconds(output.recordedDuration);
+    double start = NSProcessInfo.processInfo.systemUptime - (isfinite(elapsed) && elapsed > 0 ? elapsed : 0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (output != self.cameraWriter) return;
+        self.cameraStartMs = @(llround(fmax(0, start - self.ink.startTime) * 1000));
+    });
+}
+
+- (void)captureOutput:(AVCaptureFileOutput *)output didFinishRecordingToOutputFileAtURL:(NSURL *)url
+      fromConnections:(NSArray<AVCaptureConnection *> *)connections error:(NSError *)error {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (output != self.cameraWriter) return;
+        self.cameraPending = NO;
+        if (error && ![error.userInfo[AVErrorRecordingSuccessfullyFinishedKey] boolValue]) self.cameraStartMs = nil;
+        if (!self.cameraStopping && [self.phase isEqual:@"recording"])
+            [self state:@"recording" message:@"Camera stopped. The screen recording continues."];
+        if (self.awaitingCamera) [self submitAnnotation];
+    });
+}
+
+- (void)stopCamera {
+    AVCaptureSession *session = self.cameraSession;
+    AVCaptureMovieFileOutput *writer = self.cameraWriter;
+    if (!session || self.cameraStopping) return;
+    self.cameraStopping = YES;
+    dispatch_async(self.cameraQueue, ^{
+        if (writer.recording) [writer stopRecording];
+        [session stopRunning];
+    });
+    if (self.cameraPending) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (session == self.cameraSession && self.cameraPending) {
+                self.cameraPending = NO;
+                self.cameraStartMs = nil;
+                if (self.awaitingCamera) [self submitAnnotation];
+            }
+        });
+    }
+}
+
 - (void)startScreenStream:(SCContentFilter *)filter screen:(NSScreen *)screen target:(NSRect)target
     crop:(CGRect)sourceRect sizingFilter:(SCContentFilter *)sizingFilter {
     if (![self prepareMovie:self.compositeInk ? @"Screen capture.mp4" : @"Screen annotation.mp4"]) return;
@@ -1041,7 +1139,8 @@ static NSScreen *screenForAnnotationWindow(NSRect target) {
     double scale = fmin(1, 2560 / fmax(width, height));
     configuration.width = (size_t)fmax(2, floor(width * scale / 2) * 2);
     configuration.height = (size_t)fmax(2, floor(height * scale / 2) * 2);
-    configuration.minimumFrameInterval = CMTimeMake(1, 30);
+    configuration.minimumFrameInterval = CMTimeMake(1, self.reducedFrameRate ? 30 : 60);
+    configuration.colorSpaceName = kCGColorSpaceITUR_709;
     configuration.queueDepth = 5;
     configuration.showsCursor = YES;
     configuration.captureMicrophone = NO;
@@ -1054,6 +1153,10 @@ static NSScreen *screenForAnnotationWindow(NSRect target) {
     }
     SCRecordingOutputConfiguration *file = SCRecordingOutputConfiguration.new;
     file.outputURL = self.movie;
+    if (self.useHEVC && ![file.availableVideoCodecTypes containsObject:AVVideoCodecTypeHEVC]) {
+        [self fail:@"HEVC is unavailable. Choose H.264." keepMovie:NO]; return;
+    }
+    file.videoCodecType = self.useHEVC ? AVVideoCodecTypeHEVC : AVVideoCodecTypeH264;
     file.outputFileType = AVFileTypeMPEG4;
     self.recording = [[SCRecordingOutput alloc] initWithConfiguration:file delegate:self];
     self.stream = [[SCStream alloc] initWithFilter:filter configuration:configuration delegate:self];
@@ -1063,13 +1166,15 @@ static NSScreen *screenForAnnotationWindow(NSRect target) {
     }
     [self preparePanels:screen target:target];
     NSString *identifier = self.identifier;
-    [self prepareNarration:^{
-        self.screenStartRequested = YES;
-        [self.stream startCaptureWithCompletionHandler:^(NSError *failure) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (![self.identifier isEqual:identifier]) return;
-                if (failure) [self fail:failure.localizedDescription keepMovie:NO];
-            });
+    [self prepareCamera:^{
+        [self prepareNarration:^{
+            self.screenStartRequested = YES;
+            [self.stream startCaptureWithCompletionHandler:^(NSError *failure) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (![self.identifier isEqual:identifier]) return;
+                    if (failure) [self fail:failure.localizedDescription keepMovie:NO];
+                });
+            }];
         }];
     }];
 }
@@ -1321,6 +1426,7 @@ static unsigned annotationModifiers(CGEventFlags flags) {
         NSTimeInterval elapsed = CMTimeGetSeconds(recordingOutput.recordedDuration);
         self.ink.startTime = NSProcessInfo.processInfo.systemUptime - (isfinite(elapsed) && elapsed > 0 ? elapsed : 0);
         [self.controls orderFrontRegardless];
+        [self startCamera];
         NSScreen *controlScreen = self.controls.screen ?: NSScreen.mainScreen;
         if (controlScreen) {
             [self placeControlsOnScreen:controlScreen target:self.overlay.frame];
@@ -1524,6 +1630,7 @@ static unsigned annotationModifiers(CGEventFlags flags) {
         return [self cancel];
     }
     if (![self.phase isEqual:@"recording"] && ![self.phase isEqual:@"starting"]) return NO;
+    [self stopCamera];
     [self endNarration];
     [self hideRecordingControls];
     [self state:@"saving" message:self.recordingMicrophone
@@ -1551,6 +1658,7 @@ static unsigned annotationModifiers(CGEventFlags flags) {
         [self state:@"cancelling" message:@"Discarding the annotation…"];
         return YES;
     }
+    [self stopCamera];
     if (self.narrationRequested) [self endNarration];
     if (self.phone) {
         [self hideRecordingControls];
@@ -1586,6 +1694,7 @@ static unsigned annotationModifiers(CGEventFlags flags) {
 }
 
 - (void)finishMovieWithMissingReason:(NSString *)reason stopStream:(BOOL)stopStream {
+    [self stopCamera];
     [self endNarration];
     [self hideRecordingControls];
     [self state:@"saving" message:@"Checking the captured video…"];
@@ -1656,6 +1765,8 @@ static unsigned annotationModifiers(CGEventFlags flags) {
 }
 
 - (void)submitAnnotation {
+    if (self.cameraPending) { self.awaitingCamera = YES; return; }
+    self.awaitingCamera = NO;
     if (!self.narrationFinished) {
         self.awaitingNarration = YES;
         [self endNarration];
@@ -1672,6 +1783,8 @@ static unsigned annotationModifiers(CGEventFlags flags) {
     NSURL *media = self.missingVideo ? self.narration : self.movie;
     NSMutableDictionary *payload = [@{@"id": identifier, @"path": media.path, @"languages": self.languages ?: @[],
         @"assets": @YES, @"routeOrigin": self.routingOrigin ?: @{}} mutableCopy];
+    if (!self.missingVideo && self.cameraStartMs) payload[@"cameraStartMs"] = self.cameraStartMs;
+    BOOL cameraMissing = self.includeCamera && !payload[@"cameraStartMs"];
     if (self.missingVideo) payload[@"narrationOnly"] = @YES;
     else if (self.narration) payload[@"narration"] = self.narration.path;
     self.send(@"jard.importAnnotation", payload, ^(id result, NSString *error) {
@@ -1680,7 +1793,7 @@ static unsigned annotationModifiers(CGEventFlags flags) {
         self.sessionID = result[@"id"];
         NSImage *preview = self.savedPreview;
         NSDictionary *routing = [result[@"routing"] isKindOfClass:NSDictionary.class] ? result[@"routing"] : nil;
-        [self conclude:@"finished" message:self.missingVideo ? @"Annotation saved with narration and no video." : @"Annotation saved to Sessions."];
+        [self conclude:@"finished" message:self.missingVideo ? @"Annotation saved with narration and no video." : cameraMissing ? @"Screen saved without camera footage." : @"Annotation saved to Sessions."];
         if (self.saved) self.saved(self.sessionID, preview, routing);
     });
 }
@@ -1731,6 +1844,13 @@ static unsigned annotationModifiers(CGEventFlags flags) {
 }
 
 - (void)reset {
+    [self stopCamera];
+    self.cameraSession = nil;
+    self.cameraWriter = nil;
+    self.cameraQueue = nil;
+    self.cameraStartMs = nil;
+    self.cameraStopping = self.cameraPending = self.awaitingCamera = NO;
+    self.includeCamera = self.reducedFrameRate = self.useHEVC = NO;
     self.screenshotReply = nil;
     self.keyboardGeneration++;
     [self closeDiscardPrompt];

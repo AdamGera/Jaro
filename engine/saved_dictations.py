@@ -1,5 +1,7 @@
 """Read the persisted macOS dictation history without starting Jard."""
+import ctypes
 from datetime import datetime, timezone
+import json
 import math
 import os
 from pathlib import Path
@@ -231,6 +233,32 @@ def _versioned_entry(entry, raw):
     return result
 
 
+def compare_history(entries, include_raw, worker):
+    """Use the same Rust edit ranges as the Mac CLI, without loading the speech stack."""
+    try:
+        compare = ctypes.CDLL(str(worker)).jaro_history_diff
+    except (OSError, AttributeError) as failure:
+        raise RuntimeError("History comparison requires the Jaro desktop helpers.") from failure
+    size = ctypes.c_size_t
+    edit = size * 4
+    compare.argtypes = (ctypes.c_char_p, size, ctypes.c_char_p, size, ctypes.POINTER(edit), size)
+    compare.restype = ctypes.c_ssize_t
+    # The Rust alignment table has at most 65,536 cells. The shorter axis
+    # has at most 255 tokens, so there can be at most 256 separated edits.
+    ranges = (edit * 256)()
+    for entry in entries:
+        raw = entry.get("raw_text") if include_raw else entry.pop("raw_text", None)
+        if not raw:
+            entry["changes"] = None
+            continue
+        before, after = raw.encode(), entry["final_text"].encode()
+        count = compare(before, len(before), after, len(after), ranges, len(ranges))
+        if not 0 <= count <= len(ranges):
+            raise RuntimeError("Unable to compare this history entry.")
+        entry["changes"] = [{"byteOffset": a, "removed": before[a:b].decode(), "inserted": after[c:d].decode()}
+                            for a, b, c, d in ranges[:count]]
+
+
 def render_history(result):
     parts = []
     for entry in result["entries"]:
@@ -238,6 +266,16 @@ def render_history(result):
         labels = " · ".join(filter(None, (entry["application"], entry["mode"])))
         heading = date.isoformat(timespec="seconds")
         lines = [f"{heading}  {labels}" if labels else heading, entry["final_text"]]
+        if "changes" in entry:
+            if entry["changes"] is None:
+                lines.append("Original unavailable")
+            elif not entry["changes"]:
+                lines.append("Unchanged")
+            else:
+                for change in entry["changes"]:
+                    removed = json.dumps(change["removed"], ensure_ascii=False)
+                    inserted = json.dumps(change["inserted"], ensure_ascii=False)
+                    lines.append(f"{removed} → {inserted}")
         if entry.get("raw_text") is not None:
             lines.extend(("Original transcript", entry["raw_text"]))
         if "snippet" in entry:

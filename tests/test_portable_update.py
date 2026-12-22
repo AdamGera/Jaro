@@ -231,6 +231,121 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
 
+    async def test_opt_in_windows_download_preserves_range_and_checks_redirects(self):
+        from portable_update import WindowsUpdateTransport
+
+        transport = WindowsUpdateTransport("fixture.exe", "office.example:3128")
+        url = "https://github.com/AdamGera/Jaro/releases/download/v1.0.0/setup.exe"
+        def child(content):
+            stdout = asyncio.StreamReader()
+            stdout.feed_data(content)
+            stdout.feed_eof()
+            return SimpleNamespace(stdin=Mock(drain=AsyncMock()), stdout=stdout, wait=AsyncMock(return_value=0),
+                                   returncode=0)
+
+        destination = b"https://release-assets.githubusercontent.com/asset?signature=example"
+        redirect = child(b"HTTP/1.1 302 Found\nLocation: " + destination + b"\n\n")
+        asset = child(b"HTTP/1.1 206 Partial Content\nContent-Range: bytes 3-5/6\n\nxyz")
+        bad = child(b"HTTP/1.1 302 Found\nLocation: https://not-github.invalid/asset\n\n")
+        with patch("portable_update.asyncio.create_subprocess_exec", side_effect=[redirect, asset, bad, child(b"")]) as spawn:
+            async with httpx.AsyncClient(transport=transport) as client:
+                received = [chunk async for chunk in installer_bytes(client, url, offset=3, size=6)]
+                self.assertEqual(received, [b"xyz"])
+                asset.stdin.write.assert_called_once_with(b"office.example:3128\nrelease-assets.githubusercontent.com\n/asset?signature=example\n3")
+                with self.assertRaisesRegex(ValueError, "Unexpected installer"):
+                    _ = [part async for part in installer_bytes(client, url)]
+                with self.assertRaises(httpx.ProxyError):
+                    await client.get(url)
+                for invalid in ("http://github.com/a", "https://test.invalid", "https://github.com:444/a",
+                                "https://user:pass@github.com/"):
+                    with self.assertRaises(httpx.ProxyError):
+                        await client.get(invalid)
+                self.assertEqual(spawn.await_count, 4)
+                for call in spawn.await_args_list:
+                    self.assertEqual(call.args, ("fixture.exe",))
+
+    async def test_windows_model_proxy_resumes_only_verified_ranges_and_bounds_downloads(self):
+        setup = run_path(str(Path(__file__).resolve().parents[1] / "desktop/build-tools/model_setup.py"))
+        transfer = setup["windows_transfer"]
+        item = {"url": "https://huggingface.co/Reson8/Rumble-2-Flash/resolve/rev/config.json", "size": 6}
+        proxy = "office.example:3128"
+
+        def response(head, body=b""):
+            stdout = asyncio.StreamReader()
+            stdout.feed_data(b"HTTP/1.1 " + head + b"\n\n" + body)
+            stdout.feed_eof()
+            return SimpleNamespace(stdin=Mock(drain=AsyncMock()), stdout=stdout, wait=AsyncMock(return_value=0),
+                                   returncode=0)
+
+        redirect = response(b"302 Found\nLocation: https://cas-bridge.xethub.hf.co/xet-bridge-us/key?token=test")
+        asset = response(b"206 Partial Content\nContent-Range: bytes 3-5/6", b"def")
+        refused = response(b"200 OK", b"abcdef")
+        wrong = response(b"206 Partial Content\nContent-Range: bytes 2-5/6", b"cdef")
+        hostile = response(b"302 Found\nLocation: https://untrusted.invalid/file")
+        too_big = response(b"200 OK", b"abcdefg")
+        with TemporaryDirectory() as folder, patch("portable_update.asyncio.create_subprocess_exec",
+                side_effect=[redirect, asset, refused, wrong, hostile, too_big]) as spawn:
+            partial = Path(folder) / "model.partial"
+            partial.write_bytes(b"abc")
+            progress = []
+            self.assertEqual(await transfer(item, partial, progress.append, None, proxy), (0, b"206"))
+            self.assertEqual(partial.read_bytes(), b"abcdef")
+            self.assertEqual(progress, [6])
+            asset.stdin.write.assert_called_once_with(
+                b"model\noffice.example:3128\ncas-bridge.xethub.hf.co\n/xet-bridge-us/key?token=test\n3")
+            partial.write_bytes(b"abc")
+            for expected in (b"416", b"", b""):
+                self.assertEqual(await transfer(item, partial, progress.append, None, proxy), (1, expected))
+                self.assertEqual(partial.read_bytes(), b"abc")
+            partial.unlink()
+            self.assertEqual(await transfer(item, partial, progress.append, None, proxy), (1, b""))
+            self.assertEqual(partial.stat().st_size, 0)
+            self.assertEqual(spawn.await_count, 6)
+
+    async def test_windows_speech_model_proxy_restarts_ranges_and_checks_sha256(self):
+        import rust_speech
+        data = b"pinned"
+        responses = [b"200 OK", b"200 OK", b"200 OK"]
+
+        async def spawn(*args, **kwargs):
+            stdout = asyncio.StreamReader()
+            stdout.feed_data(b"HTTP/1.1 " + responses.pop() + b"\n\n" + data)
+            stdout.feed_eof()
+            return SimpleNamespace(stdin=Mock(drain=AsyncMock()), stdout=stdout, wait=AsyncMock(return_value=0),
+                                   returncode=0)
+
+        with TemporaryDirectory() as folder, patch.dict(os.environ, {"JARO_WINDOWS_MODEL_PROXY": "office.example:3128"}), \
+                patch.object(sys, "platform", "win32"), patch.object(sys, "path", sys.path.copy()), \
+                patch("portable_update.asyncio.create_subprocess_exec", side_effect=spawn):
+            root = Path(folder)
+            (root / "test.partial").write_bytes(b"pin")
+            model = await rust_speech.download_gguf(root, "test.gguf", len(data), hashlib.sha256(data).hexdigest(),
+                                                    rust_speech.RUMBLE_GGUF_URL)
+            self.assertEqual(model.read_bytes(), data)
+            with self.assertRaisesRegex(ValueError, "failed verification"):
+                await rust_speech.download_gguf(root, "wrong.gguf", len(data), "0" * 64, rust_speech.RUMBLE_GGUF_URL)
+            self.assertFalse((root / "wrong.partial").exists())
+            self.assertEqual(responses, [])
+
+    def test_model_menu_only_switches_installed_idle_models(self):
+        state = SimpleNamespace(speech_model="rumble", tray_models=("rumble", "cohere-nano"),
+                                speech_model_setup=None, draining=False)
+        switches = []
+        tray = MeetingTray(state, None, lambda: False, None, None, switch_model=switches.append)
+        self.assertEqual(tray.model_view(), 11)
+        for name in ("rumble", "cohere", "unknown"):
+            tray.submit("model-" + name)
+        state.speech_model_setup = "cohere"
+        self.assertEqual(tray.model_view(), 75)
+        tray.submit("model-cohere-nano")
+        state.speech_model_setup = None
+        state.draining = True
+        tray.submit("model-cohere-nano")
+        self.assertEqual(switches, [])
+        state.draining = False
+        tray.submit("model-cohere-nano")
+        self.assertEqual(switches, ["cohere-nano"])
+
     async def test_platform_update_uses_the_newest_compatible_stable_release(self):
         def release(version, *, platform_asset=True, **metadata):
             installer = windows_fixture_offer(version)
@@ -469,12 +584,12 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
     def test_windows_updater_escapes_the_workspace_job_and_disables_bytecode(self):
         launcher = Path(__file__).resolve().parents[1] / "desktop/portable/open_workspace.py"
         start = run_path(str(launcher))["start_windows_update"]
-        constants = {"DETACHED_PROCESS": 8, "CREATE_NEW_PROCESS_GROUP": 512, "CREATE_BREAKAWAY_FROM_JOB": 0x1000000}
+        constants = {"CREATE_NO_WINDOW": 0x08000000, "DETACHED_PROCESS": 8, "CREATE_NEW_PROCESS_GROUP": 512, "CREATE_BREAKAWAY_FROM_JOB": 0x1000000}
         with ExitStack() as stack:
             for key, value in constants.items():
                 stack.enter_context(patch.object(subprocess, key, value, create=True))
             spawn = stack.enter_context(patch.object(subprocess, "Popen"))
-            plain = 8 | 512
+            plain = 0x08000000 | 512
             flags = plain | 0x1000000
             with patch.dict(os.environ, {"JARO_UPDATE_PROBE": "1"}):
                 start(Path("jaro-update-fixture"))
@@ -1390,7 +1505,7 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                     key = "jard.personalNotes." + session
                     text = "</script><div>Fixture text</div>"
                     draft = {"revision": 0, "document": {"type": "doc", "content": [{"type": "text", "text": text}]}}
-                    values = {key: draft, "jard.recordingMode": "system", "jard.sidebar": "collapsed"}
+                    values = {key: draft, "jard.recordingMode": "system", "jard.sidebar": "collapsed", "jard.interfaceLanguage": "it"}
                     if owned:
                         invalid = await browser.put("/api/portable/workspace-drafts", headers={"Origin": origin},
                                                     json={"values": {"jard.recordingMode": "invalid"}})
@@ -1404,6 +1519,7 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(b"Fixture text" in page, bool(owned))
                     self.assertEqual(b'"jard.recordingMode":"system"' in page, bool(owned))
                     self.assertEqual(b'"jard.sidebar":"collapsed"' in page, bool(owned))
+                    self.assertEqual(b'"jard.interfaceLanguage":"it"' in page, bool(owned))
                     self.assertNotIn(text.encode(), page)
                     self.assertEqual((await browser.get("/fixture/claim/" + str(uuid4()))).json(),
                                      {"owned": owned, "total": 1})
@@ -1414,7 +1530,7 @@ class PortableUpdateTests(unittest.IsolatedAsyncioTestCase):
             with app.state.library.connection() as db:
                 self.assertIsNone(db.execute("SELECT key FROM workspace_drafts").fetchone())
                 self.assertEqual(dict(db.execute("SELECT key,value FROM workspace_preferences")), {
-                    "jard.recordingMode": "system", "jard.sidebar": "collapsed",
+                    "jard.recordingMode": "system", "jard.sidebar": "collapsed", "jard.interfaceLanguage": "it",
                 })
 
     async def test_tray_quit_releases_the_idle_workspace_stream_without_a_timeout(self):

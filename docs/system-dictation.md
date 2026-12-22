@@ -1,5 +1,7 @@
 # System dictation
 
+Dictation runs locally by default. To use [Gemini Transcribe 1](gemini-transcription.md) after recording stops, turn on **Settings → General → Gemini Transcribe 1 → Dictation**. Live previews stay local.
+
 In the current source build, open **Settings → System Dictation** to run setup. Allow Microphone and the paste permission shown in setup, then try the shortcut in the practice field. By default, hold **Right Option** while you speak and release it to insert text. Double-tap **Right Option** to record hands-free, then press it again to finish. **Option–Shift–V** pastes the last dictation.
 
 On macOS 27.3 and later, paste access is under **Privacy & Security → System & App Protection Override**. Allow Jaro for the apps you dictate in. If you already allowed it, use **Restart Jaro** to refresh access. If macOS refuses a paste, use **Copy last** in Dictation settings to recover the text. Earlier versions use **Accessibility**.
@@ -139,7 +141,7 @@ Open **Meetings** in the sidebar to record, browse, or search your meetings. Sea
 
 Choose **Record Meeting** from Jaro’s menu bar icon to record with the workspace closed, including when automatic call detection is off. To keep Jaro in the menu bar after closing the window, turn off **Show Dock icon** in **Settings → General**. Choose **Open Jaro** from the menu bar to bring the workspace back.
 
-**Interface language** in **Settings → General** changes Jaro’s controls and menus. English uses a 12-hour clock in Meetings, Calendar, and newly generated meeting Markdown. Other interface languages use a 24-hour clock. Speech language hints are set separately.
+**Interface language** in **Settings → General** changes Jaro’s controls and menus. Meetings, Calendar and Annotate use the system clock format independently of the interface language. On macOS, newly generated meeting Markdown follows the same preference. Speech language hints are set separately.
 
 To check meeting audio permissions before recording, open **Settings → Meetings → Recording → System Audio Recording**. Choose **Allow Mac audio** or enable Jaro in the **System Audio Recording Only** list in macOS Privacy & Security. If you return and audio-only access is still off, **Reset Mac audio access** lets you request that grant again. An existing Screen Recording grant remains available as a fallback.
 

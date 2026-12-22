@@ -28,8 +28,9 @@ import UniformTypeIdentifiers
             return
         }
         guard let command = args.first,
-              (["open-audio", "open-models"].contains(command) && args.count == 1)
+              (["open-audio", "open-models", "open-camera"].contains(command) && args.count == 1)
               || (["meeting-export-folder", "annotation-folder", "annotation-export-folder"].contains(command) && args.count == 2)
+              || (command == "edit-movie" && args.count == 4)
               || (command == "save" && args.count == 2)
               || (command == "confirm" && args.count == 3) else {
             send(["error": "Use open-audio, open-models, meeting-export-folder <folder>, annotation-folder <folder>, annotation-export-folder <folder>, save <name>, or confirm <title> <message>."])
@@ -39,6 +40,8 @@ import UniformTypeIdentifiers
         app.setActivationPolicy(.accessory)
         app.activate()
         switch command {
+        case "edit-movie":
+            send(MovieWindow.edit(file: URL(fileURLWithPath: args[1]), metadata: args[2], scratch: URL(fileURLWithPath: args[3])))
         case "confirm":
             let alert = NSAlert()
             alert.messageText = args[1]
@@ -67,7 +70,7 @@ import UniformTypeIdentifiers
             panel.allowsMultipleSelection = false
             panel.title = exports ? "Choose a meeting export folder" : annotations ? "Choose an Annotations folder"
                 : annotationExport ? "Choose an annotation export folder"
-                : folder ? "Choose the Jard model folder" : "Open audio"
+                : folder ? "Choose the Jard model folder" : command == "open-camera" ? "Choose a camera recording" : "Open audio"
             if exports || annotations || annotationExport {
                 panel.canCreateDirectories = true
                 panel.prompt = "Choose"
@@ -77,7 +80,7 @@ import UniformTypeIdentifiers
             }
             if !folder {
                 // Use the formats supported by the backend FFmpeg decoder.
-                let extensions = ["aac", "aif", "aiff", "flac", "m4a", "m4b", "mka", "mkv", "mov",
+                let extensions = command == "open-camera" ? ["mp4", "mov", "m4v"] : ["aac", "aif", "aiff", "flac", "m4a", "m4b", "mka", "mkv", "mov",
                                   "mp3", "mp4", "oga", "ogg", "opus", "wav", "wave", "webm"]
                 panel.allowedContentTypes = extensions.compactMap { UTType(filenameExtension: $0) }
             }

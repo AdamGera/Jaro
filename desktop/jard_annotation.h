@@ -1,10 +1,13 @@
 #import <AppKit/AppKit.h>
 #import "system_dictation.h"
 
+NSData *JardScreenshotJPEG(CGImageRef image);
 BOOL JardCopyAnnotationHandoff(NSPasteboard *board, NSInteger expectedChangeCount, NSString *markdown, NSData *png, BOOL *includedImage);
 
 @interface JardAnnotation : NSObject
 @property(nonatomic) BOOL showOverlaysInRecordings;
+// One-shot choices supplied by the local capture menu. Never persisted.
+@property(nonatomic) BOOL includeCamera, useHEVC, reducedFrameRate;
 @property(nonatomic, copy) void (^saved)(NSString *session, NSImage *preview, NSDictionary *routing);
 - (instancetype)initWithSend:(JardDictationSend)send stateChanged:(void (^)(NSDictionary *))changed;
 - (NSDictionary *)status;

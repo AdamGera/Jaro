@@ -164,6 +164,9 @@ class SessionStore:
                 CREATE TABLE IF NOT EXISTS meeting_audio_retention (
                     id INTEGER PRIMARY KEY CHECK (id=1), days INTEGER NOT NULL CHECK (days IN (1,7,30))
                 );
+                CREATE TABLE IF NOT EXISTS gemini_preference (
+                    id INTEGER PRIMARY KEY CHECK (id=1), meetings INTEGER NOT NULL, dictation INTEGER NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS speech_model_preference (
                     id INTEGER PRIMARY KEY CHECK (id=1), model TEXT NOT NULL
                 );
@@ -177,6 +180,9 @@ class SessionStore:
             personal_notes.migrate(db)
             workspace_drafts.migrate(db)
             db.executescript(meeting_retention.SCHEMA)
+            db.execute("BEGIN IMMEDIATE")
+            if "excludeDictation" not in {row[1] for row in db.execute("PRAGMA table_info(meeting_voice_input)")}:
+                db.execute("ALTER TABLE meeting_voice_input ADD COLUMN excludeDictation INTEGER NOT NULL DEFAULT 0 CHECK(excludeDictation IN (0,1))")
             if "silent" not in {row[1] for row in db.execute("PRAGMA table_info(meeting_trash)")}:
                 db.execute("ALTER TABLE meeting_trash ADD COLUMN silent INTEGER NOT NULL DEFAULT 0")
             db.executescript(annotation_retention.SCHEMA)

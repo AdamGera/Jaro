@@ -49,7 +49,7 @@ function writePortableWorkspaceValue(key: string, value: WorkspaceValue | null) 
   void flushWorkspaceDrafts().catch(() => {})
 }
 
-export function readWorkspacePreference(key: "jard.recordingMode" | "jard.sidebar") {
+export function readWorkspacePreference(key: "jard.recordingMode" | "jard.sidebar" | "jard.interfaceLanguage") {
   if (portableSnapshot) {
     const value = savedValues.get(key)
     return typeof value === "string" ? value : null
@@ -57,7 +57,7 @@ export function readWorkspacePreference(key: "jard.recordingMode" | "jard.sideba
   try { return localStorage.getItem(key) } catch { return null }
 }
 
-export function writeWorkspacePreference(key: "jard.recordingMode" | "jard.sidebar", value: string) {
+export function writeWorkspacePreference(key: "jard.recordingMode" | "jard.sidebar" | "jard.interfaceLanguage", value: string) {
   writePortableWorkspaceValue(key, value)
   try { localStorage.setItem(key, value) } catch { /* Use this choice for the current window. */ }
 }

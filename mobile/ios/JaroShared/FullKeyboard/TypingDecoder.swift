@@ -1072,3 +1072,16 @@ extension TypingDecoder {
         func byte(_ i: Int, _ depth: Int) -> Int { depth < codes.count ? Int(codes[depth]) : -1 }
     }
 }
+
+nonisolated extension TypingDecoderModel {
+    /// Stupid-backoff (0.4 -> +0.92 nats) bigram log-cost with rare-tail unigram cap on 4+ letter words.
+    func calibratedPairCost(of word: String, after previous: String?, unknownCost: Double = 15.0) -> Double {
+        guard let index = index(of: word) else { return unknownCost }
+        let unigram = word.count >= 4 ? min(unknownCost, unigramCost(index)) : unigramCost(index)
+        let backoff = 0.92 + unigram
+        guard let previous, let prevIndex = self.index(of: previous), let pair = bigramCost(prevIndex, index) else {
+            return backoff
+        }
+        return min(pair, backoff)
+    }
+}

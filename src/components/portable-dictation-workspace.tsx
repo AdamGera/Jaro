@@ -1,5 +1,6 @@
+import { DictationLanguages } from "./dictation-languages"
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react"
-import { Activity, Clipboard, Keyboard, Languages, Mic, Play, Sparkles, Terminal, Volume2 } from "lucide-react"
+import { Activity, Clipboard, Keyboard, Mic, Play, Sparkles, Terminal, Volume2 } from "lucide-react"
 import { useInterfaceLanguage } from "@/interface-language"
 import { changePortableOnboarding, hasPortableOnboarding } from "@/portable-onboarding"
 import { dictationSoundStyles, type DictationHistory, type DictationOutputPreview, type DictationOutputProfiles,
@@ -9,7 +10,7 @@ import type { Language } from "./language-picker"
 import { RuleEditor, SettingDisclosure, SettingGroup, SettingRow } from "./settings-rows"
 import { DictationVocabulary, type SaveDictationVocabulary } from "./dictation-vocabulary"
 import { OutputProfileEditor } from "./dictation-output-profiles"
-import { DictationHistoryBrowser, DictationWorkspaceShell, HistoryRetention } from "./system-dictation"
+import { AudioLimitSetting, DictationHistoryBrowser, DictationWorkspaceShell, HistoryRetention } from "./system-dictation"
 
 export const hasPortableDictation = document.documentElement.hasAttribute("data-jaro-portable-dictation")
 
@@ -23,6 +24,7 @@ type DictationStatus = {
   rawShortcutError?: string
   portalRawShortcut?: string
   portalRawRequested?: boolean
+  compositorAvailable?: boolean
   recoveryShortcut?: string
   cancelShortcut?: string
   annotationShortcut?: string
@@ -33,6 +35,7 @@ type DictationStatus = {
   pendingJobs?: number
   microphoneDenied?: boolean
   shortcutMode?: DictationPreferences["mode"]
+  rawMode?: DictationPreferences["rawMode"]
   authorizing: boolean
   configurable: boolean
   keyboardAllowed?: boolean
@@ -50,6 +53,7 @@ type DictationStatus = {
   text: string
   terminal: boolean
   language: string
+  languageHints?: string[]
   vocabularyEntries: DictationVocabularyEntry[]
   replacements: string
   outputProfiles: string
@@ -65,8 +69,10 @@ type DictationStatus = {
   noiseCleanup: boolean
   speechCleanup?: boolean
   boostMicrophone: boolean
+  onlyMyLanguages?: boolean
   cleanupStatus: "notInstalled" | "downloading" | "error" | "ready"
   speechCleanupStatus?: "notInstalled" | "downloading" | "error" | "ready" | "unavailable"
+  audioLimit?: number
   retention: DictationPreferences["retention"]
   historyRevision: number
   historyAvailable: boolean
@@ -255,13 +261,11 @@ function VoiceInput({ visible, disabled, status, languages, configure, saveVocab
     : "Downloads 2.3 GB the first time you turn it on."
 
   return <SettingGroup id={heading} title={t("Voice input")}>
-    <SettingRow icon={Languages} title={t("Language")}>
-      {labels => <select {...labels} value={status?.language ?? ""} disabled={disabled || saving || languages.length === 0}
-        onChange={event => void configure("/language", { language: event.target.value })}>
-        <option value="">{t("Detect automatically")}</option>
-        {languages.map(option => <option key={option.code} value={option.code}>{option.name}</option>)}
-      </select>}
-    </SettingRow>
+    <DictationLanguages languages={languages} disabled={disabled || saving}
+      onlyMyLanguages={status?.onlyMyLanguages}
+      onLimit={enabled => void configure("/voice-input", { setting: "onlyMyLanguages", enabled })}
+      selected={status?.language ? [status.language] : status?.languageHints ?? []}
+      onChange={codes => void configure("/language", codes.length > 1 ? { language: "", hints: codes } : { language: codes[0] ?? "" })} />
     {status?.speechCleanupStatus !== "unavailable" && (() => {
       const lang = status?.language ?? ""
       const isDetect = !lang
@@ -271,7 +275,7 @@ function VoiceInput({ visible, disabled, status, languages, configure, saveVocab
         : status?.speechCleanup && status.speechCleanupStatus === "error"
           ? "Cleanup model is unavailable. Turn this setting off and on to retry."
           : status?.speechCleanup && isDetect
-            ? "Paused: dictation language is Detect automatically. Choose English to use cleanup."
+            ? "Cleanup runs when the local speech model detects English."
             : status?.speechCleanup && !isEnglish
               ? "English only — paused for the current dictation language."
               : "Removes ums, restarts, and spoken corrections, and formats numbers, emails, and links (English only)."
@@ -443,6 +447,8 @@ function FeedbackSettings({ status, disabled, configure }: {
   }
 
   return <SettingGroup id={heading} title={t("Recording controls")}>
+    {status.audioLimit !== undefined && <AudioLimitSetting value={status.audioLimit} pending={busy}
+      onChange={audioLimit => void configure("/history", { action: "audioLimit", audioLimit })} />}
     <SettingRow icon={Activity} title={t("Recording indicator")} find="Dictation HUD position"
       detail={t(status.indicatorAvailable ? "Shows when Jaro is listening and processing your dictation."
         : "The floating indicator is unavailable on this desktop.")}>
@@ -625,9 +631,25 @@ export function PortableDictationSettings({ visible, disabled, languages, output
           {t(status?.authorizing ? "Cancel approval" : shortcutConnected ? "Disable shortcut" : "Enable shortcut")}
         </Button>
       </SettingRow>}
+      {wayland && status.compositorAvailable && !shortcutConnected && !status.gnomeShortcuts &&
+        <SettingRow icon={Keyboard} title={t("Compositor shortcuts")} label={false}
+          detail={t("Try Ctrl+Alt+Shift+D directly on Wayland desktops with xx-hotkey-v1. The desktop can decline conflicting keys.")}>
+          <Button size="sm" variant="outline" disabled={pending || status.authorizing || status.phase !== "idle"}
+            onClick={() => void configure("/enable?compositor=true")}>{t("Use compositor shortcuts")}</Button>
+        </SettingRow>}
       {hasShortcutMode(status) && <ShortcutMode platform={status.platform} mode={status.shortcutMode}
         disabled={pending || status.authorizing || status.phase !== "idle"}
         onChange={mode => void configure("/shortcut-mode", { mode })} />}
+      {hasShortcutMode(status) && (status.rawShortcut || status.portalRawShortcut) &&
+        <SettingRow icon={Keyboard} title={t("Raw shortcut mode")}>
+          {labels => <select {...labels} value={status.rawMode ?? "same"}
+            disabled={pending || status.authorizing || status.phase !== "idle"}
+            onChange={event => void configure("/shortcut-mode", { mode: event.target.value, raw: true })}>
+            <option value="same">{t("Same as primary")}</option>
+            {Object.entries(windows ? windowsShortcutModes : linuxShortcutModes).map(([value, { title }]) =>
+              <option key={value} value={value}>{t(title)}</option>)}
+          </select>}
+        </SettingRow>}
       {status?.enabled && status.recoveryShortcut && <SettingRow icon={Keyboard} title={t("Paste last dictation")}
         detail={t(wayland && !status.keyboardAllowed ? "Allow automatic paste to use this shortcut." :
           windows ? "Tap to paste. Hold to preview recent dictations." : "Reinsert the last dictation at the current cursor.")} label={false}>
@@ -800,6 +822,7 @@ export function PortableDictationWorkspace({ settingsContent, tab, onTabChange }
     <section className="dictation-history-tab" aria-label={t("Dictation history")}>
       {status?.retention === 0 && <p className="update-settings-feedback">{t("History is off. New dictations will not be saved.")}</p>}
       <DictationHistoryBrowser loadHistory={loadHistory} copyHistory={copyHistory} pending={pending}
+        preview={text => previewProfiles({ text, profiles: status?.outputProfiles ?? "", app: "", site: "" })}
         deleteHistory={ids => configure("/history", ids ? { action: "delete", ids } : { action: "clear" })}
         audio={{ playingID, stop: stopAudio, toggle: toggleAudio }}
         historyRevision={String(status?.historyRevision)} />

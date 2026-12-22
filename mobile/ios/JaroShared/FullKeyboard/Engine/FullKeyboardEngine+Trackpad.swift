@@ -11,9 +11,20 @@ extension FullKeyboardEngine {
 
     /// The space bar held `trackpadHoldDelay` without sliding: the trackpad starts where the
     /// finger is, as Apple's does, so letting go types no space (a press held to move the
-    /// cursor used to type one beside the space already there).
+    /// cursor used to type one beside the space already there). With Settings › Labs › Hold
+    /// space to dictate the hold starts a dictation instead (`onHoldSpaceDictate`), and letting
+    /// go types no space either.
     func holdSpace(forTouch id: Int) {
-        guard var touch = touches[id], touch.key.kind == .space, !touch.committed, !touch.isTrackpad, !touch.isLanguageSwipe else { return }
+        guard var touch = touches[id], touch.key.kind == .space, !touch.committed, !touch.isTrackpad, !touch.isLanguageSwipe,
+              !touch.heldToDictate else { return }
+        if holdSpaceDictates {
+            guard hypot(touch.point.x - touch.startPoint.x, touch.point.y - touch.startPoint.y) <= Self.trackpadActivationDistance else { return }
+            touch.heldToDictate = true
+            touches[id] = touch
+            typingLog?.ui("space_hold_dictate", [TypingLogField("id", .int(id))])
+            onHoldSpaceDictate?()
+            return
+        }
         startTrackpad(&touch, id: id, hold: true, time: nil)
     }
 
@@ -23,7 +34,7 @@ extension FullKeyboardEngine {
     /// it with one language and type no space (TestFlight build 56, iPhone Duo), where Apple's
     /// types one (iOS 27.2: taps of 60 to 150 ms sliding 8 to 24 pt, slides of 40 pt in 150 ms).
     func moveSpaceBar(_ touch: inout ActiveTouch, id: Int, to point: CGPoint, time: TimeInterval?) -> Bool {
-        if touch.isLanguageSwipe { return true }
+        if touch.isLanguageSwipe || touch.heldToDictate { return true }
         if !touch.isTrackpad, !touch.committed, switchesLanguage, abs(point.x - touch.startPoint.x) >= Self.trackpadActivationDistance {
             touch.isLanguageSwipe = true
             return true

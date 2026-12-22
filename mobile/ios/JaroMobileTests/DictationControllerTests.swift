@@ -116,6 +116,11 @@ private actor ControlledTranscriber: LocalTranscribing {
     private(set) var vocabularyArguments: [[String]] = []
     private var suspendNext = false
     private var nextError: Error?
+    private(set) var lastTranscriptLanguage: String?
+
+    func setLastTranscriptLanguage(_ language: String?) {
+        lastTranscriptLanguage = language
+    }
 
     func failNext(with error: Error) {
         nextError = error
@@ -201,6 +206,34 @@ private final class RecordingCleaner: TranscriptCleaning {
 
 @MainActor
 final class DictationControllerTests: XCTestCase {
+    /// Labs › Two-language dictation on an English iPhone: the German reading won, so the steps
+    /// after it run in German. In English, the filler rules dropped "Er" and "um" from German
+    /// ("Er kommt um acht." -> "Kommt acht."; https://x.com/hybridherbst/status/2130799274170490957).
+    func testTheStepsAfterTranscriptionRunInTheLanguageTheTranscriptCameOutIn() async throws {
+        let transcriber = ControlledTranscriber()
+        await transcriber.setCannedOutput("Er kommt um acht.")
+        await transcriber.setLastTranscriptLanguage("de-DE")
+        let bridge = KeyboardBridge(defaults: defaults)
+        bridge.style = .polished
+        let controller = DictationController(
+            audio: FakeAudioManager(),
+            keyboardBridge: bridge,
+            transcriber: transcriber,
+            transcriberFactory: { transcriber },
+            autoPrepareOnInit: false,
+            cleanupSettings: AppleIntelligenceCleanupSettings(defaults: defaults),
+            languageSettings: LanguageSettings(defaults: defaults)
+        )
+        controller.prepareModel()
+        try await settle()
+        XCTAssertEqual(controller.transcriptionLanguageID, "en-US", "the engine's language is English")
+        controller.startRecording()
+        try await settle()
+        controller.finishRecording()
+        try await settle()
+        XCTAssertEqual(controller.transcript, "Er kommt um acht.")
+    }
+
     private var suiteName = ""
     private var defaults: UserDefaults!
 

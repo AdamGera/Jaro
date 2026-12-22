@@ -124,6 +124,14 @@ struct ExperimentsSettingsPage: View {
                     { VoiceIsolationSettings().isEnabled = $0 }
                 )
             )
+            SettingsToggleRow(
+                title: String(localized: "Live words from the speech model"),
+                detail: String(localized: "The words over the keys come from the speech model that writes your text, so they read like what goes in. Uses more battery while you dictate."),
+                isOn: toggleBinding(
+                    { ParakeetLiveWordsSettings().isEnabled },
+                    { ParakeetLiveWordsSettings().isEnabled = $0 }
+                )
+            )
 
             SettingsDivider()
 
@@ -216,6 +224,38 @@ struct ExperimentsSettingsPage: View {
                 title: String(localized: "Quick accents"),
                 detail: String(localized: "Holding a letter selects its main accent, so letting go types it. Slide to pick another."),
                 isOn: keyboardBinding(\.quickAccents)
+            )
+
+            SettingsDivider()
+
+            SettingsToggleRow(
+                title: String(localized: "No comma key"),
+                detail: String(localized: "Leaves the comma off the keys beside space and the 123 page, and keeps the period"),
+                isOn: keyboardBinding(\.noCommaKey)
+            )
+
+            SettingsDivider()
+
+            SettingsToggleRow(
+                title: String(localized: "Emoji favourites"),
+                detail: String(localized: "Hold an emoji in the panel to pin it above your frequently used ones"),
+                isOn: keyboardBinding(\.emojiFavourites)
+            )
+
+            SettingsDivider()
+
+            SettingsToggleRow(
+                title: String(localized: "Hold space to dictate"),
+                detail: String(localized: "Instead of moving the cursor. A slide still switches language, and a tap still types a space"),
+                isOn: keyboardBinding(\.holdSpaceDictates)
+            )
+
+            SettingsDivider()
+
+            SettingsToggleRow(
+                title: String(localized: "Punctuation on the period key"),
+                detail: String(localized: "Holding the period offers ? and ! as well as …"),
+                isOn: keyboardBinding(\.periodPunctuation)
             )
 
             SettingsDivider()

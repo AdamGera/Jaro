@@ -66,7 +66,7 @@ def stage_host(target, host, architecture):
         "jaro": host,
         **{name: host.with_name(name) for name in (
             "jaro-pen", "jaro-indicator", "jaro-call-surface", "jaro-focused-window",
-            "jaro-wayland-clipboard", "jaro-save-video", "jaro-pulse-capture",
+            "jaro-airpods", "jaro-compositor-keys", "jaro-wayland-clipboard", "jaro-save-video", "jaro-video", "jaro-library", "jaro-desktop.so", "jaro-pulse-capture",
         )},
     }
     for name, path in binaries.items():

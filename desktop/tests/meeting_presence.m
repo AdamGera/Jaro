@@ -130,7 +130,7 @@ static void exerciseCallService(void) {
 - (BOOL)reminders { return !self.remindersOff; }
 - (NSInteger)lead { return 1; }
 - (NSString *)access { return self.connected ? @"granted" : @"notDetermined"; }
-- (NSArray<JardCalendarMeeting *> *)meetings { return self.connected ? self.events ?: @[] : @[]; }
+- (NSArray<JardCalendarMeeting *> *)meetings { return self.events ? (self.connected ? self.events : @[]) : [super meetings]; }
 - (void)connect:(void (^)(NSString *))reply { self.requests++; reply(nil); }
 @end
 
@@ -161,8 +161,19 @@ static void exerciseCalendarMenu(void) {
         [events addObject:JardCalendarOccurrence([@(offset) stringValue], @"Sync", @"work", start,
             [start dateByAddingTimeInterval:30], NO, @[], @[@"https://meet.google.com/abc-defg-hij"])];
     }
-    calendar.events = events;
+    [calendar setValue:events forKey:@"snapshot"];
     [calendar setValue:now forKey:@"snapshotDate"];
+    [events[1] setUnanswered:YES];
+    NSString *pendingKey = @"JardCalendarHideUnanswered";
+    id pendingDefault = [defaults objectForKey:pendingKey];
+    [meeting request:@{@"action": @"calendarHideUnanswered", @"enabled": @YES} reply:^(id result, NSString *error) {
+        assert(!error && [result[@"calendar"][@"hideUnanswered"] boolValue]);
+    }];
+    assert(![calendar.meetings containsObject:events[1]]);
+    assert([meeting calendarMenuMeetingsAt:now].firstObject == events[2]);
+    [calendar setHideUnanswered:NO];
+    if (pendingDefault) [defaults setObject:pendingDefault forKey:pendingKey];
+    else [defaults removeObjectForKey:pendingKey];
     NSArray *rows = [meeting calendarMenuMeetingsAt:now];
     assert(rows.count == 5 && rows.firstObject == events[1] && rows.lastObject == events[5]);
     assert([[calendar statusAt:now][@"upcoming"] count] == 3);
@@ -912,6 +923,14 @@ int main(void) {
         assert(!JardMeetingDirectCall(@"org.mozilla.firefox"));
         JardCall *signal = JardMeetingDirectCall(@"org.whispersystems.signal-desktop");
         assert(signal.slow);
+        JardCall *slack = JardMeetingDirectCall(@"com.tinyspeck.slackmacgap.helper");
+        JardCall *blood = JardMeetingDirectCall(@"anomaly.blood-slack.helper");
+        assert(slack.slow && blood.slow && [slack.identity isEqual:blood.identity]);
+        assert([blood.captureApplication isEqual:@"anomaly.blood-slack"]);
+        assert(!JardMeetingDirectCall(@"anomaly.blood-slack-test"));
+        JardMeetingPresence *huddle = JardMeetingPresence.new;
+        for (int i = 0; i < 20; i++) assert(![huddle offerFromCalls:@[i % 2 ? blood : slack] now:10 + i]);
+        assert([huddle offerFromCalls:@[blood] now:30] == blood);
         NSString *chrome = @"com.google.chrome";
         JardCall *meet = JardMeetingBrowserCall([NSURL URLWithString:@"https://meet.google.com/meet/abc-defg-hij"], chrome);
         JardCall *other = JardMeetingBrowserCall([NSURL URLWithString:@"https://meet.google.com/abc-defg-xyz"], chrome);

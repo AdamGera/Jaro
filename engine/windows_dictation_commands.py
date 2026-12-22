@@ -84,8 +84,8 @@ def dispatch_meeting_trash(root, identifier):
     return request_command(root, MEETING_TRASH_ROUTE, {"id": str(UUID(str(identifier)))}, timeout=125)
 
 
-def dispatch_meeting(root, action, *, title=""):
-    return request_command(root, MEETING_COMMAND_ROUTE, {"action": action, "title": title}, timeout=2 if action == "live" else 60)
+def dispatch_meeting(root, action, *, title="", **options):
+    return request_command(root, MEETING_COMMAND_ROUTE, {"action": action, "title": title, **options}, timeout=2 if action == "live" else 125 if action == "import" else 60)
 
 
 def dispatch_annotation(root, action, **options):

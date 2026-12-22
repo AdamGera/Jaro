@@ -21,6 +21,12 @@ MAX_COMPOSITION_BYTES = 5 * MAX_BYTES
 MAX_COMPOSITION_BASE64 = ((MAX_COMPOSITION_BYTES + 2) // 3) * 4
 PREVIEW_LIFETIME_SECONDS = 24 * 60 * 60
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS screenshots (
+    id TEXT PRIMARY KEY,
+    created INTEGER NOT NULL,
+    image BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS screenshots_history ON screenshots(created DESC, id DESC);
 CREATE TABLE IF NOT EXISTS session_images (
     id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -48,7 +54,8 @@ def image_for_export(library, key, *, image_id=None, frame=None, crop=None, comp
         raise ValueError("Choose a single image to save.")
     if image_id is not None:
         with library.connection() as db:
-            data = get(db, key, str(UUID(image_id)))
+            identifier = str(UUID(image_id))
+            data = screenshot(db, key) if key == identifier else get(db, key, identifier)
         if data is None:
             raise ValueError("The selected image is no longer available.")
         return image_export_name(data, "image/jpeg"), data
@@ -60,7 +67,9 @@ def image_for_export(library, key, *, image_id=None, frame=None, crop=None, comp
         return image_export_name(data, mime), data
     if composition is not None:
         if not library.exists(key):
-            raise ValueError("The session is no longer available.")
+            with library.connection() as db:
+                if not db.execute("SELECT 1 FROM screenshots WHERE id=?", (key,)).fetchone():
+                    raise ValueError("The session is no longer available.")
         encoded, limit, encoded_limit = composition, MAX_COMPOSITION_BYTES, MAX_COMPOSITION_BASE64
     else:
         library.annotation_asset(key, "contact-sheet")
@@ -169,6 +178,23 @@ def jpeg_dimensions(image):
 def valid_jpeg(image):
     dimensions = jpeg_dimensions(image)
     return dimensions is not None and all(edge <= 1600 for edge in dimensions)
+
+
+def screenshot_asset(identifier, created):
+    return {"id": identifier, "created": created, "url": f"/api/screenshots/{identifier}"}
+
+
+def add_screenshot(db, image):
+    if len(image) > MAX_BYTES or not valid_jpeg(image):
+        raise ValueError("Choose a supported image up to 512 KB after compression.")
+    identifier, created = str(uuid4()), int(time() * 1000)
+    db.execute("INSERT INTO screenshots VALUES(?, ?, ?)", (identifier, created, image))
+    return screenshot_asset(identifier, created)
+
+
+def screenshot(db, identifier):
+    row = db.execute("SELECT image FROM screenshots WHERE id=?", (identifier,)).fetchone()
+    return row[0] if row else None
 
 
 def list_images(db, key):

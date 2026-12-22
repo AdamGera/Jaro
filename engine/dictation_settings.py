@@ -35,7 +35,9 @@ def validate_changes(changes):
         parse_profiles(changes["dictation.outputProfiles"])
     if "dictation.languages" in changes:
         languages = changes["dictation.languages"]
-        if not isinstance(languages, list) or any(not isinstance(code, str) or code not in LANGUAGES for code in languages):
+        if (not isinstance(languages, list) or len(languages) > 25
+                or any(not isinstance(code, str) or code not in LANGUAGES for code in languages)
+                or len(set(languages)) != len(languages)):
             raise ValueError("Choose supported dictation languages.")
     return encoded
 
@@ -47,7 +49,7 @@ def portable_catalog(audio_modes=None):
     percent = {"type": "integer", "minimum": 0, "maximum": 100}
     return {
         **{key: {"type": "boolean"} for key in PORTABLE_BOOLEANS},
-        "dictation.languages": {"type": "array", "maxItems": 1},
+        "dictation.languages": {"type": "array", "maxItems": 25},
         "dictation.placement": {"type": "enum", "choices": ["top", "bottom", "off"]},
         "dictation.soundSet": {"type": "enum", "choices": list(get_args(SoundStyle))},
         "dictation.soundVolume": percent,

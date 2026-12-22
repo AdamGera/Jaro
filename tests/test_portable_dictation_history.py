@@ -36,6 +36,42 @@ class PortableDictationHistoryTests(unittest.TestCase):
                 audio.writeframes(b"\x02\x01" * 1600)
         return path
 
+    def test_compare_with_portable_rust_helper(self):
+        import jardctl
+        import json
+        import shutil
+        import subprocess
+
+        self.history.initialize()
+        worker = self.root / "bin/jaro-desktop.so"
+        worker.parent.mkdir()
+        bundled = jardctl.WORKSPACE_ROOT / "bin/jaro-desktop.so"
+        if bundled.is_file():
+            shutil.copyfile(bundled, worker)
+        elif shutil.which("rustc"):
+            subprocess.run(["rustc", "--edition=2024", "--crate-type=cdylib",
+                            jardctl.WORKSPACE_ROOT / "desktop/media/portable.rs", "-o", worker], check=True)
+        else:
+            self.skipTest("requires Rust or a prebuilt desktop helper")
+        self.record("Older entry", age=10)
+        self.history.record({"id": str(uuid4()), "time": time(), "text": "猫 1 two 3", "raw": "猫 one two three",
+                             "app": "Editor", "seconds": 1, "inferenceMs": 5, "totalMs": 6})
+        with (patch.object(jardctl.sys, "platform", "linux"), patch.object(jardctl, "library_path", return_value=self.root),
+              patch.object(jardctl, "WORKSPACE_ROOT", self.root)):
+            parser = jardctl.build_parser()[0]
+            args = parser.parse_args(["history", "--compare", "--json"])
+            latest, older = json.loads(jardctl.read_history(args))["entries"]
+            self.assertNotIn("raw_text", latest)
+            self.assertEqual(latest["changes"], [{"byteOffset": 4, "removed": "one", "inserted": "1"},
+                                                  {"byteOffset": 12, "removed": "three", "inserted": "3"}])
+            self.assertIsNone(older["changes"])
+            args = parser.parse_args(["history", "--compare", "--raw"])
+            self.assertIn('"one" → "1"', jardctl.read_history(args))
+            self.assertIn("Original transcript\n猫 one two three", jardctl.read_history(args))
+            args = parser.parse_args(["history", "--compare", "clear", "--yes"])
+            with self.assertRaises(ValueError):
+                jardctl.run_history(args)
+
     def test_private_history_and_paste_preference_survive_reopening(self):
         self.assertFalse(self.history.path.exists())
         self.assertEqual(self.history.page(legacy=True)["entries"], [])
@@ -118,7 +154,7 @@ class PortableDictationHistoryTests(unittest.TestCase):
         self.assertEqual(self.history.indicator_position(), "top")
         self.assertEqual(self.history.sound_preferences(), SoundPreferences())
         self.assertEqual(self.history.audio_preferences(), AudioPreferences())
-        self.assertEqual(self.history.voice_input(), {"noiseCleanup": False, "speechCleanup": False, "boostMicrophone": False})
+        self.assertEqual(self.history.voice_input(), {"noiseCleanup": False, "speechCleanup": False, "boostMicrophone": False, "onlyMyLanguages": False})
         self.history.configure(commands=True, language="fr", windows_shortcut_mode="holdDouble", linux_shortcut_mode="doubleTap",
                                indicator_position="bottom")
         self.history.save_shortcut_enabled(True)
@@ -136,7 +172,7 @@ class PortableDictationHistoryTests(unittest.TestCase):
         self.assertEqual(self.history.indicator_position(), "bottom")
         self.assertEqual(self.history.sound_preferences(), SoundPreferences(False, "signature", 34))
         self.assertEqual(self.history.audio_preferences(), AudioPreferences("lower", 35))
-        self.assertEqual(self.history.voice_input(), {"noiseCleanup": True, "speechCleanup": False, "boostMicrophone": False})
+        self.assertEqual(self.history.voice_input(), {"noiseCleanup": True, "speechCleanup": False, "boostMicrophone": False, "onlyMyLanguages": False})
         self.assertEqual(self.history.windows_shortcut_mode(), "holdDouble")
         self.assertEqual(self.history.linux_shortcut_mode(), "doubleTap")
         self.assertTrue(self.history.shortcut_enabled())
@@ -148,6 +184,21 @@ class PortableDictationHistoryTests(unittest.TestCase):
         self.assertFalse(self.history.shortcut_enabled(portal=True))
         entry = self.history.page(legacy=True)["entries"][0]
         self.assertEqual((entry["id"], entry["kind"]), (key, "dictation"))
+
+    def test_audio_limit_ignores_text_only_entries_and_preserves_text(self):
+        self.history.initialize()
+        old, _, _ = self.record("old", age=80, audio=self.wav())
+        recent, _, _ = self.record("recent", age=60, audio=self.wav())
+        self.record("no audio")
+        self.history.configure(audio_limit=1)
+        self.assertEqual(self.history.status(required=True)[0]["audioLimit"], 1)
+        self.assertFalse((self.history.audio_dir / f"{old}.wav").exists())
+        self.assertTrue((self.history.audio_dir / f"{recent}.wav").exists())
+        last, _, _ = self.record("last", audio=self.wav())
+        self.assertEqual(list(self.history.audio_dir.glob("*.wav")), [self.history.audio_dir / f"{last}.wav"])
+        self.assertEqual(len(self.history.page(legacy=True)["entries"]), 4)
+        with self.assertRaises(ValueError):
+            self.history.configure(audio_limit=True)
 
     def test_budget_trims_oldest_by_utf8_bytes(self):
         self.history.initialize()

@@ -271,6 +271,7 @@ final class FullKeyboardView: UIView {
         engine.onEmojiKey = { [weak self] in self?.emojiKeyTapped() }
         engine.onDismissKey = { [weak self] in self?.hostController?.dismissKeyboard() }
         engine.onLanguageSwipe = { [weak self] step in self?.switchLanguage(by: step) }
+        engine.onHoldSpaceDictate = { [weak self] in self?.jaroKeyHeld(from: "space_hold") }
         routedTarget.onSearchReturn = { [weak self] in self?.endEmojiSearch() }
 
         model.objectWillChange
@@ -299,6 +300,9 @@ final class FullKeyboardView: UIView {
         syncJoinsUnfoldedKeyboard()
         syncDvorakPunctuation()
         syncCommaPeriodKeys()
+        syncNoCommaKey()
+        engine.periodPunctuation = FullKeyboardSettings().periodPunctuation
+        engine.holdSpaceDictates = FullKeyboardSettings().holdSpaceDictates
         refreshEmojiKey()
         syncSpatialAutocorrect()
         refreshLanguageSignals()
@@ -607,6 +611,9 @@ final class FullKeyboardView: UIView {
         syncJoinsUnfoldedKeyboard()
         syncDvorakPunctuation()
         syncCommaPeriodKeys()
+        syncNoCommaKey()
+        engine.periodPunctuation = FullKeyboardSettings().periodPunctuation
+        engine.holdSpaceDictates = FullKeyboardSettings().holdSpaceDictates
         refreshEmojiKey()
         let wantsAutocorrect = FullKeyboardSettings().autocorrect
         if engine.autocorrect.isEnabled != wantsAutocorrect {

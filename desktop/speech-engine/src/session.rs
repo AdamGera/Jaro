@@ -14,9 +14,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use transcribe_cpp::{
-    Backend, CancelToken, DeviceType, Feature, Model, ModelOptions,
-    ParakeetBufferedStreamOptions, RunOptions, Session, SessionOptions,
-    Stream, StreamExtension, StreamOptions, TimestampKind, Transcript,
+    Backend, CancelToken, DeviceType, Feature, Model, ModelOptions, ParakeetBufferedStreamOptions,
+    RunOptions, Session, SessionOptions, Stream, StreamExtension, StreamOptions, TimestampKind,
+    Transcript,
 };
 
 use crate::gguf_header::StreamMenus;
@@ -145,7 +145,68 @@ pub struct ModelInfo {
     pub supports_language_detect: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct OfflineOptions {
+    pub include_ln_post: bool,
+    pub only_my_languages: bool,
+}
+
+fn language_code(code: &str) -> String {
+    let primary = code
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match primary.as_str() {
+        "nb" => "no".into(),
+        "fil" => "tl".into(),
+        "iw" => "he".into(),
+        "in" => "id".into(),
+        _ => primary,
+    }
+}
+
+fn limit_languages(
+    opts: &mut RunOptions,
+    chosen: &[String],
+    supported: &[String],
+    mode: transcribe_cpp::AllowedLanguages,
+    previous: Option<&str>,
+) {
+    use transcribe_cpp::AllowedLanguages;
+    if mode == AllowedLanguages::None || chosen.len() < 2 {
+        return;
+    }
+    let mut allowed = Vec::with_capacity(chosen.len().min(25));
+    for code in chosen.iter().take(25) {
+        let key = language_code(code);
+        if let Some(found) = supported.iter().find(|item| language_code(item) == key)
+            && !allowed.contains(found)
+        {
+            allowed.push(found.clone());
+        }
+    }
+    if allowed.is_empty() {
+        return;
+    }
+    opts.language = None;
+    if mode == AllowedLanguages::Pick {
+        opts.fallback_language = previous
+            .and_then(|p| {
+                allowed
+                    .iter()
+                    .find(|c| language_code(c) == language_code(p))
+            })
+            .or_else(|| allowed.first())
+            .cloned();
+    }
+    opts.allowed_languages = Some(allowed);
+}
+
 pub struct GgufSession {
+    last_language: Option<String>,
+    supported_languages: Vec<String>,
+    limit_mode: transcribe_cpp::AllowedLanguages,
     model: Model,
     session: Option<Session>,
     session_options: SessionOptions,
@@ -228,6 +289,9 @@ impl GgufSession {
         };
 
         let mut this = Self {
+            last_language: None,
+            supported_languages: capabilities.languages,
+            limit_mode: capabilities.allowed_languages,
             model,
             session: Some(session),
             session_options,
@@ -326,7 +390,9 @@ impl GgufSession {
         let mut chosen = requested;
         let mut probe = self.probe_silence(&chosen);
         if probe.is_err() && chosen.family.is_some() {
-            tracing::warn!("requested faster stream geometry rejected; falling back to model default");
+            tracing::warn!(
+                "requested faster stream geometry rejected; falling back to model default"
+            );
             chosen = StreamOptions::default();
             probe = self.probe_silence(&chosen);
         }
@@ -423,7 +489,14 @@ impl GgufSession {
         cancel: Option<&CancelToken>,
     ) -> Result<String> {
         Ok(self
-            .transcribe_offline_detailed(samples, languages, prompt, vocabulary, cancel, false)?
+            .transcribe_offline_detailed(
+                samples,
+                languages,
+                prompt,
+                vocabulary,
+                cancel,
+                OfflineOptions::default(),
+            )?
             .text)
     }
 
@@ -435,7 +508,7 @@ impl GgufSession {
         prompt: Option<&str>,
         vocabulary: &[String],
         cancel: Option<&CancelToken>,
-        include_ln_post: bool,
+        offline: OfflineOptions,
     ) -> Result<OfflineOutput> {
         self.transcribe_offline_with(
             samples,
@@ -443,7 +516,7 @@ impl GgufSession {
             prompt,
             vocabulary,
             cancel,
-            include_ln_post,
+            offline,
             |session, audio, options| session.run_raw(audio, options, cancel, RunKind::Transcript),
         )
     }
@@ -455,13 +528,23 @@ impl GgufSession {
         prompt: Option<&str>,
         vocabulary: &[String],
         cancel: Option<&CancelToken>,
-        include_ln_post: bool,
+        offline: OfflineOptions,
         mut decode: impl FnMut(&mut Self, &[f32], &RunOptions) -> transcribe_cpp::Result<Transcript>,
     ) -> Result<OfflineOutput> {
         if samples.is_empty() {
             return Ok(OfflineOutput::default());
         }
         let mut run_opts = self.build_run_options(languages, prompt, vocabulary, false);
+        let include_ln_post = offline.include_ln_post;
+        if offline.only_my_languages {
+            limit_languages(
+                &mut run_opts,
+                languages,
+                &self.supported_languages,
+                self.limit_mode,
+                self.last_language.as_deref(),
+            );
+        }
         let native_timing = include_ln_post && self.info.architecture == "cohere_v2";
         if native_timing {
             run_opts.timestamps = TimestampKind::Word;
@@ -469,7 +552,7 @@ impl GgufSession {
         let ranges = chunk_ranges(samples, self.max_chunk_samples);
         let capture_ln = include_ln_post && self.info.architecture == "qwen3_asr";
         let mut parts = Vec::with_capacity(ranges.len());
-        let mut detected_language: Option<String> = None;
+        let mut detected_language = DetectedLanguage::default();
         let mut ln_post_frames = 0usize;
         let mut ln_post_dim = 0usize;
         let mut ln_post = Vec::new();
@@ -485,10 +568,16 @@ impl GgufSession {
             let guard = capture_ln.then(LnPostCaptureGuard::start);
             let transcript =
                 decode(self, &prepared, &run_opts).context("offline transcription failed")?;
-            let (transcript, applied_vocabulary) =
+            let (mut transcript, applied_vocabulary) =
                 if is_vocabulary_echo(&transcript.text, vocabulary) {
                     let mut retry_opts = self.build_run_options(languages, prompt, &[], false);
                     retry_opts.timestamps = run_opts.timestamps;
+                    retry_opts
+                        .allowed_languages
+                        .clone_from(&run_opts.allowed_languages);
+                    retry_opts
+                        .fallback_language
+                        .clone_from(&run_opts.fallback_language);
                     (
                         decode(self, &prepared, &retry_opts)
                             .context("offline transcription retry failed")?,
@@ -497,11 +586,44 @@ impl GgufSession {
                 } else {
                     (transcript, vocabulary)
                 };
+            // Some Rumble tokenizers share the first token of language names.
+            // transcribe.cpp then declines to apply the list. Only pay for a
+            // second decode if the unrestricted pick actually needs correcting.
+            if let (Some(allowed), Some(fallback)) =
+                (&run_opts.allowed_languages, &run_opts.fallback_language)
+                && !transcript.text.trim().is_empty()
+                && !transcript
+                    .language
+                    .as_ref()
+                    .is_some_and(|l| allowed.contains(l))
+            {
+                let mut forced =
+                    self.build_run_options(languages, prompt, applied_vocabulary, false);
+                forced.language = Some(fallback.clone());
+                forced.timestamps = run_opts.timestamps;
+                transcript = decode(self, &prepared, &forced)
+                    .context("restricted language transcription failed")?;
+                transcript.language = Some(fallback.clone());
+                transcript.language_fell_back = true;
+            }
             let captured = guard.as_ref().map(LnPostCaptureGuard::take);
             drop(guard);
             let text = clean_transcript(&transcript.text, applied_vocabulary);
-            if detected_language.is_none() {
-                detected_language = transcript.language.filter(|s| !s.is_empty());
+            if !text.is_empty() {
+                if let (Some(allowed), Some(lang)) =
+                    (&run_opts.allowed_languages, &transcript.language)
+                    && !transcript.language_fell_back
+                    && allowed.contains(lang)
+                {
+                    self.last_language = Some(lang.clone());
+                    run_opts.fallback_language = Some(lang.clone());
+                }
+                // A forced prefix is an instruction, never evidence for cleanup rules.
+                detected_language.observe(if transcript.language_fell_back {
+                    None
+                } else {
+                    transcript.language
+                });
             }
             if let Some((f, d, data)) = captured
                 && f > 0
@@ -529,7 +651,7 @@ impl GgufSession {
         }
         Ok(OfflineOutput {
             text: crate::cjk_spacing::tidy(&parts.join(" ")),
-            language: detected_language,
+            language: detected_language.consensus(),
             words,
             ln_post_frames,
             ln_post_dim,
@@ -571,9 +693,13 @@ impl GgufSession {
                 VocabularySlot::Prompt(limit) => limit,
                 _ => 1_200,
             };
-            if let Some(combined) =
-                build_qwen3_prompt(&filtered_languages, prompt, vocabulary, is_stream, max_chars)
-            {
+            if let Some(combined) = build_qwen3_prompt(
+                &filtered_languages,
+                prompt,
+                vocabulary,
+                is_stream,
+                max_chars,
+            ) {
                 opts.prompt = Some(combined);
             }
             return opts;
@@ -682,6 +808,10 @@ fn keep_decoder_partial(
 }
 
 fn preferred_backend() -> Backend {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    if std::env::var_os("GGML_DISABLE_VULKAN").is_some() {
+        return Backend::Cpu;
+    }
     if let Ok(forced) = std::env::var("JARD_SPEECH_BACKEND") {
         match forced.to_ascii_lowercase().as_str() {
             "cpu" => return Backend::Cpu,
@@ -817,6 +947,32 @@ fn is_vocabulary_echo(text: &str, vocabulary: &[String]) -> bool {
     vocab_words.len() >= 2 && norm(trimmed) == vocab_words
 }
 
+/// A mixed-language or unidentified chunk must never authorize monolingual
+/// post-processing of an entire recording. Silence contributes no vote.
+#[derive(Default)]
+struct DetectedLanguage {
+    first: Option<String>,
+    uncertain: bool,
+}
+
+impl DetectedLanguage {
+    fn observe(&mut self, language: Option<String>) {
+        let Some(language) = language.filter(|s| !s.trim().is_empty()) else {
+            self.uncertain = true;
+            return;
+        };
+        if let Some(first) = &self.first {
+            self.uncertain |= !first.eq_ignore_ascii_case(&language);
+        } else {
+            self.first = Some(language);
+        }
+    }
+
+    fn consensus(self) -> Option<String> {
+        self.first.filter(|_| !self.uncertain)
+    }
+}
+
 /// Strips `<non_speech>...</non_speech>` spans, drops accidental vocabulary
 /// echoes (when an autoregressive decoder repeats the vocabulary list verbatim
 /// on short/quiet audio), and trims whitespace.
@@ -859,8 +1015,17 @@ mod tests {
             "use a single short phrase"
         );
         let languages = ["en".to_owned()];
-        let baseline =
-            session.transcribe_offline_detailed(&audio, &languages, None, &[], None, true)?;
+        let baseline = session.transcribe_offline_detailed(
+            &audio,
+            &languages,
+            None,
+            &[],
+            None,
+            OfflineOptions {
+                include_ln_post: true,
+                ..Default::default()
+            },
+        )?;
         assert!(
             baseline.words.len() >= 2,
             "the real model must recognize at least two timed words"
@@ -878,7 +1043,10 @@ mod tests {
             None,
             &vocabulary,
             None,
-            true,
+            OfflineOptions {
+                include_ln_post: true,
+                ..Default::default()
+            },
             |session, samples, options| {
                 let mut transcript =
                     session.run_raw(samples, options, None, RunKind::Transcript)?;
@@ -903,6 +1071,51 @@ mod tests {
         );
         assert_eq!(options_used, [TimestampKind::Word, TimestampKind::Word]);
         Ok(())
+    }
+
+    #[test]
+    fn language_limit_preserves_order_and_excludes_stale_fallbacks() {
+        use transcribe_cpp::AllowedLanguages;
+        let known = ["en", "es", "tl"].map(String::from);
+        let selected = ["es-MX", "fil", "es", "unknown"].map(String::from);
+        let mut opts = RunOptions::default();
+        limit_languages(
+            &mut opts,
+            &selected,
+            &known,
+            AllowedLanguages::Pick,
+            Some("en"),
+        );
+        assert_eq!(opts.allowed_languages.unwrap(), ["es", "tl"]);
+        assert_eq!(opts.fallback_language.as_deref(), Some("es"));
+        let mut opts = RunOptions::default();
+        limit_languages(
+            &mut opts,
+            &selected,
+            &known,
+            AllowedLanguages::Pick,
+            Some("fil"),
+        );
+        assert_eq!(opts.fallback_language.as_deref(), Some("tl"));
+        let mut opts = RunOptions::default();
+        limit_languages(&mut opts, &selected, &known, AllowedLanguages::Script, None);
+        assert!(opts.fallback_language.is_none());
+        assert!(opts.allowed_languages.is_some());
+    }
+
+    #[test]
+    fn mixed_or_unknown_language_stays_unknown() {
+        for other in [Some("fr"), None, Some("  ")] {
+            let mut detected = DetectedLanguage::default();
+            detected.observe(Some("en".into()));
+            detected.observe(other.map(String::from));
+            detected.observe(Some("en".into()));
+            assert_eq!(detected.consensus(), None);
+        }
+        let mut detected = DetectedLanguage::default();
+        detected.observe(Some("English".into()));
+        detected.observe(Some("english".into()));
+        assert_eq!(detected.consensus().as_deref(), Some("English"));
     }
 
     #[test]
@@ -939,7 +1152,9 @@ mod tests {
 
         let explicit = build_qwen3_prompt(
             &["he"],
-            Some("\nExpected spoken languages: Hebrew. Transcribe speech in its original language."),
+            Some(
+                "\nExpected spoken languages: Hebrew. Transcribe speech in its original language.",
+            ),
             &[],
             false,
             1_200,

@@ -100,6 +100,38 @@ class SDKStreamTests(unittest.IsolatedAsyncioTestCase):
         vocabulary.start()
         self.addCleanup(vocabulary.stop)
 
+    async def test_processing_requires_opt_in_and_uses_default_profile_only(self):
+        state = self.app.state
+        state.native_token = "test"
+        route = "/processing?process=global"
+        payload = {"text": "  um foo new line hello "}
+        async def send(path=route, **kwargs):
+            return await self.client.post(path, headers=self.auth, **(kwargs or {"json": payload}))
+
+        settings = {"dictation.outputProfiles": "app:Mail | lowercase\ndefault | fillers, replace, format",
+                    "dictation.replacements": "foo => Jaro"}
+        self.assertEqual((await self.client.post(route, json=payload)).status_code, 401)
+        with patch.dict("os.environ", JARO_SDK_OUTPUT_PROCESSING="0"):
+            self.assertEqual((await send()).status_code, 403)
+        with patch.dict("os.environ", JARO_SDK_OUTPUT_PROCESSING="1"), patch(
+                "server.sdk_desktop_request", return_value=settings):
+            state.sdk_processing = True
+            self.assertEqual((await send()).status_code, 429)
+            state.sdk_processing = False
+            for bad in ["/processing", route + "&process=global", route + "&language=invalid"]:
+                self.assertEqual((await send(bad)).status_code, 400)
+            for bad in [{"text": ""}, {"text": "hey", "script": "run"}, ["text"], {"text": 99}]:
+                self.assertEqual((await send(json=bad)).status_code, 400)
+            self.assertEqual((await send(json={"text": "x" * 270000})).status_code, 413)
+            result = await send()
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["text"], payload["text"])
+            self.assertEqual(result.json()["processed"], "Jaro\nhello")
+            self.assertEqual(result.headers["cache-control"], "no-store")
+            settings["dictation.outputProfiles"] = "default | script"
+            self.assertEqual((await send()).status_code, 409)
+            self.assertFalse(state.sdk_processing)
+
     async def asyncTearDown(self):
         jobs = tuple(self.app.state.jobs)
         for task in jobs:

@@ -28,7 +28,11 @@ FetchContent_Declare(whisper_cpp
     PATCH_COMMAND ${CMAKE_COMMAND} -DPATCH_EXECUTABLE=${PATCH_EXECUTABLE}
         -DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/ggml-no-debugger.patch -P ${CMAKE_CURRENT_LIST_DIR}/apply-patch.cmake
           COMMAND ${CMAKE_COMMAND} -DPATCH_EXECUTABLE=${PATCH_EXECUTABLE}
-        -DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/whisper-threadpool.patch -P ${CMAKE_CURRENT_LIST_DIR}/apply-patch.cmake)
+        -DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/whisper-state-timings.patch -P ${CMAKE_CURRENT_LIST_DIR}/apply-patch.cmake
+          COMMAND ${CMAKE_COMMAND} -DPATCH_EXECUTABLE=${PATCH_EXECUTABLE}
+        -DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/whisper-threadpool.patch -P ${CMAKE_CURRENT_LIST_DIR}/apply-patch.cmake
+          COMMAND ${CMAKE_COMMAND} -DPATCH_EXECUTABLE=${PATCH_EXECUTABLE}
+        -DPATCH_FILE=${CMAKE_CURRENT_LIST_DIR}/whisper-language-choice.patch -P ${CMAKE_CURRENT_LIST_DIR}/apply-patch.cmake)
 FetchContent_MakeAvailable(whisper_cpp)
 
 add_library(jarospeech SHARED jarospeech.cpp)

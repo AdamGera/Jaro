@@ -72,4 +72,15 @@ extension FullKeyboardView {
         engine.commaPeriodKeys = on
         setNeedsLayout()
     }
+    /// Settings › Labs › No comma key: the comma goes and the period stays, on the keys beside
+    /// space and on the 123 and #+= pages.
+    func syncNoCommaKey() {
+        let on = FullKeyboardSettings().noCommaKey
+        guard engine.noCommaKey != on else { return }
+        plane.cancelAllTouches()
+        dismissStyleMenu()
+        engine.noCommaKey = on
+        setNeedsLayout()
+    }
+
 }

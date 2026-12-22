@@ -73,28 +73,35 @@ static JardCall *makeCall(NSString *provider, NSString *application, NSString *l
 }
 
 JardCall *JardMeetingDirectCall(NSString *bundle) {
-    NSDictionary *apps = @{
-        @"us.zoom.xos": @"Zoom", @"us.zoom.cpthost": @"Zoom", @"us.zoom.caphost": @"Zoom",
-        @"us.zoom.aomhost": @"Zoom", @"us.zoom.zoomcefhelper": @"Zoom", @"us.zoom.zccimeetinghost": @"Zoom",
-        @"us.zoom.zoomphone": @"Zoom", @"us.zoom.zoomhybridconf": @"Zoom",
-        @"com.microsoft.teams2": @"Microsoft Teams", @"com.microsoft.teams": @"Microsoft Teams",
-        @"com.tinyspeck.slackmacgap": @"Slack", @"com.apple.facetime": @"FaceTime",
-        @"com.apple.mobilephone": @"Phone", @"com.apple.avconferenced": @"FaceTime",
-        @"com.apple.telephonyutilities.callservicesd": @"FaceTime",
-        @"net.whatsapp.whatsapp": @"WhatsApp", @"desktop.whatsapp": @"WhatsApp",
-        @"com.hnc.discord": @"Discord", @"com.hnc.discordcanary": @"Discord", @"com.hnc.discordptb": @"Discord",
-        @"com.gather.gatherv2": @"Gather", @"com.gather.gather": @"Gather",
-        @"org.whispersystems.signal-desktop": @"Signal", @"ru.keepcoder.telegram": @"Telegram",
-        @"com.tdesktop.telegram": @"Telegram", @"org.telegram.desktop": @"Telegram",
-        @"com.tencent.xinwechat": @"WeChat", @"jp.naver.line.mac": @"LINE",
-        @"com.webex.meetingmanager": @"Webex", @"com.cisco.webexmeetingsapp": @"Webex",
-        @"cisco-systems.spark": @"Webex", @"im.riot.app": @"Element"
-    };
+    static NSDictionary<NSString *, NSString *> *apps;
+    static NSSet<NSString *> *slowApps;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        apps = @{
+            @"us.zoom.xos": @"Zoom", @"us.zoom.cpthost": @"Zoom", @"us.zoom.caphost": @"Zoom",
+            @"us.zoom.aomhost": @"Zoom", @"us.zoom.zoomcefhelper": @"Zoom", @"us.zoom.zccimeetinghost": @"Zoom",
+            @"us.zoom.zoomphone": @"Zoom", @"us.zoom.zoomhybridconf": @"Zoom",
+            @"com.microsoft.teams2": @"Microsoft Teams", @"com.microsoft.teams": @"Microsoft Teams",
+            @"com.tinyspeck.slackmacgap": @"Slack", @"anomaly.blood-slack": @"Slack", @"com.apple.facetime": @"FaceTime",
+            @"com.apple.mobilephone": @"Phone", @"com.apple.avconferenced": @"FaceTime",
+            @"com.apple.telephonyutilities.callservicesd": @"FaceTime",
+            @"net.whatsapp.whatsapp": @"WhatsApp", @"desktop.whatsapp": @"WhatsApp",
+            @"com.hnc.discord": @"Discord", @"com.hnc.discordcanary": @"Discord", @"com.hnc.discordptb": @"Discord",
+            @"com.gather.gatherv2": @"Gather", @"com.gather.gather": @"Gather",
+            @"org.whispersystems.signal-desktop": @"Signal", @"ru.keepcoder.telegram": @"Telegram",
+            @"com.tdesktop.telegram": @"Telegram", @"org.telegram.desktop": @"Telegram",
+            @"com.tencent.xinwechat": @"WeChat", @"jp.naver.line.mac": @"LINE",
+            @"com.webex.meetingmanager": @"Webex", @"com.cisco.webexmeetingsapp": @"Webex",
+            @"cisco-systems.spark": @"Webex", @"im.riot.app": @"Element"
+        };
+        // A short Slack microphone check is often a voice message.
+        slowApps = [NSSet setWithArray:@[@"Slack", @"WhatsApp", @"Gather", @"Signal", @"Telegram", @"WeChat", @"LINE", @"Element"]];
+    });
     NSString *canonical = bundle.lowercaseString;
     while (canonical.length) {
         NSString *label = apps[canonical];
         if (label) {
-            BOOL slow = [@[@"WhatsApp", @"Gather", @"Signal", @"Telegram", @"WeChat", @"LINE", @"Element"] containsObject:label];
+            BOOL slow = [slowApps containsObject:label];
             NSString *provider = [@"app:" stringByAppendingString:label.lowercaseString];
             JardCall *call = makeCall(provider, provider, label, @"", slow);
             call.captureApplication = canonical;

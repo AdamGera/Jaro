@@ -44,28 +44,66 @@ internal data class KeyboardPage(
     val pad: Pad? = null,
     /** Labs › Keyboard › Number row: the letter pages draw 1 to 0 above their letters too. */
     val numberRow: Boolean = false,
-    /** Labs › Keyboard › Local currency: the phone's symbol, read once for the page, that the 123 page shows
-     * in place of $, or null for $. */
+    /** Labs › Keyboard › Local currency: the phone's symbol, read once for the page, that the ?123 page shows
+     * in place of $ and that d holds on the letters, or null for $. The =< page then shows $ in that symbol's
+     * slot, or in ¥'s for one it has none, so both pages keep their keys and neither draws a symbol twice. */
     val currency: Char? = null,
+    /** Labs › Keyboard › SwiftKey layout: SwiftKey's held letter symbols and bottom row on the letters, and its
+     * 123 and {&= pages in place of Gboard's ?123 and =<. */
+    val swiftKey: Boolean = false,
+    /** Labs › Keyboard › Compact German layout: German's letters without the ü, ö and ä keys, held on u, o and a. */
     val compactGerman: Boolean = false,
+    /** Labs › Keyboard › Hungarian QWERTY layout: Hungarian's letters on QWERTY instead of QWERTZ, the same holds. */
+    val hungarianQwerty: Boolean = false,
 ) {
-    val letterLayout get() =
-        if (compactGerman && language.layoutCode == "de") KeyboardLetters.COMPACT_GERMAN else language.layoutCode
-
-    val lines: List<String> get() {
-        val code = language.layoutCode
-        return when {
-            !symbols -> KeyboardLetters.rows(letterLayout)
-            more -> KeyboardLetters.symbols(code, currency)
-            else -> KeyboardLetters.numbers(code, currency)
-        }
+    /** Which letters the keys draw and hold: [KeyboardLetters.COMPACT_GERMAN] for German with Compact German layout
+     * on, [KeyboardLetters.HUNGARIAN_QWERTY] for Hungarian with Hungarian QWERTY layout on, else the layout's own code. */
+    val letterLayout: String get() = when {
+        compactGerman && language.layoutCode == "de" -> KeyboardLetters.COMPACT_GERMAN
+        hungarianQwerty && language.layoutCode == "hu" -> KeyboardLetters.HUNGARIAN_QWERTY
+        else -> language.layoutCode
     }
 
-    /** The ten digits above the letter rows while the number row shows; ?123 and the pads keep their own. */
-    val digits: String? get() = if (numberRow && !symbols && pad == null) KeyboardLetters.DIGITS else null
+    val lines: List<String> get() = when {
+        !symbols -> KeyboardLetters.rows(letterLayout)
+        swiftKey && more -> KeyboardLetters.swiftKeySymbols(currency)
+        swiftKey -> KeyboardLetters.swiftKeyNumbers(currency)
+        more -> KeyboardLetters.symbols(currency)
+        else -> KeyboardLetters.numbers(currency, digitSet, arabic)
+    }
 
-    /** Row 1's digit corner hint, or none while the number row already shows the digit. */
-    fun hint(row: Int, index: Int): Char? = if (digits != null) null else KeyboardLetters.digit(row, index)
+    /** Whether the layout is Arabic's (Labs › Keyboard › Arabic layout): its Eastern Arabic digits, ، ؛ ؟ and
+     * its comma key's own mark. */
+    val arabic: Boolean get() = letterLayout == "ar"
+
+    /** The digits the keys type: the layout's own set, Arabic's ١ to ٠ for العربية. */
+    val digitSet: String get() = KeyboardLetters.digits(letterLayout)
+
+    /** SwiftKey's {&= page has no comma, period or emoji key in its bottom row: these four marks sit between space
+     * and enter instead. Every other page has none, and keeps its comma and period keys. */
+    val bottomMarks: String get() = if (swiftKey && symbols && more) KeyboardLetters.SWIFTKEY_BOTTOM else ""
+
+    /** What the bottom row's comma key types: the field's own mark on the letters (Gboard's @ in an email
+     * field and / in a URL), a comma on ?123, and =<'s <, which that page's seven-key row leaves out.
+     * العربية types its own ، where English types a comma. */
+    val commaText: String get() = when {
+        !symbols -> if (arabic && kind == FieldKind.Text) "،" else kind.mark
+        swiftKey -> ","
+        more -> "<"
+        arabic -> "،"
+        else -> ","
+    }
+
+    /** What the bottom row's period key types: . on the letters and ?123, and =<'s >. */
+    val periodText: String get() = if (symbols && more && !swiftKey) ">" else "."
+
+    /** The ten digits above the letter rows while the number row shows; ?123 and the pads keep their own. */
+    val digits: String? get() = if (numberRow && !symbols && pad == null) digitSet else null
+
+    /** Row 1's digit corner hint, or none while the number row already shows the digit, and none on Arabic's
+     * letters: Arabic's row-1 keys hold their hamza seats and forms first, as Apple's Arabic keyboard's do. */
+    fun hint(row: Int, index: Int): Char? =
+        if (digits != null || arabic) null else KeyboardLetters.digit(row, index, digitSet)
 }
 
 /** Sizes in dp, measured from Gboard on a Pixel 8 emulator (API 36, 411 dp wide, default
@@ -113,6 +151,8 @@ internal object KeyboardMetrics {
     const val DELETE_REPEAT_EVERY = 50L
     /** A key held this long shows what it holds (Gboard's long press: between 300 and 350 ms). */
     const val HOLD_MS = 300L
+    /** A key held still this long dictates, as the Jaro key does (SwiftKey layout's comma). */
+    const val TALK_HOLD_MS = 350L
     /** Gboard's pads: 53.3 dp keys on the letters' 58.9 dp rows (a 5.7 dp gap between rows). */
     const val PAD_ROW_GAP = 5.7f
     /** Gboard ticks again as a key lifts when it was held at least this long. */

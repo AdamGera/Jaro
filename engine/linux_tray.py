@@ -21,6 +21,8 @@ UPDATES = {
 }
 PHASE = {"idle": 10, "recording": 11, "starting": 12, "saving": 13, "unavailable": 14}
 ENTRIES = {
+    30: ("Speech model", ""), 31: ("Rumble2 Flash", "model-rumble"),
+    32: ("Cohere Transcribe 2 Nano", "model-cohere-nano"), 33: ("Cohere Transcribe 2", "model-cohere"),
     1: ("Open Jaro", "open"), 2: ("Copy last meeting transcript", "copy"), 3: ("Quit Jaro", "quit"),
     10: ("Record Meeting", "record"), 11: ("Stop & Save", "stop"), 12: ("Starting…", ""),
     13: ("Saving…", ""), 14: ("Record Meeting", ""),
@@ -90,6 +92,9 @@ class TrayMenu(ServiceInterface):
     def refresh(self):
         phase, can_copy, _, update = self.tray.view()
         buttons = (1, PHASE[phase], 2) if phase in PHASE else (1,)
+        flags = self.tray.model_view()
+        if flags & 7:
+            buttons += (30,)
         if update in UPDATES:
             buttons += (UPDATES[update],)
         buttons += (3,)
@@ -97,6 +102,14 @@ class TrayMenu(ServiceInterface):
         for key in buttons:
             title, action = ENTRIES[key]
             items[key] = {"label": Variant("s", title), "enabled": Variant("b", bool(action) and (key != 2 or can_copy))}
+        if 30 in items:
+            items[30].update({"children-display": Variant("s", "submenu"), "enabled": Variant("b", True)})
+            for i in range(3):
+                if flags & (1 << i):
+                    checked = bool(flags & (8 << i))
+                    items[31 + i] = {"label": Variant("s", ENTRIES[31 + i][0]),
+                                     "toggle-type": Variant("s", "radio"), "toggle-state": Variant("i", int(checked)),
+                                     "enabled": Variant("b", not (flags & 64 or checked))}
         if items != self.items:
             self.items = items
             self.version += 1
@@ -120,9 +133,13 @@ class TrayMenu(ServiceInterface):
 
     @method()
     def GetLayout(self, parent: "i", recursion: "i", names: "as") -> "u(ia{sv}av)":
-        children = [Variant("(ia{sv}av)", [key, self.properties(key, names), []])
-                    for key in self.items] if parent == 0 and recursion != 0 else []
-        return [self.version, [parent, self.properties(parent, names), children]]
+        def layout(item, depth):
+            children = []
+            if depth and item in (0, 30):
+                children = [Variant("(ia{sv}av)", layout(key, depth - 1)) for key in self.items
+                            if (30 if key > 30 else 0) == item]
+            return [item, self.properties(item, names), children]
+        return [self.version, layout(parent, recursion)]
 
     @method()
     def GetGroupProperties(self, ids: "ai", names: "as") -> "a(ia{sv})":
@@ -155,7 +172,7 @@ class TrayMenu(ServiceInterface):
         return []
 
     def click(self, item, event):
-        if event == "clicked" and item in self.items and self.items[item]["enabled"].value:
+        if event == "clicked" and item != 30 and item in self.items and self.items[item]["enabled"].value:
             self.tray.submit(ENTRIES[item][1])
 
 

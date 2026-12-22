@@ -8,6 +8,12 @@ If you turn on Password manager suggestions in Labs, Android lets Jaro display s
 
 The keyboard saves your settings, custom vocabulary and dictation replacements in private app storage. It can use Android's personal dictionary. If you enable Learn new words, unfamiliar words you explicitly choose to keep may be saved in Android's personal dictionary. This only happens in fields that allow suggestions and personalized learning. You can remove those words from the personal dictionary in Android Settings. When you undo an autocorrection in a field that allows personalization, Jaro can count that undo against a hash of the word pair so it can avoid repeating the correction. Jaro does not save a keystroke log or transcript history. Password fields have no dictation or suggestions. Word files are read or written only when you choose a location using Android’s file picker.
 
+Android stores emoji favorites and keyboard preferences on the device. Optional Labs features can save corrected word pairs with counts and dates, average tap positions, a fast-tap adjustment, imported words, and model timing statistics. Use Delete what Jaro learned to clear correction and touch learning. Remove imported words clears a dictionary import. Words added to Android’s personal dictionary are available to other keyboards and remain there until you remove them.
+
+If you enable Clipboard history, Jaro keeps up to 20 recent texts for an hour each and up to 20 pinned texts until removed. It skips content marked sensitive and copies made while a password field is open. Other apps may leave sensitive text unmarked. Turning off Clipboard history deletes the saved items.
+
+The optional Speech recognizer for apps service lets another app request on-device transcription through Android with microphone permission. That app receives the text and handles it under its own policy.
+
 Basic dictation works offline after installation. If you request an optional speech model, Jaro downloads its pinned file from Hugging Face over HTTPS. The provider receives ordinary connection data such as your IP address. The request includes no microphone audio, typed text, transcripts, or vocabulary.
 
 Jaro Preview also checks a fixed Jaro release manifest on GitHub. You can turn automatic checks off on Home. GitHub receives ordinary connection data, and the request includes no microphone audio, typed text, transcripts, or vocabulary. A download opens in your browser and Android handles installation.

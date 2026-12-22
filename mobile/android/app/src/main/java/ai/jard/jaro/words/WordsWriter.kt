@@ -3,15 +3,22 @@ package ai.jard.jaro.words
 import ai.jard.jaro.speech.WordReplacement
 import java.util.Locale
 
+/** A learned dictation fix as the export sees it; [inUse] is applied and not switched off in Settings. */
+internal data class LearnedFix(val heard: String, val meant: String, val inUse: Boolean)
+
 internal class WordsWritten(val bytes: ByteArray, val terms: Int, val replacements: Int, val notExported: List<WordsSkip>)
 
-/** Writes the currently saved vocabulary and replacement rules as UTF-8. */
+/** Writes a phone's Jaro words file (docs/specs/jaro-words.md, "Writing"): Custom vocabulary's terms, the Word
+ * replacements and, with [includeLearned], the learned fixes in use marked `learned: true`. Text is written
+ * cleaned, and every entry a reader would skip is left out by the reader's own rules, in its order, and counted.
+ * UTF-8 without a byte order mark, non-ASCII as itself rather than `\u` escapes. */
 internal object WordsWriter {
     const val APP = "Jaro for Android"
     const val FILE_NAME = "Jaro-words.jarowords"
     const val MIME_TYPE = "application/vnd.jaro.words+json"
 
-    fun phone(appVersion: String, terms: List<String>, replacements: List<WordReplacement>): WordsWritten {
+    fun phone(appVersion: String, terms: List<String>, replacements: List<WordReplacement>, learned: List<LearnedFix>,
+              includeLearned: Boolean): WordsWritten {
         val notExported = ArrayList<WordsSkip>()
         val vocabulary = ArrayList<String>()
         val termKeys = HashSet<String>()
@@ -25,10 +32,14 @@ internal object WordsWriter {
             termKeys += WordsText.key(term)
             vocabulary += term
         }
+        val sources = ArrayList<Triple<String, WordReplacement, Boolean>>()
+        replacements.forEachIndexed { index, it -> sources += Triple("replacements[$index]", it, false) }
+        if (includeLearned) learned.forEachIndexed { index, fix ->
+            if (fix.inUse) sources += Triple("learnedFixes[$index]", WordReplacement(fix.heard, fix.meant), true)
+        }
         val written = ArrayList<WordsReplacement>()
         val heardKeys = HashSet<String>()
-        for ((index, entry) in replacements.withIndex()) {
-            val path = "replacements[$index]"
+        for ((path, entry, isLearned) in sources) {
             val heard = WordsText.line(entry.heard)
             val write = WordsText.output(entry.write)
             val problem = if (written.size >= WordsReader.MAX_REPLACEMENTS) "overLimit"
@@ -36,7 +47,7 @@ internal object WordsWriter {
                     ?: if (WordsText.key(heard) in heardKeys) "duplicate" else null
             if (problem != null) { notExported += WordsSkip(path, problem); continue }
             heardKeys += WordsText.key(heard)
-            written += WordsReplacement(heard, write)
+            written += WordsReplacement(heard, write, isLearned)
         }
         val version = WordsText.line(appVersion).takeIf {
             it.isNotEmpty() && !WordsText.lineHidden(it) && WordsText.length(it) <= WordsReader.MAX_APP_VERSION_LENGTH
@@ -53,6 +64,7 @@ internal object WordsWriter {
         written.forEachIndexed { index, it ->
             json.append(if (index == 0) "\n" else ",\n").append("    {\"heard\": ").append(quote(it.heard))
                 .append(", \"write\": ").append(quote(it.write))
+            if (it.learned) json.append(", \"learned\": true")
             json.append('}')
         }
         json.append(if (written.isEmpty()) "]\n}\n" else "\n  ]\n}\n")

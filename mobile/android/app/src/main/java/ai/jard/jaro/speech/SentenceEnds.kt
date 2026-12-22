@@ -2,7 +2,16 @@ package ai.jard.jaro.speech
 
 import kotlin.math.sqrt
 
-/** Restores a missed sentence boundary when a pause precedes a capitalized common word. */
+/** Faster English dictation's model sometimes runs two sentences together ("back of the bus We should", "Wednesday My
+ * brother") while still capitalising the second one's first word. Where that word is one English writes in lowercase
+ * (in the English typing model and not on its capitals or spellings list, so not a name, and not "I") and the speaker
+ * paused before it, the first sentence gets its period back. Only the faster engine's text goes through this, before Jaro's shared
+ * formatting; the dictation's last period stays Polished's job.
+ *
+ * On every English clip of the benchmark (README › Faster English dictation) this restored 9 of the 10 sentence ends
+ * the model dropped and put no period inside a sentence for any pause from 60 to 150 ms; [PAUSE_MS] is that band's
+ * middle. Without the pause, words that are also names ("on Main Street", "at Target", "in New York") got stray
+ * periods; a capital alone after a pause added nothing on these clips, so names are left as they are. */
 internal object SentenceEnds {
     const val PAUSE_MS = 100
     /** RMS a quiet 20 ms frame stays under: MicCapture's voiced test, −48 dBFS. */
@@ -37,7 +46,7 @@ internal object SentenceEnds {
         if (!first.isUpperCase()) return false
         val letters = next.text.filter(Char::isLetter)
         if (letters.length > 1 && letters.all(Char::isUpperCase)) return false
-        val plain = next.text.lowercase().filter { it in 'a'..'z' || it in '0'..'9' || it == '\'' }
+        val plain = next.text.lowercase(java.util.Locale.ROOT).filter { it in 'a'..'z' || it in '0'..'9' || it == '\'' }
         if (plain.isEmpty() || plain in I_FORMS || !lowercase(plain)) return false
         return quietMs(pcm, count, word.startMs, next.startMs) >= PAUSE_MS
     }
@@ -50,7 +59,7 @@ internal object SentenceEnds {
         var best = 0; var run = 0
         var at = (fromMs.coerceAtLeast(0) * 16L).coerceAtMost(samples).toInt()
         val end = minOf(toMs * 16L, samples).toInt()
-        while (at <= end - FRAME) {
+        while (at < end - FRAME) {
             var energy = 0.0
             for (i in at until at + FRAME) energy += pcm[i].toDouble() * pcm[i]
             if (sqrt(energy / FRAME) / 32768.0 < QUIET) { run += 20; best = maxOf(best, run) } else run = 0

@@ -441,6 +441,12 @@ static void testMeetingWindow(void) {
     assert(NSWidth(expanded) > NSWidth(rest) && NSHeight(expanded) > NSHeight(rest));
     assert(NSMaxX(expanded) == NSMaxX(rest) && NSMaxY(expanded) == NSMaxY(rest));
     assert(!stop.hidden && stop.enabled && [stop.accessibilityLabel isEqual:@"Stop & Save"]);
+    assert(button(meeting.panel, @"Pause recording").enabled && button(meeting.panel, @"Mute meeting mic").enabled);
+    [meeting handleCapture:@{@"meeting": take, @"event": @"meetingControl", @"paused": @YES, @"muted": @YES}];
+    assert(button(meeting.panel, @"Resume recording").enabled && button(meeting.panel, @"Unmute meeting mic").enabled);
+    assert([[meeting status][@"paused"] boolValue] && [[meeting status][@"muted"] boolValue]);
+    [meeting handleCapture:@{@"meeting": take, @"event": @"meetingControl", @"paused": @NO, @"muted": @NO}];
+    assert(button(meeting.panel, @"Pause recording").enabled && button(meeting.panel, @"Mute meeting mic").enabled);
     NSButton *copyNew = button(meeting.panel, @"Copy New");
     assert([copyNew.accessibilityLabel isEqual:@"Copy new meeting transcript"]);
     assert(NSMinY(stop.frame) > NSMinY(copyNew.frame));

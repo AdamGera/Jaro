@@ -7,7 +7,9 @@ Enable the Jaro keyboard in system settings and dictate into an editable field i
 | iPhone and iPad | iOS or iPadOS 18+, with additional speech features on 26+ supported devices | [Xcode project, App Group, and signing](ios/README.md) |
 | Android | Android 12+ on ARM64 | [Gradle project, offline models, and signing](android/README.md) |
 
-## Release status
+Both keyboards support emoji favorites. On iOS, see **Settings → Experiments** for hold-space dictation, period-key punctuation and live words from the local model. On Android, see **Labs** for hardware shortcuts and additional typing controls. Review [what optional features save](PRIVACY.md) before enabling them.
+
+## Previous release checks
 
 - **iOS and iPadOS** built a complete unsigned Release archive with the app, keyboard, and widgets. Distribution requires Jaro’s Apple Developer signing and App Group provisioning. Verify keyboard setup, microphone and Full Access prompts, model downloads, offline insertion, and screen-lock recovery on physical devices.
 - **Android** built a release APK, a Play bundle, and a separate Preview APK with disposable signing keys. Preview checks for APK updates and opens the download in a browser. Verify physical microphone insertion, TalkBack, and the production signing path before distributing.

@@ -28,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.colorResource
@@ -38,7 +39,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.text.style.TextAlign
 import kotlinx.coroutines.delay
 import ai.jard.jaro.keyboard.speechNote
 import ai.jard.jaro.speech.*
@@ -48,6 +48,17 @@ import ai.jard.jaro.updates.Updates
 internal data class Setup(val mic: Boolean = false, val enabled: Boolean = false, val chosen: Boolean = false,
                          val micNeedsSettings: Boolean = false) {
     val ready get() = mic && enabled && chosen
+    /** Setup's one button: the next step Android needs a person for, in order, so a step already done is skipped. */
+    val next get() = when {
+        !mic -> if (micNeedsSettings) Next.MicrophoneSettings else Next.Microphone
+        !enabled -> Next.Keyboard
+        !chosen -> Next.Choose
+        else -> Next.Try
+    }
+}
+internal enum class Next(val label: Int) {
+    Microphone(R.string.setup_next_microphone), MicrophoneSettings(R.string.setup_next_settings),
+    Keyboard(R.string.setup_next_keyboard), Choose(R.string.setup_next_choose), Try(R.string.setup_next_try)
 }
 
 class MainActivity : ComponentActivity() {
@@ -55,6 +66,8 @@ class MainActivity : ComponentActivity() {
         /** The keyboard's Settings tool opens Jaro on this page, not Home: [PAGE_KEYBOARD] names it. */
         const val EXTRA_PAGE = "ai.jard.jaro.extra.page"
         const val PAGE_KEYBOARD = "keyboard"
+        /** The keyboard's "Speed test done" line opens Labs › Diagnostics. */
+        const val PAGE_DIAGNOSTICS = "diagnostics"
     }
     private val prefs by lazy { getSharedPreferences("setup", MODE_PRIVATE) }
     private val imm by lazy { getSystemService(InputMethodManager::class.java) }
@@ -65,8 +78,11 @@ class MainActivity : ComponentActivity() {
     private var phase by mutableStateOf(SpeechPhase.Idle)
     private var transcript by mutableStateOf("")
     private var notice by mutableStateOf<String?>(null)
-    /** Enable was tapped: back from Android's keyboard list with Jaro on, the keyboard picker opens by itself. */
-    private var enabling = false
+    /** Enable was tapped: back from Android's keyboard list with Jaro on, the keyboard picker opens by itself. Kept in
+     * preferences, so it still does when Android ended Jaro's process while its list was open. */
+    private var enabling: Boolean
+        get() = prefs.getBoolean("enabling", false)
+        set(value) { prefs.edit().putBoolean("enabling", value).apply() }
     private lateinit var capture: MicCapture
     private val changed = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) = refresh()
@@ -76,34 +92,43 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        capture = MicCapture(LocalSpeech(applicationContext),
-            update = { next, reason -> phase = next; notice = speechNote(reason) },
-            meter = {}, insert = { result, _ -> transcript = result.text })
-        page = prefs.getInt("page", 0).coerceIn(0, 3)
+        capture = MicCapture(applicationContext, LocalSpeech(applicationContext), DictationPlace.Home,
+            // Home's Dictate bar too: onStop cancels, so the screen mustn't sleep mid-dictation.
+            update = { next, reason -> phase = next; notice = speechNote(reason); window.keepAwake(next) },
+            meter = {}, insert = { text, _, _, _ -> transcript = text })
+        // Setup is page 1 and its try page 2 (page 0, the welcome before them, is now part of page 1); Home is 3.
+        page = prefs.getInt("page", 1).coerceIn(1, 3)
         // The keyboard's Settings tool opens Jaro on its Keyboard page for the launch that carried the extra.
         // The task keeps its base intent, so a Recents relaunch still carries it: a restored or history
         // launch ignores it.
         val fromHistory = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         val startPage = if (savedInstanceState == null && !fromHistory) intent.getStringExtra(EXTRA_PAGE) else null
         intent.removeExtra(EXTRA_PAGE)
+
+        // Debug builds only: am start --es cpu_capacity 300,300,1024,1024 (right after a force-stop, before any dictation)
+        // rates the cores as given, so an emulator, which the kernel doesn't rate, keeps dictation's threads pinned.
+        if (BuildConfig.DEBUG) intent.getStringExtra("cpu_capacity")?.let { given ->
+            SpeechModel.capacityOverride = given.split(',').map { it.trim().toIntOrNull() }
+        }
         for (name in listOf(Settings.Secure.DEFAULT_INPUT_METHOD, Settings.Secure.ENABLED_INPUT_METHODS))
             contentResolver.registerContentObserver(Settings.Secure.getUriFor(name), false, changed)
         refresh()
         ModelStore.small.refresh(this)
-        ModelStore.english.refresh(this)
         if (BuildConfig.RUMBLE2_ENABLED) ModelStore.rumble2.refresh(this)
+        ModelStore.english.refresh(this)
         setContent {
             JaroTheme {
-                BackHandler(page in 1..2) { go(page - 1) }
+                BackHandler(page == 2) { go(1) }
+                BackHandler(page == 1 && setup.ready) { go(3) }
                 val model = ModelStore.small.state.collectAsState().value
-                if (page == 3) JaroSettings(setup, speech, typing, model, { ModelStore.small.download(this) },
-                    phase, transcript, notice, ::dictate, capture::cancel, { transcript = "" }, { go(it) },
+                if (page == 3) JaroSettings(setup, speech, typing, model, ::modelRowAction,
+                    phase, transcript, notice, ::dictate, { capture.cancel(sound = true) }, { transcript = "" }, { go(it) },
                     { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) },
                     startPage = startPage)
                 else SetupScreen(page, setup, ::go, ::askForMic,
                     enable = { enabling = true; startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) },
-                    choose = { imm.showInputMethodPicker() }, model = model,
-                    download = { ModelStore.small.download(this) })
+                    choose = { imm.showInputMethodPicker() }, model = model, download = ::downloadModel, rowAction = ::modelRowAction,
+                    language = remember(LocalConfiguration.current) { speech.phoneLanguage })
             }
         }
     }
@@ -117,7 +142,15 @@ class MainActivity : ComponentActivity() {
             SpeechPhase.Transcribing -> Unit
         }
     }
-    private fun go(next: Int) {
+    /** The speech model's download, from setup's first tap: it waits for Wi-Fi on mobile data (ModelStore). */
+    private fun downloadModel() = ModelStore.small.download(this)
+    /** The speech model row's action: Download or Try again, or, while it waits for Wi-Fi, the download on mobile data. */
+    private fun modelRowAction() {
+        if (ModelStore.small.state.value == ModelStore.State.WaitingForWifi) ModelStore.small.useMobileData(this)
+        else ModelStore.small.download(this)
+    }
+    private fun go(target: Int) {
+        val next = target.coerceIn(1, 3)
         if (page == 3 && next != 3) { capture.cancel(); transcript = "" }
         page = next
         prefs.edit().putInt("page", next).apply()
@@ -126,6 +159,7 @@ class MainActivity : ComponentActivity() {
         val id = imm.enabledInputMethodList.firstOrNull { it.packageName == packageName }?.id
         val selected = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
         val granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (granted && prefs.getBoolean("asked", false)) prefs.edit().remove("asked").apply()
         setup = Setup(granted, id != null, id != null && id == selected,
             prefs.getBoolean("asked", false) && !granted && !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO))
     }
@@ -137,7 +171,11 @@ class MainActivity : ComponentActivity() {
             permission.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
-    override fun onResume() { super.onResume(); refresh(); Updates.appOpened(this) }
+    override fun onResume() {
+        super.onResume(); refresh(); Updates.appOpened(this)
+        // Labs › Pick the English model for this phone acts here, on a Jaro screen, never from the keyboard.
+        ModelChoiceStore(this).opened()
+    }
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) return
@@ -152,11 +190,6 @@ class MainActivity : ComponentActivity() {
         }
     }
     override fun onStop() { capture.cancel(); super.onStop() }
-    @Suppress("DEPRECATION")
-    override fun onTrimMemory(level: Int) {
-        super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_RUNNING_LOW && level != TRIM_MEMORY_UI_HIDDEN) SpeechModel.releaseSoon()
-    }
     override fun onDestroy() { capture.close(); contentResolver.unregisterContentObserver(changed); super.onDestroy() }
 }
 
@@ -165,14 +198,15 @@ internal fun JaroTheme(content: @Composable () -> Unit) {
     val ink = colorResource(R.color.ink)
     val page = colorResource(R.color.page)
     val scheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
-    MaterialTheme(typography = jaroTypography, colorScheme = scheme.copy(primary = colorResource(R.color.accent), onPrimary = colorResource(R.color.on_accent), surface = page,
+    MaterialTheme(typography = jaroTypography, colorScheme = scheme.copy(primary = ink, onPrimary = page, surface = page,
         background = page, onSurface = ink, onBackground = ink, onSurfaceVariant = colorResource(R.color.quiet),
         surfaceVariant = colorResource(R.color.sheet), outline = colorResource(R.color.rule)), content = content)
 }
 
 @Composable
-private fun SetupScreen(page: Int, setup: Setup, go: (Int) -> Unit, ask: () -> Unit,
-                        enable: () -> Unit, choose: () -> Unit, model: ModelStore.State, download: () -> Unit) {
+private fun SetupScreen(page: Int, setup: Setup, go: (Int) -> Unit, ask: () -> Unit, enable: () -> Unit, choose: () -> Unit,
+                        model: ModelStore.State, download: () -> Unit, rowAction: () -> Unit,
+                        language: PhoneLanguage) {
     val colors = MaterialTheme.colorScheme
     var text by remember(page) { mutableStateOf("") }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -180,67 +214,47 @@ private fun SetupScreen(page: Int, setup: Setup, go: (Int) -> Unit, ask: () -> U
         Box(Modifier.safeDrawingPadding(), contentAlignment = Alignment.TopCenter) {
             Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().fillMaxHeight().padding(horizontal = 24.dp)) {
                 Row(Modifier.fillMaxWidth().height(64.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (page in 1..2) IconButton(onClick = { go(page - 1) }) {
+                    if (page == 2) IconButton(onClick = { go(1) }) {
                         Icon(painterResource(R.drawable.ic_back), stringResource(R.string.back), Modifier.size(22.dp))
                     } else {
-                        Icon(painterResource(R.drawable.jaro_mark), null, Modifier.size(24.dp), tint = colors.primary)
+                        Icon(painterResource(R.drawable.jaro_mark), null, Modifier.size(24.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(stringResource(R.string.app_name), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
                     }
-                    Spacer(Modifier.weight(1f))
-                    Text(stringResource(R.string.setup_step, page + 1, 3), color = colors.onSurfaceVariant,
-                        style = MaterialTheme.typography.labelLarge)
                 }
-                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
-                    verticalArrangement = if (page == 0) Arrangement.Center else Arrangement.Top) {
-                    when (page) {
-                        0 -> {
-                            Welcome()
+                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
+                    if (page == 2) Practice(text, { text = it }, setup, choose, model)
+                    else {
+                        // Moves on by itself once the last step is done here, as iPhone Jaro's setup does
+                        // (not when Back returns to a page that was already done).
+                        var wasReady by remember { mutableStateOf(setup.ready) }
+                        LaunchedEffect(setup.ready) {
+                            if (setup.ready && !wasReady) { delay(800); go(2) }
+                            wasReady = setup.ready
                         }
-                        1 -> {
-                            // Moves on by itself once the last row is done here, as iPhone Jaro's setup does
-                            // (not when Back returns to a page that was already done).
-                            var wasReady by remember { mutableStateOf(setup.ready) }
-                            LaunchedEffect(setup.ready) {
-                                if (setup.ready && !wasReady) { delay(800); go(2) }
-                                wasReady = setup.ready
-                            }
-                            Spacer(Modifier.height(26.dp))
-                            Heading(stringResource(R.string.setup_title))
-                            Detail(stringResource(R.string.setup_detail))
-                            Spacer(Modifier.height(24.dp))
-                            Column(Modifier.fillMaxWidth().background(colors.surfaceVariant, RoundedCornerShape(16.dp))
-                                .padding(horizontal = 16.dp)) {
-                                SetupRow(stringResource(R.string.setup_microphone), stringResource(R.string.setup_microphone_detail), setup.mic,
-                                    stringResource(if (setup.micNeedsSettings) R.string.setup_settings else R.string.setup_allow), ask)
-                                HorizontalDivider(color = colors.outline)
-                                SetupRow(stringResource(R.string.setup_keyboard), stringResource(when {
-                                    setup.chosen -> R.string.setup_keyboard_chosen
-                                    setup.enabled -> R.string.setup_keyboard_enabled
-                                    else -> R.string.setup_keyboard_off
-                                }), setup.chosen, stringResource(if (setup.enabled) R.string.setup_choose else R.string.setup_enable),
-                                    if (setup.enabled) choose else enable)
-                                HorizontalDivider(color = colors.outline)
-                                ModelRow(model, download)
-                            }
+                        Spacer(Modifier.height(20.dp))
+                        OnDevice()
+                        Spacer(Modifier.height(14.dp))
+                        Heading(stringResource(R.string.setup_welcome_title))
+                        Spacer(Modifier.height(24.dp))
+                        Column(Modifier.fillMaxWidth().background(colors.surfaceVariant, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 16.dp)) {
+                            SetupRow(stringResource(R.string.setup_microphone), stringResource(
+                                if (setup.micNeedsSettings) R.string.setup_microphone_blocked else R.string.setup_microphone_note), setup.mic)
+                            HorizontalDivider(color = colors.outline)
+                            SetupRow(stringResource(R.string.setup_keyboard), stringResource(when {
+                                setup.chosen -> R.string.setup_keyboard_chosen
+                                setup.enabled -> R.string.setup_keyboard_enabled
+                                else -> R.string.setup_keyboard_off
+                            }), setup.chosen)
+                            HorizontalDivider(color = colors.outline)
+                            ModelRow(model, rowAction)
+                            HorizontalDivider(color = colors.outline)
+                            SetupRow(stringResource(R.string.setup_language), languageNote(language), false)
                         }
-                        2 -> {
-                            Spacer(Modifier.height(16.dp))
-                            Heading(stringResource(R.string.setup_try_title))
-                            Detail(stringResource(R.string.setup_try_detail))
-                            Spacer(Modifier.height(20.dp))
-                            val focus = remember { FocusRequester() }
-                            OutlinedTextField(value = text, onValueChange = { text = it },
-                                modifier = Modifier.fillMaxWidth().focusRequester(focus),
-                                placeholder = { Text(stringResource(R.string.setup_try_hint)) }, minLines = 2, maxLines = 4,
-                                shape = RoundedCornerShape(12.dp), keyboardOptions = KeyboardOptions(
-                                    capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.None))
-                            val windowFocused = LocalWindowInfo.current.isWindowFocused
-                            LaunchedEffect(windowFocused) {
-                                if (windowFocused) { focus.requestFocus(); keyboard?.show() }
-                            }
-                            if (!setup.chosen) TextButton(onClick = choose) { Text(stringResource(R.string.setup_choose_jaro)) }
-                        }
+                        // Said before Android's own warning, which every keyboard gets, so it isn't a surprise.
+                        if (setup.next == Next.Keyboard) Detail(stringResource(R.string.setup_keyboard_warning))
+                        Spacer(Modifier.height(16.dp))
                     }
                 }
                 if (page == 2 && text.isBlank()) {
@@ -248,22 +262,76 @@ private fun SetupScreen(page: Int, setup: Setup, go: (Int) -> Unit, ask: () -> U
                         Text(stringResource(R.string.setup_skip))
                     }
                 } else {
+                    val next = setup.next
                     Button(onClick = {
-                        when (page) {
-                            0 -> go(1)
-                            1 -> go(2)
-                            2 -> { keyboard?.hide(); go(3) }
+                        if (page == 2) { keyboard?.hide(); go(3) }
+                        else {
+                            // The first tap starts the speech model's download, as Get started did.
+                            download()
+                            when (next) {
+                                Next.Microphone, Next.MicrophoneSettings -> ask()
+                                Next.Keyboard -> enable()
+                                Next.Choose -> choose()
+                                Next.Try -> go(2)
+                            }
                         }
-                    }, enabled = page != 1 || setup.ready, shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth().height(52.dp)) {
-                        Text(stringResource(listOf(R.string.setup_get_started, R.string.setup_continue, R.string.setup_done)[page]),
-                            style = MaterialTheme.typography.titleMedium)
+                    }, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth().height(52.dp)) {
+                        Text(stringResource(if (page == 2) R.string.setup_done else next.label), style = MaterialTheme.typography.titleMedium)
                     }
                 }
                 Spacer(Modifier.height(16.dp))
             }
         }
     }
+}
+
+/** The try page: a field with Jaro's keyboard up. A first dictation is confirmed, and when the smaller built-in model
+ * wrote it (the download still running), that is said too, so its result isn't taken for Jaro's own. */
+@Composable
+private fun Practice(text: String, change: (String) -> Unit, setup: Setup, choose: () -> Unit, model: ModelStore.State) {
+    val keyboard = LocalSoftwareKeyboardController.current
+    Spacer(Modifier.height(16.dp))
+    Heading(stringResource(R.string.setup_try_title))
+    Detail(stringResource(R.string.setup_try_detail))
+    Spacer(Modifier.height(20.dp))
+    val focus = remember { FocusRequester() }
+    OutlinedTextField(value = text, onValueChange = change,
+        modifier = Modifier.fillMaxWidth().focusRequester(focus),
+        placeholder = { Text(stringResource(R.string.setup_try_hint)) }, minLines = 2, maxLines = 4,
+        shape = RoundedCornerShape(12.dp), keyboardOptions = KeyboardOptions(
+            capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.None))
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(windowFocused) {
+        if (windowFocused) { focus.requestFocus(); keyboard?.show() }
+    }
+    if (!setup.chosen) TextButton(onClick = choose) { Text(stringResource(R.string.setup_choose_jaro)) }
+    // The keyboard and this page share Jaro's process: a dictation the keyboard put in since the page opened.
+    val before = remember { lastDictation.value }
+    val last by lastDictation.collectAsState()
+    // Null until a dictation went in; then whether the smaller built-in model wrote it. The model is loaded for the
+    // decode itself, so the download's state as the text goes in is the model that wrote it.
+    var builtIn by remember { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(last) {
+        val dictation = last
+        if (dictation != null && dictation !== before && dictation.place == DictationPlace.Keyboard && dictation.insertedMs != null)
+            builtIn = model != ModelStore.State.Ready
+    }
+    val note = when {
+        builtIn == true -> when (model) {
+            is ModelStore.State.Loading -> stringResource(R.string.setup_try_built_in_loading, model.percent)
+            ModelStore.State.Ready -> stringResource(R.string.setup_try_built_in_ready)
+            else -> stringResource(R.string.setup_try_built_in)
+        }
+        builtIn == false -> null
+        model is ModelStore.State.Loading -> stringResource(R.string.setup_try_model_loading, model.percent)
+        model is ModelStore.State.Retry || model == ModelStore.State.WaitingForWifi -> modelStatus(model)
+        else -> null
+    }
+    if (builtIn != null) {
+        Spacer(Modifier.height(16.dp))
+        Text(stringResource(R.string.setup_try_done), style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+    }
+    if (note != null) Detail(note)
 }
 
 @Composable private fun Heading(text: String) = Text(text, fontSize = 34.sp, lineHeight = 39.sp,
@@ -275,60 +343,59 @@ private fun SetupScreen(page: Int, setup: Setup, go: (Int) -> Unit, ask: () -> U
 }
 
 @Composable
-private fun SetupRow(title: String, note: String, ready: Boolean, action: String, onClick: () -> Unit) {
+private fun SetupRow(title: String, note: String, ready: Boolean) {
     Row(Modifier.fillMaxWidth().heightIn(min = 76.dp).padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title, fontWeight = FontWeight.Medium)
             Text(note, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }
-        if (ready) Text(stringResource(R.string.setup_ready), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
-        else TextButton(onClick) { Text(action) }
+        if (ready) Text(stringResource(R.string.setup_ready), color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(start = 12.dp))
     }
 }
 
-@Composable private fun Welcome() {
-    val colors = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.size(104.dp).background(colors.surfaceVariant, RoundedCornerShape(30.dp)),
-            contentAlignment = Alignment.Center) {
-            Icon(painterResource(R.drawable.jaro_mark), null, Modifier.size(62.dp), tint = colors.primary)
-        }
-        Spacer(Modifier.height(20.dp))
-        Row(Modifier.height(28.dp).background(colors.surfaceVariant, RoundedCornerShape(50))
-            .padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(painterResource(R.drawable.ic_lock), null, Modifier.size(13.dp))
-            Spacer(Modifier.width(6.dp))
-            Text(stringResource(R.string.setup_on_device), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-        }
-        Spacer(Modifier.height(16.dp))
-        Text(stringResource(R.string.setup_welcome_title), fontSize = 28.sp, lineHeight = 32.sp,
-            letterSpacing = (-0.4).sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
-        Spacer(Modifier.height(12.dp))
-        Text(stringResource(R.string.setup_welcome_detail),
-            modifier = Modifier.widthIn(max = 320.dp), color = colors.onSurfaceVariant,
-            textAlign = TextAlign.Center, style = MaterialTheme.typography.bodyMedium)
+/** "100% on device", as the welcome page had it. */
+@Composable private fun OnDevice() {
+    Row(Modifier.height(28.dp).background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(50))
+        .padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(painterResource(R.drawable.ic_lock), null, Modifier.size(13.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(stringResource(R.string.setup_on_device), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
-/** The speech model's state in a few words, shared by setup, Dictation, and optional Labs models. */
-@Composable internal fun modelStatus(
-    state: ModelStore.State,
-    sizeMb: Int = 190,
-    builtInFallback: Boolean = true,
-) = when (state) {
+/** The language row's line: what Automatic dictates in and why, or the language chosen in Settings. */
+@Composable private fun languageNote(language: PhoneLanguage): String {
+    val spoken = language.spoken.label
+    val others = language.others.map { it.label }
+    return when {
+        // Listening, Automatic chooses among these as you speak, as Settings and the Jaro menu list them.
+        language.listensAmong.isNotEmpty() -> language.listensAmong.joinToString(stringResource(R.string.language_list_separator)) { it.label }
+        !language.automatic -> spoken
+        language.unsupported != null -> stringResource(R.string.setup_language_unsupported, spoken, language.unsupported)
+        others.size >= 2 -> stringResource(R.string.setup_language_first, spoken, stringResource(R.string.setup_language_or, others[0], others[1]))
+        others.size == 1 -> stringResource(R.string.setup_language_first, spoken, others[0])
+        else -> stringResource(R.string.setup_language_phone, spoken)
+    }
+}
+
+/** The speech model's state in a few words, the same in setup and in Dictation. */
+@Composable internal fun modelStatus(state: ModelStore.State) = when (state) {
     ModelStore.State.Ready -> stringResource(R.string.model_ready)
-    ModelStore.State.Available -> stringResource(if (builtInFallback) R.string.model_available else R.string.model_optional_available)
+    ModelStore.State.Available -> stringResource(R.string.model_available)
     is ModelStore.State.Retry -> stringResource(when (state.problem) {
-        ModelStore.Problem.Connection -> if (builtInFallback) R.string.model_no_connection else R.string.model_optional_no_connection
-        ModelStore.Problem.Space -> if (builtInFallback) R.string.model_no_space else R.string.model_optional_no_space
-        ModelStore.Problem.Server -> if (builtInFallback) R.string.model_stopped else R.string.model_optional_stopped
+        ModelStore.Problem.Connection -> R.string.model_no_connection
+        ModelStore.Problem.Space -> R.string.model_no_space
+        ModelStore.Problem.Server -> R.string.model_stopped
     })
-    is ModelStore.State.Loading -> stringResource(R.string.model_loading, sizeMb, state.percent)
+    is ModelStore.State.Loading -> stringResource(R.string.model_loading, state.percent)
+    ModelStore.State.WaitingForWifi -> stringResource(R.string.model_waiting_wifi)
 }
 internal fun modelAction(state: ModelStore.State) = when (state) {
     ModelStore.State.Available -> R.string.model_download
     is ModelStore.State.Retry -> R.string.model_try_again
+    ModelStore.State.WaitingForWifi -> R.string.model_use_mobile_data
     else -> null
 }
 
@@ -337,9 +404,11 @@ internal fun modelAction(state: ModelStore.State) = when (state) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 54.dp)) {
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.model_title), fontWeight = FontWeight.Medium)
-                Text(modelStatus(state), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                Text(if (state == ModelStore.State.Available) stringResource(R.string.setup_model_size) else modelStatus(state),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             }
-            modelAction(state)?.let { TextButton(onClick = download) { Text(stringResource(it)) } }
+            // Setup's first tap starts the download; the row keeps Try again and, waiting for Wi-Fi, Use mobile data.
+            if (state != ModelStore.State.Available) modelAction(state)?.let { TextButton(onClick = download) { Text(stringResource(it)) } }
         }
         if (state is ModelStore.State.Loading) LinearProgressIndicator(progress = { state.percent / 100f },
             modifier = Modifier.fillMaxWidth(), trackColor = MaterialTheme.colorScheme.outline)

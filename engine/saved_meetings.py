@@ -116,16 +116,27 @@ def interrupted_meetings(library):
                "processed": 0, "status": "interrupted"}, Path(draft["path"])
 
 
-def meetings(library, query="", limit=20, *, since=None, until=None, live=None, include_in_progress=True, meetings_only=True):
+def meetings(library, query="", limit=20, *, since=None, until=None, live=None, include_in_progress=True, meetings_only=True, tag=None):
     now = datetime.now(timezone.utc)
     first, last = date_bound(since, now), date_bound(until, now, through=True)
     if first is not None and last is not None and first >= last:
         raise ValueError("The until time must be after the since time.")
     rows = library.list("", meetings_only=meetings_only)
+    if tag is not None:
+        if not tag.strip() or len(tag.strip()) > 80 or not tag.isprintable():
+            raise ValueError("Use a single-line tag of 1 to 80 characters.")
+        if not rows:
+            return []
+        with library.connection() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meeting_tags'").fetchone():
+                return []
+            ids = {r[0] for r in db.execute("SELECT session_id FROM meeting_tags WHERE tag_key=?", (tag.strip().casefold(),))}
+        rows = [row for row in rows if row["id"] in ids]
     saved = {row["id"] for row in rows}
-    rows.extend(draft for draft, _ in interrupted_meetings(library)
-                if draft["id"] not in saved and (not live or draft["id"] != live["id"]))
-    if live and not any(row["id"] == live["id"] and row["status"] != "processing" for row in rows):
+    if tag is None:
+        rows.extend(draft for draft, _ in interrupted_meetings(library)
+                    if draft["id"] not in saved and (not live or draft["id"] != live["id"]))
+    if tag is None and live and not any(row["id"] == live["id"] and row["status"] != "processing" for row in rows):
         rows = [{key: value for key, value in live.items() if key != "meetingTurns"},
                 *(row for row in rows if row["id"] != live["id"])]
     terms = set(words(query))
@@ -382,13 +393,13 @@ def speech_excerpt(turn, *, before):
 
 
 def meeting_search_report(library, query, limit=10, *, identifier=None, since=None, until=None, live=None,
-                          include_in_progress=True, fuzzy=True, meetings_only=True):
+                          include_in_progress=True, fuzzy=True, meetings_only=True, tag=None):
     from saved_dictations import search_vocabulary
 
     vocabulary = search_vocabulary() if fuzzy else ()
     key = get_meeting(library, identifier, turns=False, live=live, meetings_only=meetings_only)["id"] if identifier else None
     rows = meetings(library, limit=None, since=since, until=until, live=live,
-                    include_in_progress=include_in_progress, meetings_only=meetings_only)
+                    include_in_progress=include_in_progress, meetings_only=meetings_only, tag=tag)
     passages, details, speech = [], {}, {}
     for row in rows:
         if key and row["id"] != key:

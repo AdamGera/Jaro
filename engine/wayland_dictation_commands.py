@@ -135,9 +135,9 @@ def dispatch_meeting_trash(root, identifier):
                            purpose="move a meeting to Trash")
 
 
-def dispatch_meeting(root, action, *, title=""):
-    command = MEETING_COMMAND + json.dumps({"action": action, "title": title})
-    return request_command(root, command, timeout=2 if action == "live" else 60, limit=8192, purpose="use meeting commands")
+def dispatch_meeting(root, action, *, title="", **options):
+    command = MEETING_COMMAND + json.dumps({"action": action, "title": title, **options})
+    return request_command(root, command, timeout=2 if action == "live" else 125 if action == "import" else 60, limit=8192, purpose="use meeting commands")
 
 
 def dispatch_annotation(root, action, **options):

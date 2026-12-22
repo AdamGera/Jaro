@@ -17,6 +17,50 @@ import server
 
 
 class RustSpeechTests(unittest.TestCase):
+    def test_window_terms_stay_off_urls_and_remote_requests(self):
+        async def check():
+            def handle(request):
+                self.assertNotIn("MacBook", str(request.url))
+                if request.url.host == "127.0.0.1":
+                    self.assertEqual(json.loads(request.headers["x-jaro-screen-terms"]), ["MacBook", "André"])
+                else:
+                    self.assertNotIn("x-jaro-screen-terms", request.headers)
+                return httpx.Response(200, json={"text": "ok"})
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+                for url in ("http://127.0.0.1", "https://localhost.example.org"):
+                    client = rust_speech.RustSpeechClient(url, http=http)
+                    await client.transcribe_pcm(bytes(4), screen_terms=("MacBook", "André"))
+        asyncio.run(check())
+
+    def test_existing_text_never_sent_to_remote_speech_server(self):
+        http = AsyncMock()
+        client = rust_speech.RustSpeechClient("https://localhost.example.org", http=http)
+        self.assertIsNone(asyncio.run(client.process_text("private", ("format",), "en")))
+        http.post.assert_not_awaited()
+
+    def test_menu_speech_switch_forbids_downloads_but_settings_can_install(self):
+        async def check():
+            for menu in (True, False):
+                headers = {"origin": server.URL}
+                if menu:
+                    headers["X-Jaro-Installed-Only"] = "1"
+                state = SimpleNamespace(draining=False, speech_model_setup=None)
+                request = SimpleNamespace(headers=headers, app=SimpleNamespace(state=state))
+                with (
+                    patch.object(server, "cohere_binary", return_value=Path("test")),
+                    patch.object(server, "speech_model_settings", return_value={}),
+                    patch.object(server, "start_job") as job,
+                    patch.object(server, "ensure_cohere_speech", new_callable=AsyncMock) as ensure,
+                    patch.object(server, "save_speech_model") as save,
+                ):
+                    await server.set_speech_model(request, "cohere")
+                    await job.call_args.args[1]
+                    ensure.assert_awaited_once_with(state, "cohere", install=not menu)
+                    save.assert_called_once_with(state, "cohere")
+                    self.assertIsNone(state.speech_model_setup)
+        asyncio.run(check())
+
     def test_cohere_offline_install_serializes_concurrent_verified_downloads(self):
         data = b"pinned Cohere model"
         key = "cohere-nano"
@@ -862,6 +906,13 @@ class RustSpeechTests(unittest.TestCase):
                     await cleanup.close()
 
         asyncio.run(run())
+
+    def test_speech_idle_setting_keeps_defaults_unless_valid(self):
+        for raw, expected in [("", None), ("0", None), ("59", None), ("60", 60), (" 300 ", 300),
+                              ("86400", 86400), ("86401", None), ("later", None), ("9" * 5000, None)]:
+            with self.subTest(raw=raw[:10]), patch.dict(rust_speech.os.environ, {"JARO_SPEECH_IDLE_SECONDS": raw}):
+                self.assertEqual(rust_speech.speech_idle_seconds(), expected)
+                self.assertEqual(rust_speech.speech_idle_seconds(90), expected or 90)
 
     def test_start_speech_process_recovers_after_cached_tmpdir_is_removed(self):
         import os

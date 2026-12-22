@@ -10,6 +10,7 @@ import Foundation
 /// keyboard next finishes a dictation by itself.
 nonisolated struct KeyboardSelfDictation {
     enum Reason: String {
+        case webCapture
         case memory
         case speechModel
         case multilingual
@@ -76,6 +77,7 @@ nonisolated struct KeyboardSelfDictation {
            now.timeIntervalSince(handed.at) < Self.recentWindow {
             return handed.reason
         }
+        if KeyboardCaptureAvailability(defaults: defaults).isUnavailable { return .webCapture }
         let languages = LanguageSettings(defaults: defaults)
         // Speech model in keyboard (on unless turned off) dictates the multilingual model's
         // language in the keyboard only once the keyboard has that model loaded; until then

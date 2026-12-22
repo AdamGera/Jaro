@@ -8,9 +8,13 @@ mod diarizer;
 mod engine;
 mod gguf_header;
 mod pause_segmenter;
+mod processing;
+mod recovery;
 mod server;
 mod session;
 mod vad;
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+mod vulkan;
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -69,8 +73,7 @@ enum Commands {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     // Match Hex's macOS M5 Metal safety guard before any ggml-metal backend initializes.
     #[cfg(target_os = "macos")]
     if std::env::var_os("GGML_METAL_TENSOR_DISABLE").is_none() {
@@ -78,6 +81,14 @@ async fn main() -> Result<()> {
         unsafe { std::env::set_var("GGML_METAL_TENSOR_DISABLE", "1") };
     }
 
+    // Do this before Tokio or either model worker can initialize ggml.
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    vulkan::configure();
+    run()
+}
+
+#[tokio::main]
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -192,6 +203,7 @@ async fn main() -> Result<()> {
                 "durationMs": result.duration_ms,
                 "inferenceMs": result.inference_ms,
                 "source": result.source,
+                "language": result.language,
                 "text": result.text,
             });
             println!("{}", serde_json::to_string_pretty(&out)?);

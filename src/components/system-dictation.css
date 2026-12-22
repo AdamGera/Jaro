@@ -803,3 +803,41 @@
   border-radius: 7px;
   background: var(--background);
 }
+
+.gemini-key {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: min(100%, 16rem);
+  flex-wrap: wrap;
+}
+.gemini-key input {
+  flex: 1 1 7rem;
+  min-width: 7rem;
+  width: 10rem;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 6px 9px;
+  background: var(--background);
+  color: var(--foreground);
+}
+@media (max-width: 780px) {
+  #gemini-api-key { align-items: start; flex-direction: column; }
+  .gemini-key { width: 100%; }
+}
+
+.dictation-history-detail-body { container-type: inline-size; }
+.dictation-history-original > .dictation-row-actions { margin-top: .6rem; }
+.dictation-history-original .dictation-history-text { color: var(--foreground); }
+@container (min-width: 32rem) {
+  .dictation-comparison:has(details[open]) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1rem;
+  }
+  .dictation-comparison details[open] {
+    margin: 0;
+    padding-inline-start: 1rem;
+    border-inline-start: 1px solid var(--line);
+  }
+}

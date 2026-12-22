@@ -84,6 +84,9 @@ class X11AnnotationBinding:
         trigger, masks = binding
         kind, key = trigger
         held = False
+        loop, ready = asyncio.get_running_loop(), asyncio.Event()
+        fd = connection.fileno()
+        loop.add_reader(fd, ready.set)
         try:
             while True:
                 while connection.pending_events():
@@ -96,10 +99,15 @@ class X11AnnotationBinding:
                         held = False
                         if not self.changing:
                             self.action.tap()
-                await asyncio.sleep(.03)
+                if held:
+                    await asyncio.sleep(.03)
+                else:
+                    await ready.wait()
+                    ready.clear()
         except DISPLAY_ERRORS:
             self.message = "The X11 shortcut disconnected. Enable it again to reconnect."
         finally:
+            loop.remove_reader(fd)
             with suppress(*DISPLAY_ERRORS):
                 connection.close()
             if self.connection is connection:

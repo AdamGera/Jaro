@@ -13,11 +13,11 @@ class RumbleSpeechTest {
             rumble2 = true, rumbleAuto = true)
 
         assertEquals("fr", result.language)
-        assertEquals("Ça marche\u202F?", SpokenText.format(result.text, options, result.language))
+        assertEquals("Ça marche\u202F?", SpokenText.format(result.text, options.writtenIn(checkNotNull(DictationLanguage.matching(result.language)))))
     }
 
     @Test fun unknownLanguagesUseGenericFormattingAndMalformedResultsAllowFallback() {
-        assertEquals(SpeechResult("你好。", "und"), rumbleResult("Chinese\u0000你好。".encodeToByteArray()))
+        assertEquals(SpeechResult("你好。", "zh"), rumbleResult("Chinese\u0000你好。".encodeToByteArray()))
         assertEquals(SpeechResult("Hei", "no"), rumbleResult("Norwegian Bokmål\u0000Hei".encodeToByteArray()))
         assertNull(rumbleResult("French".encodeToByteArray()))
         assertNull(rumbleResult("French\u0000 ".encodeToByteArray()))

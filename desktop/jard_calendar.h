@@ -7,6 +7,7 @@
 @property(nonatomic, readonly) NSDate *availableUntil;
 @property(nonatomic, copy) NSURL *link;
 @property(nonatomic, copy) NSArray<NSString *> *attendees;
+@property(nonatomic) BOOL unanswered;
 @end
 
 JardCalendarMeeting *JardCalendarOccurrence(NSString *key, NSString *title, NSString *calendar,
@@ -16,7 +17,7 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
 
 @interface JardCalendar : NSObject
 - (instancetype)initWithChanged:(void (^)(void))changed;
-@property(nonatomic, readonly) BOOL connected, reminders, menuBar;
+@property(nonatomic, readonly) BOOL connected, reminders, menuBar, hideUnanswered;
 @property(nonatomic, readonly) NSInteger lead;
 @property(nonatomic, readonly) NSArray<JardCalendarMeeting *> *meetings;
 - (NSDictionary *)statusAt:(NSDate *)now;
@@ -26,6 +27,7 @@ JardCalendarMeeting *JardCalendarMatchRecording(NSArray<JardCalendarMeeting *> *
 - (void)disconnect;
 - (void)setReminders:(BOOL)enabled;
 - (void)setMenuBar:(BOOL)enabled;
+- (void)setHideUnanswered:(BOOL)enabled;
 - (void)setLead:(NSInteger)minutes;
 - (BOOL)setIncluded:(BOOL)included calendar:(NSString *)identifier;
 - (void)shutdown;

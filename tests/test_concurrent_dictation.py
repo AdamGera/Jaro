@@ -825,7 +825,7 @@ class ConcurrentDictationTests(unittest.IsolatedAsyncioTestCase):
                 "seconds": 1.0, "inferenceMs": 10, "totalMs": 20, "kind": "dictation",
             })
             args = SimpleNamespace(
-                action="clear", yes=True, json=True, offset=0, oldest_first=False, raw=False, text=False,
+                action="clear", yes=True, json=True, offset=0, oldest_first=False, raw=False, compare=False, text=False,
                 query=None, since=None, until=None, app=None, grep=None, search=None, limit=None,
             )
             fake_commands = SimpleNamespace(dispatch_history_clear=lambda r: {"removed": 3, "changed": True, "pasteLastCleared": True})

@@ -461,6 +461,8 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(len(set(frames)), 4)
         still = command("frames", package, "--from", "1", "--to", "1", "--output", str(self.root))
         self.assertEqual(len(still["frames"]), 1)
+        between = command("frames", package, "--from", "1.09", "--to", "1.09", "--output", str(self.root))
+        self.assertEqual(Path(still["frames"][0]).read_bytes(), Path(between["frames"][0]).read_bytes())
 
         phrase = command("zoom", key, "--at", "CAFE chart", "--frames", "4",
                          "--output", str(self.root), library=self.store.root)
@@ -468,6 +470,10 @@ class SessionStoreTests(unittest.TestCase):
         self.assertIn(text, phrase["narration"])
         self.assertEqual(phrase["frames"], sorted(set(phrase["frames"])))
         self.assertEqual(len(phrase["frames"]), 4)
+        self.assertIn(1.4, phrase["frames"])
+        for target, expected in (("1.4", 1.4), ("1.49", 1.4), ("3", 2.9)):
+            single = command("zoom", manifest, "--at", target, "--frames", "1", "--output", str(self.root))
+            self.assertEqual(single["frames"], [expected])
         mark_args = ("--mark", "4", "--span", "1.2", "--frames", "4", "--output", str(self.root))
         marked = command("zoom", manifest, *mark_args)
         full = command("zoom", manifest, *mark_args, "--full")

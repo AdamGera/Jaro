@@ -15,6 +15,11 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Carbon/Carbon.h>
+#ifdef JARO_RUST_PASTE
+#import <Vision/Vision.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+extern size_t jaro_screen_terms(const uint8_t *, size_t, uint8_t *, size_t);
+#endif
 #import <CommonCrypto/CommonDigest.h>
 #import <IOKit/hid/IOHIDLib.h>
 #import <IOKit/hidsystem/IOLLEvent.h>
@@ -552,10 +557,14 @@ static dispatch_queue_t startCueQueue(void) {
 @property(nonatomic) BOOL focusedWindowOnly;
 @property(nonatomic, strong) NSValue *selection;
 @property(nonatomic, copy) NSDictionary *preferences;
-@property(nonatomic, copy) NSString *mode, *outputProfile, *raw, *processed, *error, *warning;
+@property(nonatomic, copy) NSString *mode, *outputProfile, *raw, *processed, *error, *warning, *speechEngine;
 @property(nonatomic, copy) NSString *historyID;
 @property(nonatomic, copy) NSString *stageID;
 @property(nonatomic, strong) NSURL *pendingHistoryAudio;
+@property(nonatomic, strong) NSData *pasteAudio;
+@property(nonatomic, copy) NSString *holdTranslation;
+@property(nonatomic) BOOL translationReady;
+@property(nonatomic, copy) NSArray<NSString *> *screenTerms;
 @property(nonatomic) NSTimeInterval captureEndedAt;
 @property(nonatomic, strong) NSNumber *inferenceMs;
 @property(nonatomic, copy) NSDictionary *processing;
@@ -748,7 +757,10 @@ static BOOL JardMaintainEventTap(JardEventTap *tap, CGEventTapLocation location,
 @property(nonatomic, strong) JardDictationJob *lastInsertion;
 @property(nonatomic) NSUInteger inputRevision, takeInputRevision;
 @property(nonatomic) NSUInteger typedOutputGeneration;
+@property(nonatomic) BOOL readingScreen;
 @property(nonatomic, copy) NSDictionary *capturePreferences;
+@property(nonatomic, strong) AVSpeechSynthesizer *translationSpeaker;
+@property(nonatomic, copy) NSArray<NSString *> *screenTerms;
 @property(nonatomic, strong) JardOutputContext *captureOutputContext;
 @property(nonatomic, strong) JardOutputContext *captureOutputCandidate;
 @property(nonatomic) BOOL dispatchingOutput, usingRawBinding, lastTapWasRaw;
@@ -951,7 +963,7 @@ static NSString *JardOutputAgentPrompt(void) {
         @"and `jardctl transforms check` to validate it. Leave version and capability approvals to me in Output.\n\n"
         @"Use `jardctl vocabulary list --json` and `jardctl vocabulary add` or `remove` for names and alternate spellings. "
         @"Use one `phrase => replacement` per line for other corrections. "
-        @"Rewrite uses Jaro's local Qwen. Speech recognition uses Rumble2 Flash. "
+        @"Rewrite uses Jaro's local Qwen. Speech recognition follows General settings. "
         @"Apply only the changed keys with `jardctl settings apply -` and a JSON object on stdin. "
         @"Keep the profiles value encoded as a string inside that object. Confirm the saved values, then show me what changed.\n", cli];
 }
@@ -993,15 +1005,15 @@ static NSDictionary *JardDefaultPreferences(void) {
                   @"shortcutCode": @(kVK_RightOption), @"shortcutFlags": @(kCGEventFlagMaskAlternate),
                   @"shortcutLabel": @"Right ⌥", @"shortcutEitherSide": @NO,
                   @"shortcutBothSides": @0, @"rawBothSides": @0,
-                  @"rawCode": @(-1), @"rawFlags": @0, @"rawLabel": @"",
+                  @"rawCode": @(-1), @"rawFlags": @0, @"rawLabel": @"", @"rawMode": @"same",
                   @"pasteCode": @(kVK_ANSI_V), @"pasteFlags": @(kCGEventFlagMaskAlternate | kCGEventFlagMaskShift),
                   @"pasteLabel": @"⌥⇧V", @"cancelCode": @(kVK_Escape), @"cancelFlags": @0, @"cancelLabel": @"Escape",
                   @"annotateCode": @(kVK_ANSI_S), @"annotateFlags": @(defaultAnnotationFlags), @"annotateLabel": @"⌥⇧S",
-                  @"annotationEnabled": @YES, @"annotationShowOverlays": @NO,
-                  @"retention": @7, @"previousRetention": @7, @"showHistoryStats": @NO, @"sound": @YES,
+                  @"annotationEnabled": @YES, @"annotationShowOverlays": @NO, @"screenshotShortcuts": @NO, @"macScreenshotKeys": @NO,
+                  @"retention": @7, @"previousRetention": @7, @"audioLimit": @0, @"showHistoryStats": @NO, @"sound": @YES,
                   @"placement": @"top", @"output": @"paste", @"fillerWords": @NO,
                   @"spokenFormatting": @NO, @"replacements": @"", @"appRules": @"",
-                  @"languages": @[], @"inputDevice": @"", @"avoidBluetooth": @YES, @"vocabulary": @"", @"vocabularySoundsLike": @{}, @"vocabularyMenu": @NO, @"livePreview": @NO, @"keepMicrophoneReady": @NO, @"noiseCleanup": @NO, @"speechCleanup": @NO, @"boostMicrophone": @NO,
+                  @"languages": @[], @"inputDevice": @"", @"avoidBluetooth": @YES, @"vocabulary": @"", @"vocabularySoundsLike": @{}, @"vocabularyMenu": @NO, @"livePreview": @NO, @"pasteAudio": @NO, @"screenContext": @NO, @"backupMicrophone": @NO, @"onlyMyLanguages": @NO, @"holdTranslation": @"", @"speakTranslation": @NO, @"stopToggleImmediately": @NO, @"keepMicrophoneReady": @NO, @"noiseCleanup": @NO, @"speechCleanup": @NO, @"boostMicrophone": @NO,
                   @"outputProfiles": @"", @"outputScript": @"", @"outputScriptApproval": @{}, @"rewriteInstructions": @"",
                   @"soundSet": @"classic", @"soundVolume": @70, @"audioWhileDictating": @"none", @"lowerAudioPercent": @20};
 }
@@ -1061,9 +1073,28 @@ static NSDictionary *JardDefaultPreferences(void) {
     return self;
 }
 
+static NSString *shortcutMode(NSDictionary *settings, BOOL raw) {
+    NSString *override = settings[@"rawMode"];
+    return raw && override.length && ![override isEqual:@"same"] ? override : settings[@"mode"];
+}
+
+- (BOOL)stopImmediatelyForPreferences:(NSDictionary *)preferences raw:(BOOL)raw {
+    return [preferences[@"stopToggleImmediately"] boolValue] && [shortcutMode(preferences, raw) isEqual:@"tap"];
+}
+
+- (void)applyModeForRawShortcut:(BOOL)raw {
+    NSString *mode = shortcutMode(self.settings, raw);
+    _shortcut.mode = [mode isEqual:@"tap"] ? JardToggle : [mode isEqual:@"hold"] ? JardHold :
+        [mode isEqual:@"doubleTap"] ? JardDoubleTap : JardHoldOrDoubleTap;
+}
+
+- (BOOL)usesToggleShortcut {
+    return [self.settings[@"mode"] isEqual:@"tap"] ||
+        ([self.settings[@"rawMode"] isEqual:@"tap"] && [self.settings[@"rawLabel"] length] > 0);
+}
+
 - (void)applyShortcutMode {
-    _shortcut.mode = [_settings[@"mode"] isEqual:@"tap"] ? JardToggle :
-        [_settings[@"mode"] isEqual:@"hold"] ? JardHold : [_settings[@"mode"] isEqual:@"doubleTap"] ? JardDoubleTap : JardHoldOrDoubleTap;
+    [self applyModeForRawShortcut:NO];
 }
 
 static BOOL JardValidScriptDigest(id value) {
@@ -1152,6 +1183,8 @@ static JardOutputHostUse JardOutputProfilesHostUse(NSDictionary *settings) {
     NSDictionary *previous = self.settings;
     self.loadedSettings = saved;
     self.settings = [saved mutableCopy];
+    if (![saved[@"speakTranslation"] boolValue] || ![saved[@"holdTranslation"] isEqual:previous[@"holdTranslation"]])
+        [self.translationSpeaker stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     self.preferencesRevision++;
     if (![previous[@"annotationEnabled"] isEqual:saved[@"annotationEnabled"]] ||
         ![previous[@"annotateCode"] isEqual:saved[@"annotateCode"]] ||
@@ -1165,7 +1198,7 @@ static JardOutputHostUse JardOutputProfilesHostUse(NSDictionary *settings) {
         if (scriptChanged) self.outputScriptReview = nil;
         [self publishOutputScriptApproval];
     }
-    if (![previous[@"mode"] isEqual:saved[@"mode"]]) {
+    if (![previous[@"mode"] isEqual:saved[@"mode"]] || ![previous[@"rawMode"] isEqual:saved[@"rawMode"]]) {
         [self withdrawShortcutStartCue];
         self.modifierClaimAt = 0;
         [self act:jardShortcutCancel(&_shortcut)];
@@ -1188,6 +1221,8 @@ static JardOutputHostUse JardOutputProfilesHostUse(NSDictionary *settings) {
     }
     if (!self.preferencesWarning && (![previous[@"retention"] isEqual:saved[@"retention"]] ||
         ![previous[@"previousRetention"] isEqual:saved[@"previousRetention"]])) [self trimHistory];
+    if (!self.preferencesWarning && ![previous[@"audioLimit"] isEqual:saved[@"audioLimit"]])
+        [self sweepHistoryAudioAt:NSDate.date.timeIntervalSince1970];
     if ([saved[@"placement"] isEqual:@"off"]) [self hideHUD];
     if (self.microphonePreferenceChanged && ![previous[@"inputDevice"] isEqual:saved[@"inputDevice"]]) {
         self.microphonePreferenceChanged(saved[@"inputDevice"]);
@@ -1293,6 +1328,43 @@ static BOOL JardPrivateHistoryFile(NSURL *url) {
         URLByAppendingPathExtension:@"wav"] : nil;
 }
 
+static BOOL JardOpenCodeTarget(NSString *bundle) {
+    return [bundle isEqual:@"anomaly.opencode-rune"] || [bundle hasPrefix:@"anomaly.opencode-rune."];
+}
+
+#ifdef JARO_RUST_PASTE
+extern size_t jaro_paste_size(int64_t bytes);
+extern bool jaro_paste_audio(int fd, void *target, size_t length);
+
+- (void)preparePasteAudio:(JardDictationJob *)job {
+    if (job.practice || job.printRequest || job.meetingExcerpt || job.interrupted || job.secureInterrupted ||
+        ![job.mode isEqual:@"paste"] || ![job.preferences[@"pasteAudio"] boolValue] ||
+        !self.openCodeAudioAllowed || !JardOpenCodeTarget(job.destination.bundleIdentifier) ||
+        !JardHistoryAudioID(job.stageID) || !self.historyAudioDirectory) return;
+    NSURL *staging = [self.historyAudioDirectory.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"staging"];
+    NSURL *source = [staging URLByAppendingPathComponent:job.stageID];
+    // Pin the existing recording before transcription can unlink it. No files are created.
+    int fd = open(source.fileSystemRepresentation, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat info;
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077)) {
+        close(fd);
+        return;
+    }
+    size_t size = jaro_paste_size(info.st_size);
+    if (!size) { close(fd); return; }
+    __weak JardDictationJob *weakJob = job;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableData *wav = [NSMutableData dataWithLength:size];
+        if (!jaro_paste_audio(fd, wav.mutableBytes, wav.length)) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            JardDictationJob *owner = weakJob;
+            if (owner && !owner.cancelled) owner.pasteAudio = wav;
+        });
+    });
+}
+#endif
+
 - (void)holdHistoryAudioForJob:(JardDictationJob *)job {
     if (job.practice || [self.settings[@"retention"] integerValue] <= 0 || !JardHistoryAudioID(job.stageID) ||
         ![self historyAudioDirectoryAvailableCreating:YES]) return;
@@ -1320,11 +1392,15 @@ static BOOL JardPrivateHistoryFile(NSURL *url) {
     [self.historyAudioTimer invalidate];
     self.historyAudioTimer = nil;
     if (![self historyAudioDirectoryAvailableCreating:NO]) return;
+    // The history array is newest first. Count only private clips still present.
+    NSUInteger limit = self.preferencesWarning ? 0 : [self.settings[@"audioLimit"] unsignedIntegerValue];
     NSMutableDictionary<NSString *, NSNumber *> *deadlines = NSMutableDictionary.dictionary;
     for (NSDictionary *entry in self.history) {
         id expiry = entry[@"audioExpiresAt"], identifier = entry[@"id"];
-        if ([expiry isKindOfClass:NSNumber.class] && JardHistoryAudioID(identifier))
-            deadlines[identifier] = expiry;
+        if (![expiry isKindOfClass:NSNumber.class] || !JardHistoryAudioID(identifier)) continue;
+        if (limit && (deadlines.count >= limit || !isfinite([expiry doubleValue]) || [expiry doubleValue] <= now ||
+                      !JardPrivateHistoryFile([self historyAudioURLForID:identifier]))) continue;
+        deadlines[identifier] = expiry;
     }
     NSTimeInterval next = INFINITY;
     NSArray *files = [NSFileManager.defaultManager contentsOfDirectoryAtURL:self.historyAudioDirectory
@@ -1986,7 +2062,7 @@ static NSString *annotationTerminalDirectory(AXUIElementRef element) {
     if ([self canUseMeetingPaste] && code == [self meetingPasteShortcutCode] && flags == meetingPasteFlags) return NO;
     if (!self.dictationKeyEnabled) return YES;
     for (NSString *binding in @[@"shortcut", @"raw", @"paste", @"cancel"]) {
-        if ([binding isEqual:@"cancel"] && _shortcut.mode != JardToggle) continue;
+        if ([binding isEqual:@"cancel"] && ![self usesToggleShortcut]) continue;
         if ([self shortcutCodeForSlot:binding] == code &&
             [self.settings[[binding stringByAppendingString:@"Flags"]] unsignedLongLongValue] == flags) return NO;
     }
@@ -2013,6 +2089,11 @@ static NSString *annotationTerminalDirectory(AXUIElementRef element) {
 - (BOOL)canUseMeetingPaste {
     return (!self.annotationActive || self.annotationMicrophoneShared) &&
         self.meetingAvailable && self.meetingAction != nil;
+}
+
+- (void)showScreenshotResult:(NSString *)error {
+    if (self.hasActivity || self.closed || self.annotationActive || [self sessionUnavailable]) return;
+    [self showHUD:error ?: @"Saved to Quick Access" stage:error ? JardIndicatorFailed : JardIndicatorDone];
 }
 
 - (void)showSecurePasteFeedback {
@@ -2220,6 +2301,8 @@ static NSString *annotationTerminalDirectory(AXUIElementRef element) {
 
 - (NSDictionary *)status {
     NSMutableDictionary *visible = [self.settings mutableCopy];
+    visible[@"screenContextAllowed"] = @(self.screenContextAllowed);
+    visible[@"openCodeAudioAllowed"] = @(self.openCodeAudioAllowed);
     visible[@"microphone"] = microphoneStatus();
     visible[@"accessibility"] = @(JardDictationAccessReady());
     visible[@"splitPastePermission"] = @(JardUsesSplitPastePermission());
@@ -3091,6 +3174,113 @@ static void reapplyHUDWindowBehavior(NSPanel *panel, BOOL reorder) {
         application:application hostUse:canReadPage ? JardOutputProfilesHostUse(self.capturePreferences) : 0];
 }
 
+#ifdef JARO_RUST_PASTE
+// AX and ScreenCaptureKit both express window frames in global screen points.
+// Never fall back to a full display or another window with the same owner.
+static CGRect JardFocusFrame(AXUIElementRef focus, pid_t pid) {
+    AXUIElementRef current = copyFocus(pid);
+    BOOL matches = current && CFEqual(current, focus) && !secureField(current);
+    if (current) CFRelease(current);
+    if (!matches) return CGRectNull;
+    CFTypeRef window = NULL, position = NULL, size = NULL;
+    AXUIElementCopyAttributeValue(focus, kAXWindowAttribute, &window);
+    if (window && CFGetTypeID(window) == AXUIElementGetTypeID()) {
+        AXUIElementSetMessagingTimeout((AXUIElementRef)window, .1);
+        AXUIElementCopyAttributeValue(window, kAXPositionAttribute, &position);
+        AXUIElementCopyAttributeValue(window, kAXSizeAttribute, &size);
+    }
+    CGRect frame = CGRectZero;
+    BOOL ok = position && size && CFGetTypeID(position) == AXValueGetTypeID() && CFGetTypeID(size) == AXValueGetTypeID() &&
+        AXValueGetValue((AXValueRef)position, kAXValueCGPointType, &frame.origin) &&
+        AXValueGetValue((AXValueRef)size, kAXValueCGSizeType, &frame.size);
+    if (window) CFRelease(window);
+    if (position) CFRelease(position);
+    if (size) CFRelease(size);
+    return ok && !CGRectIsEmpty(frame) ? frame : CGRectNull;
+}
+
+static NSArray *JardWindowTerms(CGImageRef image) {
+    VNRecognizeTextRequest *read = [VNRecognizeTextRequest new];
+    read.recognitionLevel = VNRequestTextRecognitionLevelFast;
+    read.usesLanguageCorrection = NO;
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+    if (![handler performRequests:@[read] error:nil]) return nil;
+    NSMutableData *text = [NSMutableData data];
+    for (VNRecognizedTextObservation *row in read.results) {
+        NSString *line = [row topCandidates:1].firstObject.string;
+        NSData *bytes = [line dataUsingEncoding:NSUTF8StringEncoding];
+        if (!bytes.length) continue;
+        if (text.length + bytes.length >= 65536) break;
+        [text appendData:bytes];
+        [text appendBytes:"\n" length:1];
+    }
+    uint8_t output[1024];
+    size_t n = jaro_screen_terms(text.bytes, text.length, output, sizeof(output));
+    NSString *names = [[NSString alloc] initWithBytes:output length:n encoding:NSUTF8StringEncoding];
+    return names.length ? [names componentsSeparatedByString:@"\n"] : nil;
+}
+
+- (BOOL)canReadScreen:(NSUInteger)sequence {
+    return sequence && sequence == self.takeSequence && self.screenContextAllowed &&
+        [self.settings[@"screenContext"] boolValue] && !self.stopping && !self.cancelled &&
+        !self.closed && !self.secureTakeInterrupted && !self.secureInput && !IsSecureEventInputEnabled() &&
+        self.inputRevision == self.takeInputRevision && ![self sessionUnavailable] &&
+        self.destination.processIdentifier == NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+}
+
+- (void)collectScreenTerms {
+    NSUInteger sequence = self.takeSequence;
+    if (self.readingScreen || self.practice || self.printRequest || self.captureFromCommand ||
+        self.captureRawBinding || self.commandRawTake || !self.focusedElement || self.focusedWindowOnly ||
+        ![self.capturePreferences[@"screenContext"] boolValue] || ![self canReadScreen:sequence] ||
+        !CGPreflightScreenCaptureAccess()) return;
+    self.readingScreen = YES;
+    pid_t pid = self.destination.processIdentifier;
+    id focus = (__bridge id)self.focusedElement;
+    void (^finish)(NSArray *) = ^(NSArray *terms) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.readingScreen = NO;
+            if (terms.count && [self canReadScreen:sequence]) self.screenTerms = terms;
+        });
+    };
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+        completionHandler:^(SCShareableContent *content, NSError *error) {
+        if (error || !content) { finish(nil); return; }
+        CGRect frame = JardFocusFrame((__bridge AXUIElementRef)focus, pid);
+        if (CGRectIsNull(frame)) { finish(nil); return; }
+        SCWindow *match = nil;
+        for (SCWindow *window in content.windows) {
+            if (window.owningApplication.processID != pid || window.windowLayer != 0 ||
+                !CGRectEqualToRect(CGRectIntegral(window.frame), CGRectIntegral(frame))) continue;
+            if (match) { finish(nil); return; }
+            match = window;
+        }
+        if (!match) { finish(nil); return; }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![self canReadScreen:sequence]) { finish(nil); return; }
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:match];
+            SCStreamConfiguration *config = [SCStreamConfiguration new];
+            CGFloat scale = MIN(filter.pointPixelScale, 1600. / MAX(frame.size.width, frame.size.height));
+            config.width = MAX(1, floor(frame.size.width * scale));
+            config.height = MAX(1, floor(frame.size.height * scale));
+            config.showsCursor = NO;
+            config.ignoreShadowsSingleWindow = YES;
+            [SCScreenshotManager captureImageWithFilter:filter configuration:config
+                completionHandler:^(CGImageRef image, NSError *failure) {
+                if (failure || !image) { finish(nil); return; }
+                CGImageRetain(image);
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    @autoreleasepool {
+                        finish(JardWindowTerms(image));
+                        CGImageRelease(image);
+                    }
+                });
+            }];
+        });
+    }];
+}
+#endif
+
 - (void)begin {
     if (self.captureID || self.transcribing || self.sdkRecording || self.annotationPasteReply) return;
     [self stopSoundPreview];
@@ -3118,6 +3308,7 @@ static void reapplyHUDWindowBehavior(NSPanel *panel, BOOL reorder) {
     self.practice = !self.printRequest && [preferences[@"onboarding"] isEqual:@"practice"] &&
         self.destination.processIdentifier == NSProcessInfo.processInfo.processIdentifier;
     self.takeInputRevision = queued ? queued.inputRevision : self.inputRevision;
+    [self.translationSpeaker stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     self.capturePreferences = preferences;
     self.captureOutputContext = queued.outputContext;
     self.captureRawBinding = self.usingRawBinding;
@@ -3144,6 +3335,9 @@ static void reapplyHUDWindowBehavior(NSPanel *panel, BOOL reorder) {
             });
     }
     [self openCaptureAttempt];
+#ifdef JARO_RUST_PASTE
+    [self collectScreenTerms];
+#endif
 }
 
 - (void)openCaptureAttempt {
@@ -3159,6 +3353,7 @@ static void reapplyHUDWindowBehavior(NSPanel *panel, BOOL reorder) {
                                 @"inputDevice": preferences[@"inputDevice"], @"avoidBluetooth": preferences[@"avoidBluetooth"],
                                 @"live": (self.practice || [preferences[@"livePreview"] boolValue]) ? @YES : @NO,
                                 @"preRoll": [preferences[@"audioWhileDictating"] isEqual:@"none"] ? @YES : @NO,
+                                @"backupMicrophone": preferences[@"backupMicrophone"] ?: @NO,
                                 @"keep": preferences[@"keepMicrophoneReady"],
                                 @"speechCleanup": (!self.captureRawBinding && !self.commandRawTake && [preferences[@"speechCleanup"] boolValue]) ? @YES : @NO,
                                 @"queuedAt": @(self.queuedCaptureStart)}, ^(id result, NSString *error) {
@@ -3183,7 +3378,8 @@ static void reapplyHUDWindowBehavior(NSPanel *panel, BOOL reorder) {
         [self update:@"processing" message:@"Transcribing on this Mac…" hud:@"Transcribing…"];
     if (!self.started) return;
     NSString *capture = self.captureID;
-    BOOL releaseTail = !self.cancelled && !self.secureTakeInterrupted && self.shortcutReleasedAt > 0;
+    BOOL releaseTail = !self.cancelled && !self.secureTakeInterrupted && self.shortcutReleasedAt > 0 &&
+        ![self stopImmediatelyForPreferences:self.capturePreferences raw:self.captureRawBinding];
     self.send(@"jard.dictation", @{@"action": self.cancelled ? @"cancel" : @"stop", @"id": capture,
         @"releaseTail": @(releaseTail), @"releaseAt": @(releaseTail ? self.shortcutReleasedAt : 0)}, ^(id result, NSString *error) {
         if (![self.captureID isEqual:capture] || self.transcribing) return;
@@ -3259,6 +3455,7 @@ static void reapplyHUDWindowBehavior(NSPanel *panel, BOOL reorder) {
     self.captureStartCue = nil;
     self.retriedColdCapture = self.captureStartAnnounced = self.captureIntentional = self.captureMicReady = NO;
     self.takeSequence = 0;
+    self.screenTerms = nil;
     self.capturePreferences = nil;
     self.captureOutputContext = nil;
     self.captureOutputCandidate.abandoned = YES;
@@ -3614,6 +3811,7 @@ static NSDictionary *JardHistoryProcessing(id value) {
             @"kind": printed ? @"printed" : job.rawOutput ? @"raw" : @"dictation"} mutableCopy];
         if (job.outputProfile.length) entry[@"mode"] = job.outputProfile;
         if (job.processing) entry[@"processing"] = job.processing;
+        if (job.speechEngine) entry[@"speechEngine"] = job.speechEngine;
         if (job.inferenceMs) {
             entry[@"inferenceMs"] = job.inferenceMs;
             if (!awaitingOutput) entry[@"totalMs"] = JardTotalMilliseconds(job);
@@ -3629,6 +3827,8 @@ static NSDictionary *JardHistoryProcessing(id value) {
         }
         [self.history insertObject:entry atIndex:0];
         [self saveHistory];
+        if (entry[@"audioExpiresAt"] && [self.settings[@"audioLimit"] unsignedIntegerValue])
+            [self sweepHistoryAudioAt:NSDate.date.timeIntervalSince1970];
     }
     [job discardPendingHistoryAudio];
 }
@@ -4095,7 +4295,15 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
     NSUInteger generation = self.clipboardGeneration + 1;
     JardPasteText *clipboardText = nil;
     NSString *runMode = NSRunLoop.mainRunLoop.currentMode;
-    if (items && (!runMode || [runMode isEqual:NSDefaultRunLoopMode])) {
+    // Focus may have moved during transcription. Only offer the WAV to the
+    // same OpenCode process, never Paste Last, typing, or copy-only delivery.
+    JardDictationJob *output = self.activeOutput;
+    BOOL withAudio = items && output.pasteAudio.length && self.openCodeAudioAllowed &&
+        [self.settings[@"pasteAudio"] boolValue] && JardOpenCodeTarget(self.destination.bundleIdentifier) &&
+        output.destination.processIdentifier == self.destination.processIdentifier &&
+        [self foregroundOutputApplication].processIdentifier == self.destination.processIdentifier &&
+        [item setData:output.pasteAudio forType:@"com.microsoft.waveform-audio"];
+    if (items && !withAudio && (!runMode || [runMode isEqual:NSDefaultRunLoopMode])) {
         __weak typeof(self) weakSelf = self;
         JardPasteText *provider = [[JardPasteText alloc] initWithText:text didRead:^{
             JardSystemDictation *owner = weakSelf;
@@ -4120,7 +4328,7 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
     self.clipboardRead = self.clipboardReadSettled = self.clipboardRestoreDue = NO;
     self.clipboardText = clipboardText;
     self.clipboardInsertion = nil;
-    [board clearContents];
+    [board prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
     self.clipboard = items;
     self.clipboardPending = YES;
     BOOL written = [board writeObjects:@[item]];
@@ -4320,6 +4528,17 @@ static NSString *JardDeliveryMessage(NSString *message, NSString *warning) {
         self.activeOutput = job;
         self.dispatchingOutput = YES;
         _shortcut.phase = JardFinishing;
+        if (job.translationReady && !job.warning && [job.preferences[@"speakTranslation"] boolValue] &&
+            [self.settings[@"speakTranslation"] boolValue] && [job.holdTranslation isEqual:self.settings[@"holdTranslation"]] &&
+            !self.secureInput && !IsSecureEventInputEnabled() && ![self sessionUnavailable]) {
+            AVSpeechSynthesisVoice *voice = [AVSpeechSynthesisVoice voiceWithLanguage:job.holdTranslation];
+            if (voice) {
+                AVSpeechUtterance *utterance = [AVSpeechUtterance speechUtteranceWithString:job.processed];
+                utterance.voice = voice;
+                if (!self.translationSpeaker) self.translationSpeaker = [AVSpeechSynthesizer new];
+                [self.translationSpeaker speakUtterance:utterance];
+            }
+        }
         [self deliver:text mode:job.mode warning:job.warning];
         self.dispatchingOutput = NO;
         return;
@@ -4433,6 +4652,7 @@ static NSString *JardCorrectVocabulary(NSString *text, NSDictionary *preferences
     job.focusedWindowOnly = self.focusedWindowOnly;
     job.selection = self.selectedRange;
     job.preferences = self.capturePreferences;
+    job.screenTerms = self.screenTerms;
     job.mode = self.practice ? @"paste" : [self outputMode:job.preferences];
     job.practice = self.practice;
     job.interrupted = interrupted;
@@ -4446,6 +4666,10 @@ static NSString *JardCorrectVocabulary(NSString *text, NSDictionary *preferences
     self.printRequest = nil;
     job.playsCompletionCue = !job.practice && !self.captureFromCommand && !job.printRequest;
     job.rawOutput = (self.captureRawBinding || self.commandRawTake) && !job.practice;
+    if (self.captureIntentAt > 0 && !self.captureFromCommand && !job.practice && !job.rawOutput &&
+        !job.printRequest && !job.interrupted && !job.secureInterrupted && !job.meetingExcerpt) {
+        job.holdTranslation = job.preferences[@"holdTranslation"];
+    }
     if (!job.practice && !job.rawOutput) {
         job.outputContext = self.captureOutputContext ?:
             [self snapshotOutputContext:job.preferences application:job.destination hostUse:0];
@@ -4500,9 +4724,15 @@ static NSString *JardCorrectVocabulary(NSString *text, NSDictionary *preferences
         profile = output;
     }
     NSArray *vocabulary = JardVocabulary(job.rawOutput ? @"" : job.preferences[@"vocabulary"]);
+#ifdef JARO_RUST_PASTE
+    [self preparePasteAudio:job];
+#endif
     [self holdHistoryAudioForJob:job];
     job.speechRequestedAt = NSProcessInfo.processInfo.systemUptime;
     self.send(@"jard.dictation", @{@"action": @"transcribe", @"id": job.stageID, @"cleanupOnFailure": @YES,
+        @"onlyMyLanguages": job.preferences[@"onlyMyLanguages"] ?: @NO,
+        @"holdTranslation": job.holdTranslation ?: @"",
+        @"screenTerms": !job.rawOutput && !job.secureInterrupted && self.screenContextAllowed && [self.settings[@"screenContext"] boolValue] ? job.screenTerms ?: @[] : @[],
         @"languages": job.preferences[@"languages"], @"vocabulary": vocabulary, @"outputProfile": profile,
         @"noiseCleanup": job.preferences[@"noiseCleanup"] ?: @NO,
         @"speechCleanup": (!job.rawOutput && !job.meetingExcerpt && [job.preferences[@"speechCleanup"] boolValue]) ? @YES : @NO,
@@ -4511,6 +4741,9 @@ static NSString *JardCorrectVocabulary(NSString *text, NSDictionary *preferences
         job.responseReadyAt = NSProcessInfo.processInfo.systemUptime;
         job.raw = result[@"text"] ?: @"";
         job.processed = result[@"processed"];
+        job.translationReady = job.holdTranslation.length && [job.holdTranslation isEqual:result[@"translationLanguage"]];
+        if ([@[@"gemini", @"gemini-local"] containsObject:result[@"speechEngine"] ?: @""])
+            job.speechEngine = result[@"speechEngine"];
         job.outputProfile = result[@"profile"];
         job.processing = JardHistoryProcessing(result[@"processing"]);
         job.warning = result[@"outputWarning"];
@@ -4653,6 +4886,7 @@ static NSTimeInterval microphoneFailureAt(NSDictionary *event) {
         }
     } else if ([kind isEqual:@"sourceChanged"] && !self.stopping && !self.cancelled) {
         self.message = event[@"message"] ?: @"The microphone changed.";
+        if ([self.phase isEqual:@"listening"]) [self update:self.phase message:self.message hud:self.message];
     } else if ([kind isEqual:@"preview"] && !self.cancelled && !self.stopping) {
         NSString *text = [event[@"text"] isKindOfClass:NSString.class] ? event[@"text"] : @"";
         NSString *stable = [event[@"stable"] isKindOfClass:NSString.class] ? event[@"stable"] : text;
@@ -5183,7 +5417,7 @@ static BOOL JardShortcutBindingsOverlap(JardShortcutBinding binding, JardShortcu
     if ((code == [self annotationShortcutCode] && flags == [self annotationShortcutFlags] && self.annotationEnabled) ||
         (code == [self meetingPasteShortcutCode] && flags == meetingPasteFlags && [self canUseMeetingPaste])) return;
     for (NSString *slot in @[@"shortcut", @"raw", @"paste", @"cancel"]) {
-        if ([slot isEqual:@"cancel"] && _shortcut.mode != JardToggle) continue;
+        if ([slot isEqual:@"cancel"] && ![self usesToggleShortcut]) continue;
         if ([self shortcutCodeForSlot:slot] == code &&
             [self.settings[[slot stringByAppendingString:@"Flags"]] unsignedLongLongValue] == flags) return;
     }
@@ -5497,6 +5731,35 @@ static BOOL JardShortcutBindingsOverlap(JardShortcutBinding binding, JardShortcu
         }
     }
 
+    // Reuse the session tap. Never run a picker or encode an image in the tap callback.
+    BOOL macKeys = [self.settings[@"macScreenshotKeys"] boolValue];
+    BOOL systemKey = code == kVK_ANSI_3 || code == kVK_ANSI_4 || code == kVK_ANSI_5;
+    if (down && !mouse && !repeat && (code == kVK_ANSI_1 || code == kVK_ANSI_2 || (macKeys && systemKey)) &&
+        flags == (kCGEventFlagMaskCommand | kCGEventFlagMaskShift) && self.annotationEnabled &&
+        self.screenshotShortcut && [self.settings[@"screenshotShortcuts"] boolValue] &&
+        !self.annotationActive && !self.keyDown && !self.updatePaused && !self.closed &&
+        ![self sessionUnavailable] && !IsSecureEventInputEnabled()) {
+        BOOL reserved = NO;
+        for (NSString *slot in @[@"shortcut", @"raw", @"paste", @"cancel", @"annotate"]) {
+            if ([self shortcutCodeForSlot:slot] == code &&
+                [self.settings[[slot stringByAppendingString:@"Flags"]] unsignedLongLongValue] == flags) {
+                reserved = YES;
+                break;
+            }
+        }
+        if (!reserved) {
+            self.ignoredRelease = code;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!self.screenshotShortcut || !self.annotationEnabled || ![self.settings[@"screenshotShortcuts"] boolValue] ||
+                    (systemKey && ![self.settings[@"macScreenshotKeys"] boolValue]) || self.closed || self.updatePaused ||
+                    [self sessionUnavailable] || IsSecureEventInputEnabled()) return;
+                self.screenshotShortcut(code == kVK_ANSI_3 ? @"full" :
+                    (code == kVK_ANSI_2 || code == kVK_ANSI_4) ? @"area" : @"menu");
+            });
+            return YES;
+        }
+    }
+
     if (!mouse && code == [self meetingPasteShortcutCode] && (down || up)) {
         if (self.suppressedMeetingPaste) {
             if (up) {
@@ -5577,6 +5840,8 @@ static BOOL JardShortcutBindingsOverlap(JardShortcutBinding binding, JardShortcu
             self.alternateModifierTap = switchedBinding ? 0 : _shortcut.lastTap;
             _shortcut.lastTap = switchedBinding ? saved : 0;
         } else self.alternateModifierTap = 0;
+        if (_shortcut.phase == JardIdle && ![self.settings[@"rawMode"] isEqual:@"same"])
+            [self applyModeForRawShortcut:useRaw];
         self.usingRawBinding = useRaw;
         self.lastTapWasRaw = useRaw;
         self.keyDown = YES;
@@ -5612,6 +5877,8 @@ static BOOL JardShortcutBindingsOverlap(JardShortcutBinding binding, JardShortcu
     }
     if (!down || repeat || flags != expected) return NO;
     if (_shortcut.phase == JardIdle && [self physicalChordAfterPress:now]) return NO;
+    if (_shortcut.phase == JardIdle && ![self.settings[@"rawMode"] isEqual:@"same"])
+        [self applyModeForRawShortcut:useRaw];
     if (_shortcut.phase == JardIdle && self.lastTapWasRaw != useRaw) _shortcut.lastTap = 0;
     [self rememberTailPressAt:now];
     JardShortcutAction action = jardShortcutDown(&_shortcut, now, false);
@@ -5703,17 +5970,20 @@ static NSDictionary *JardPreferenceCatalog(void) {
     dispatch_once(&once, ^{
         NSMutableDictionary *fields = [@{
             @"mode": @{@"type": @"enum", @"choices": @[@"hold", @"holdDouble", @"tap", @"doubleTap"]},
+            @"rawMode": @{@"type": @"enum", @"choices": @[@"same", @"hold", @"holdDouble", @"tap", @"doubleTap"]},
             @"placement": @{@"type": @"enum", @"choices": @[@"top", @"bottom", @"cursor", @"off"]},
             @"output": @{@"type": @"enum", @"choices": @[@"paste", @"copy", @"type"]},
             @"retention": @{@"type": @"integer", @"choices": @[@0, @1, @7, @30]},
+            @"audioLimit": @{@"type": @"integer", @"choices": @[@0, @1, @5, @10, @25, @50, @100]},
             @"soundSet": @{@"type": @"enum", @"choices": JardDictationSoundStyles()},
             @"soundVolume": @{@"type": @"number", @"minimum": @0, @"maximum": @100},
             @"audioWhileDictating": @{@"type": @"enum", @"choices": @[@"none", @"mute", @"lower", @"pause"]},
             @"lowerAudioPercent": @{@"type": @"integer", @"minimum": @0, @"maximum": @100},
             @"languages": @{@"type": @"array", @"maxItems": @25},
+            @"holdTranslation": @{@"type": @"string", @"maxLength": @12},
         } mutableCopy];
         for (NSString *key in @[@"enabled", @"sound", @"showHistoryStats", @"fillerWords", @"spokenFormatting", @"avoidBluetooth",
-                                @"vocabularyMenu", @"livePreview", @"keepMicrophoneReady", @"noiseCleanup", @"speechCleanup", @"boostMicrophone"]) {
+                                @"vocabularyMenu", @"livePreview", @"pasteAudio", @"screenContext", @"backupMicrophone", @"onlyMyLanguages", @"speakTranslation", @"stopToggleImmediately", @"keepMicrophoneReady", @"noiseCleanup", @"speechCleanup", @"boostMicrophone"]) {
             fields[key] = @{@"type": @"boolean"};
         }
         NSDictionary *limits = @{@"inputDevice": @1024, @"rewriteInstructions": @2500, @"outputProfiles": @48000,
@@ -5773,7 +6043,7 @@ static BOOL JardValidSavedPreference(NSString *key, id value) {
             !([value unsignedLongLongValue] & ~shortcutModifiers);
     }
     if ([key isEqual:@"shortcutEitherSide"] || [key isEqual:@"onboardingEnabledBefore"] ||
-        [key isEqual:@"annotationEnabled"] || [key isEqual:@"annotationShowOverlays"]) return JardBoolean(value);
+        [key isEqual:@"annotationEnabled"] || [key isEqual:@"screenshotShortcuts"] || [key isEqual:@"macScreenshotKeys"] || [key isEqual:@"annotationShowOverlays"]) return JardBoolean(value);
     if ([key isEqual:@"previousRetention"])
         return [value isKindOfClass:NSNumber.class] && !JardBoolean(value) && [@[@1, @7, @30] containsObject:value];
     if ([key isEqual:@"outputScript"])
@@ -6597,6 +6867,13 @@ static NSArray *JardProfileApplications(void) {
         id value = parameters[@"value"];
         if (![key isKindOfClass:NSString.class] || !JardValidPreference(key, value)) { reply(nil, @"Invalid dictation setting."); return; }
         NSString *failure = nil;
+        if ([key isEqual:@"screenContext"] && [value boolValue]) {
+            if (!self.screenContextAllowed) { reply(nil, @"Screen access is disabled."); return; }
+            if (!CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess()) {
+                reply(nil, @"Allow screen recording for Jaro in System Settings, then try again.");
+                return;
+            }
+        }
         if (![self applyPreferences:@{key: value} error:&failure]) { reply(nil, failure); return; }
     } else if ([action isEqual:@"editVocabulary"]) {
         [self editVocabulary:parameters reply:reply];
@@ -6746,7 +7023,7 @@ static NSArray *JardProfileApplications(void) {
             return;
         }
         if (![@[@"shortcut", @"raw", @"paste", @"cancel", @"annotate"] containsObject:target]) { reply(nil, @"Unknown shortcut."); return; }
-        if ([target isEqual:@"cancel"] && _shortcut.mode != JardToggle) {
+        if ([target isEqual:@"cancel"] && ![self usesToggleShortcut]) {
             reply(nil, @"Choose Tap mode to change its Cancel shortcut.");
             return;
         }
@@ -6768,6 +7045,16 @@ static NSArray *JardProfileApplications(void) {
         }
         self.shortcutTarget = @"annotate";
         if (![self saveRecordedCode:kVK_ANSI_S flags:defaultAnnotationFlags label:@"⌥⇧S"]) { reply(nil, self.message); return; }
+    } else if ([action isEqual:@"setScreenshotShortcuts"]) {
+        id enabled = parameters[@"enabled"];
+        if (!self.screenshotShortcut || !self.annotationEnabled || self.closed || self.updatePaused || !JardBoolean(enabled)) {
+            reply(nil, @"The screenshot shortcuts are unavailable."); return;
+        }
+        NSString *failure = nil;
+        id macKeys = parameters[@"macKeys"] ?: @NO;
+        if (!JardBoolean(macKeys)) { reply(nil, @"Choose valid screenshot shortcuts."); return; }
+        if (![self applyPreferences:@{@"screenshotShortcuts": enabled, @"macScreenshotKeys": [enabled boolValue] ? macKeys : @NO}
+                             error:&failure]) { reply(nil, failure); return; }
     } else if ([action isEqual:@"setAnnotationOverlays"]) {
         id show = parameters[@"show"];
         if (!self.annotationEvents || self.closed || self.updatePaused || !JardBoolean(show)) {
@@ -6817,7 +7104,7 @@ static NSArray *JardProfileApplications(void) {
         if (self.captureID || self.keyDown) { reply(nil, @"Finish the take before changing shortcuts."); return; }
         BOOL cancel = [action isEqual:@"resetCancelShortcut"];
         BOOL paste = [action isEqual:@"resetPasteShortcut"];
-        if (cancel && _shortcut.mode != JardToggle) { reply(nil, @"Choose Tap mode to change its Cancel shortcut."); return; }
+        if (cancel && ![self usesToggleShortcut]) { reply(nil, @"Choose Tap mode to change its Cancel shortcut."); return; }
         self.shortcutTarget = paste ? @"paste" : cancel ? @"cancel" : @"shortcut";
         CGKeyCode code = paste ? kVK_ANSI_V : cancel ? kVK_Escape : kVK_RightOption;
         CGEventFlags flags = paste ? kCGEventFlagMaskAlternate | kCGEventFlagMaskShift : cancel ? 0 : kCGEventFlagMaskAlternate;
@@ -6993,6 +7280,7 @@ static NSArray *JardProfileApplications(void) {
             return;
         }
         self.usingRawBinding = NO;
+        [self applyShortcutMode];
         self.commandRawTake = raw;
         self.captureFromCommand = YES;
         _shortcut.phase = JardLocked;
@@ -7044,6 +7332,7 @@ static NSArray *JardProfileApplications(void) {
 
 - (void)shutdown {
     if (self.closed) return;
+    [self.translationSpeaker stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     self.closed = YES;
     [self stopSoundPreview];
     [self stopHistoryAudio];

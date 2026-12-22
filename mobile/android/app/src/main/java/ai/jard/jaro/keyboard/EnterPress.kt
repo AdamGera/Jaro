@@ -14,8 +14,11 @@ internal enum class EnterPress {
          * the labelled action first (unless the field asks for no Enter action), then the field's standard one
          * (Search, Go, Send, Done), else what a field without an action takes.
          *
-         * A multi-line field gets its line break as text; a single-line field without an action (or TYPE_NULL)
-         * gets the Enter key press instead so search/launcher boxes submit cleanly. */
+         * A multi-line field gets its line break as text, as it always did: Android marks every multi-line field
+         * IME_FLAG_NO_ENTER_ACTION, so no action runs there, and an Enter key press in a chat app or a web text
+         * area can mean Send. A field that holds one line can't take a line break as text, and one with no
+         * action of its own (a launcher's search box, #2864) may still be waiting for the Enter key to search, so
+         * it gets the key press. So does a TYPE_NULL editor (a terminal), whose text can't be edited at all. */
         fun run(target: KeyboardTextTarget, inputType: Int, imeOptions: Int, actionLabel: CharSequence?,
                 actionId: Int): EnterPress {
             if (actionLabel != null && imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION == 0 &&

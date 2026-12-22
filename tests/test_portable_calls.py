@@ -533,6 +533,15 @@ class PortableCallTests(unittest.IsolatedAsyncioTestCase):
         self.finish.assert_awaited_with(key)
         self.assertEqual(self.watch.status()["completed"], str(key))
 
+    async def test_short_slack_mic_use_is_not_a_huddle(self):
+        self.settings(slack="auto")
+        await self.observe({"slack"}, 10)
+        await self.observe({"Blood-Slack.exe"}, 10)
+        self.start.assert_not_called()
+        await self.observe({"blood-slack", "Slack.exe"})
+        self.start.assert_awaited_once()
+        self.assertEqual(self.watch.active.watched_source, "slack")
+
     async def test_long_observation_gap_does_not_start_a_recording(self):
         self.settings(slack="auto")
         await self.observe({"slack"})

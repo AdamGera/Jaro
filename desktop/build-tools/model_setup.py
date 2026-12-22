@@ -236,7 +236,45 @@ def fetch(item, partial, report, *, pause=None):
         raise RuntimeError(f"Download failed for {item['file']}. Retry to resume.")
 
 
+async def windows_transfer(item, partial, report, pause, proxy):
+    # The standalone installer runs outside the engine's Python search path.
+    import asyncio
+    import httpx
+    root = Path(__file__).resolve().parents[2]
+    engine = str(root / "engine")
+    if engine not in sys.path:
+        sys.path.insert(0, engine)
+    from portable_update import RestartTransfer, WindowsUpdateTransport, installer_bytes
+
+    transport = WindowsUpdateTransport(root / "bin/jaro-update-fetch.exe", proxy, models=True)
+    offset = partial.stat().st_size if partial.exists() else 0
+    total = offset
+    next_update = 0
+    try:
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            with partial.open("ab") as target:
+                async for chunk in installer_bytes(client, item["url"], offset=offset, size=item["size"], models=True):
+                    check_pause(pause)
+                    if len(chunk) > item["size"] - total:
+                        return 1, b""
+                    target.write(chunk)
+                    total += len(chunk)
+                    if time.monotonic() >= next_update:
+                        report(total)
+                        next_update = time.monotonic() + .25
+                check_pause(pause)
+        return (0 if total == item["size"] else 1), (b"206" if offset else b"200")
+    except RestartTransfer:
+        return 1, b"416"
+    except (OSError, ValueError, httpx.HTTPError, asyncio.TimeoutError):
+        return 1, b""
+
+
 def transfer(item, partial, report, pause):
+    proxy = os.environ.get("JARO_WINDOWS_MODEL_PROXY", "").strip()
+    if sys.platform == "win32" and proxy:
+        import asyncio
+        return asyncio.run(windows_transfer(item, partial, report, pause, proxy))
     curl = "/usr/bin/curl" if sys.platform == "darwin" else "curl"
     with subprocess.Popen([curl, "--fail", "--location", "--silent", "--show-error",
                            "--retry", "3", "--retry-all-errors", "--continue-at", "-", "--output",

@@ -130,6 +130,9 @@ final class KeyboardViewModel: ObservableObject {
     var statusSlot: StatusSlot {
         if let manualOpenHint { return .message(manualOpenHint, isFailure: false) }
         guard hasFullAccess else { return .noAccess }
+        if case .opensHex(.webCapture) = route, stagePhase == .idle {
+            return .message(String(localized: "Lockdown Mode blocks dictation in the keyboard"), isFailure: true)
+        }
         switch stagePhase {
         case .starting:
             return .starting

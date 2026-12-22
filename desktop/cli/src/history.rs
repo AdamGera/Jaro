@@ -278,6 +278,7 @@ pub struct HistoryFilters {
     pub offset: usize,
     pub limit: usize,
     pub raw: bool,
+    pub compare: bool,
     pub legacy: bool,
 }
 
@@ -488,6 +489,10 @@ pub fn history_page(
                 e.kind.as_ref().map(|s| Value::String(s.clone())).unwrap_or(Value::Null),
             );
             m.insert("final_text".into(), Value::String(e.text.clone()));
+            if filters.compare {
+                let changes = e.raw.as_deref().map(|raw| crate::comparison::changes(raw, &e.text));
+                m.insert("changes".into(), changes.unwrap_or(Value::Null));
+            }
             if filters.raw {
                 m.insert(
                     "raw_text".into(),
@@ -545,6 +550,16 @@ pub fn render_history(result: &Value) -> String {
                 .unwrap_or("")
                 .to_string(),
         ];
+        if let Some(changes) = entry.get("changes") {
+            if let Some(edits) = changes.as_array() {
+                if edits.is_empty() { lines.push("Unchanged".to_string()); }
+                for edit in edits {
+                    lines.push(format!("{} → {}", edit["removed"], edit["inserted"]));
+                }
+            } else {
+                lines.push("Original unavailable".to_string());
+            }
+        }
         if let Some(raw_text) = entry.get("raw_text").and_then(Value::as_str) {
             lines.push("Original transcript".to_string());
             lines.push(raw_text.to_string());

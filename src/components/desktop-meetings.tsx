@@ -16,7 +16,7 @@ import { Button } from "./ui/button"
 
 export function PortableMeetingSettings({ controls, calls }: { controls: PortableMeetingControls; calls: PortableCallControls }) {
   const { t } = useInterfaceLanguage()
-  type VoiceInput = { noiseCleanup: boolean; boostMicrophone: boolean; cleanupStatus?: "notInstalled" | "downloading" | "ready" | "error" }
+  type VoiceInput = { excludeDictation?: boolean; noiseCleanup: boolean; boostMicrophone: boolean; cleanupStatus?: "notInstalled" | "downloading" | "ready" | "error" }
   const [voice, setVoice] = useState<VoiceInput>()
   const [pending, setPending] = useState(false)
   const [error, setError] = useState("")
@@ -39,7 +39,7 @@ export function PortableMeetingSettings({ controls, calls }: { controls: Portabl
     }
   }, [endpoint, voice?.cleanupStatus])
 
-  async function change(setting: "noiseCleanup" | "boostMicrophone", enabled: boolean) {
+  async function change(setting: "noiseCleanup" | "boostMicrophone" | "excludeDictation", enabled: boolean) {
     setPending(true)
     setError("")
     try {
@@ -82,6 +82,11 @@ export function PortableMeetingSettings({ controls, calls }: { controls: Portabl
         {labels => <input {...labels} type="checkbox" role="switch" checked={voice?.boostMicrophone ?? false} disabled={!voice || pending}
           onChange={event => void change("boostMicrophone", event.target.checked)} />}
       </SettingRow>
+      {voice?.excludeDictation !== undefined && <SettingRow icon={AudioLines} title={t("Exclude dictation from meetings")}
+        detail={t("Mute the meeting microphone during dictation. Call audio continues. Applies to new meetings.")}>
+        {labels => <input {...labels} type="checkbox" role="switch" checked={voice.excludeDictation} disabled={pending}
+          onChange={event => void change("excludeDictation", event.target.checked)} />}
+      </SettingRow>}
       {error && <p className="meeting-status" role="alert">{t(error)}</p>}
     </SettingGroup>
     <SettingGroup id="meeting-after-title" title={t("After a meeting")}>
@@ -218,6 +223,17 @@ export function DesktopMeetingControls({ native, busy, languages }: { native: De
             meeting.phase === "starting" ? t("Starting…") : recording ? t("Stop & Save") : t("Record Meeting")}
         </Button>
       </SettingRow>
+      {recording && <SettingRow icon={AudioLines} title={t(meeting.paused ? "Paused" : "Recording controls")} label={false}
+        detail={meeting.muted || meeting.excludingDictation ? t("Meeting mic muted") : undefined}>
+        <div className="dictation-row-actions">
+          <Button size="sm" variant="outline" disabled={pending} onClick={() => void act({ action: meeting.paused ? "resume" : "pause" })}>
+            {t(meeting.paused ? "Resume recording" : "Pause recording")}
+          </Button>
+          <Button size="sm" variant="outline" disabled={pending} onClick={() => void act({ action: meeting.muted ? "unmute" : "mute" })}>
+            {t(meeting.muted ? "Unmute meeting mic" : "Mute meeting mic")}
+          </Button>
+        </div>
+      </SettingRow>}
       <MeetingAudioAccess native={native} busy={pending || busy || meeting.busy} />
       <MeetingOutputSettings native={native} />
       {recording && !meeting.microphoneUnavailable && meeting.microphone && <p className="meeting-status">
@@ -259,6 +275,11 @@ export function DesktopMeetingControls({ native, busy, languages }: { native: De
         detail={t("Raises quiet microphone audio and limits loud peaks for the final transcript of new meetings.")}>
         {labels => <input {...labels} type="checkbox" role="switch" checked={meeting.boostMicrophone ?? false} disabled={pending}
           onChange={event => void act({ action: "boostMicrophone", enabled: event.target.checked })} />}
+      </SettingRow>
+      <SettingRow icon={AudioLines} title={t("Exclude dictation from meetings")}
+        detail={t("Mute the meeting microphone during dictation. Call audio continues. Applies to new meetings.")}>
+        {labels => <input {...labels} type="checkbox" role="switch" checked={meeting.excludeDictation ?? false} disabled={pending}
+          onChange={event => void act({ action: "excludeDictation", enabled: event.target.checked })} />}
       </SettingRow>
     </SettingGroup>
     <SettingGroup id="meeting-after-title" title={t("After a meeting")}>
@@ -347,8 +368,8 @@ export function MeetingCalendarReminders({ calendar, act, pending }: {
 function MeetingCalendar({ calendar, act, pending, busy }: {
   calendar: DesktopMeetingCalendar; act: (action: DesktopMeetingAction) => Promise<void>; pending: boolean; busy: boolean
 }) {
-  const { t, locale } = useInterfaceLanguage()
-  const eventTime = meetingTimeFormat(locale, "short")
+  const { t, locale, language } = useInterfaceLanguage()
+  const eventTime = meetingTimeFormat(locale, language?.clock, "short")
   return <SettingGroup id="meeting-calendar-title" title={t("Calendar")}>
     <MeetingCalendarAccess calendar={calendar} act={act} pending={pending} />
     <MeetingCalendarReminders calendar={calendar} act={act} pending={pending} />
@@ -360,6 +381,11 @@ function MeetingCalendar({ calendar, act, pending, busy }: {
           </select>
         )}
       </SettingRow>}
+      <SettingRow icon={CalendarDays} title={t("Hide unanswered invitations")}
+        detail={t("Skip pending invitations in upcoming meetings, reminders and call matching.")}>
+        {labels => <input {...labels} type="checkbox" role="switch" checked={!!calendar.hideUnanswered} disabled={pending}
+          onChange={event => void act({ action: "calendarHideUnanswered", enabled: event.target.checked })} />}
+      </SettingRow>
       <SettingRow icon={CalendarDays} title={t("Show upcoming meetings in the menu bar")}>
         {labels => <input {...labels} type="checkbox" role="switch" checked={!!calendar.menuBar} disabled={pending}
           onChange={event => void act({ action: "calendarMenuBar", enabled: event.target.checked })} />}

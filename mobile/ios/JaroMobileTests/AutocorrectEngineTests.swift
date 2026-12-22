@@ -247,7 +247,9 @@ final class AutocorrectEngineTests: XCTestCase {
 
     /// Types `text` at the keys' centres into a new field, with the typing model's word pairs,
     /// and returns the field's text.
-    private func typedWithContext(_ text: String, then: ((FullKeyboardEngine) -> Void)? = nil) throws -> String {
+    private func typedWithContext(
+        _ text: String, learning: TypingLearning? = nil, then: ((FullKeyboardEngine) -> Void)? = nil
+    ) throws -> String {
         let field = FixtureTextTarget()
         field.autocapitalizationType = UITextAutocapitalizationType.none
         let keys = FullKeyboardEngine(
@@ -258,6 +260,7 @@ final class AutocorrectEngineTests: XCTestCase {
         keys.clock = { [unowned self] in self.now }
         keys.letterOdds = try XCTUnwrap(TypingDecoderModel.bundled("en"))
         keys.configureForField()
+        if let learning { keys.autocorrect.applyLearning(learning) }
         let saved = engine
         engine = keys
         defer { engine = saved }
@@ -287,7 +290,9 @@ final class AutocorrectEngineTests: XCTestCase {
             ("as well as ", "as well as "),
             ("till hell freezes over ", "till hell freezes over "),
             ("hell be here ", "he'll be here "),
-            ("were going home ", "were going home "),
+            ("were going home ", "we're going home "),
+            ("they were going home ", "they were going home "),
+            ("were you there ", "were you there "),
         ]
         for (typed, expected) in cases {
             XCTAssertEqual(try typedWithContext(typed), expected, typed)
@@ -324,6 +329,34 @@ final class AutocorrectEngineTests: XCTestCase {
             self.typeWord("re mother ")
         }
         XCTAssertEqual(own, "you're mother ", "an apostrophe you typed yourself stays")
+    }
+
+    /// Dax: Typing insights listed "its → it's 20×", yet "its" never became "it's": a learned
+    /// fix waited for a word iOS doesn't know, and the words around "its" decided alone. Your
+    /// own fixes now lean the choice; a clear possessive still stays.
+    func testYourOwnApostropheFixesLeanItsTowardIts() throws {
+        let fixes = (0..<20).map { TypingJournalCorrection(kind: .retyped, typed: "its", final: "it's", at: Double($0)) }
+        let learned = TypingLearning.derive(from: fixes)
+        XCTAssertEqual(learned.apostropheLeans["its"] ?? 0, log(21), accuracy: 0.001)
+        let cases: [(String, String)] = [
+            ("its fine ", "it's fine "),
+            ("what its learned ", "what it's learned "),
+            ("for its when ", "for it's when "),
+            ("the dog wagged its tail ", "the dog wagged its tail "),
+            ("winter is on its way ", "winter is on its way "),
+        ]
+        for (typed, expected) in cases {
+            XCTAssertEqual(try typedWithContext(typed, learning: learned), expected, typed)
+        }
+        XCTAssertEqual(try typedWithContext("for its when "), "for its when ", "without your history the words around it decide alone")
+
+        // An undo leans back without blocking "its" for good.
+        let undone = TypingLearning.derive(from: fixes + [TypingJournalCorrection(kind: .undone, typed: "it's", final: "its", at: 30)])
+        XCTAssertFalse(undone.rejected.contains("its"))
+        XCTAssertEqual(undone.apostropheLeans["its"] ?? 0, log(21.0 / 2), accuracy: 0.001)
+        XCTAssertEqual(try typedWithContext("its fine ", learning: undone), "it's fine ")
+        XCTAssertEqual(learned.apostropheLean(from: "it's", to: "its"), 0, "an it's autocorrect made isn't leaned twice")
+        XCTAssertEqual(learned.apostropheLean(from: "its", to: "it's"), log(21), accuracy: 0.001)
     }
 
     /// The next word's space revised the word before. As on Apple's keyboard (black box, iOS
@@ -591,6 +624,17 @@ final class AutocorrectEngineTests: XCTestCase {
         XCTAssertNil(fix(polish, "jest"), "a word stays")
         polish.setLanguage(.spanish, available: ["pl_PL", "es_ES"])
         XCTAssertNil(fix(polish, "zolw"), "three diacritics are three edits on another layout")
+    }
+
+    /// Polish reads its own word list beside the model, so an everyday word the corpus never
+    /// wrote ("postuje") is a word typed as it is: space leaves it alone rather than reading it
+    /// as a new word or correcting it (issue #3717).
+    func testPolishLeavesEverydayWordsTheCorpusMisses() {
+        engine.language = .polish
+        for word in ["postować", "postuje", "postuję", "postujesz", "postują"] {
+            XCTAssertTrue(engine.autocorrect.knowsAsTyped(word), word)
+        }
+        XCTAssertTrue(engine.autocorrect.hasWords, "the list alone is words enough without a system dictionary")
     }
 
     /// Greek types with iOS's el dictionary, and a tonos or diaeresis left out is the cheapest

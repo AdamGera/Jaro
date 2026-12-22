@@ -9,6 +9,8 @@ import os
 import re
 import shlex
 import shutil
+import mimetypes
+import stat
 import sqlite3
 import subprocess
 import sys
@@ -27,6 +29,7 @@ from typing import Annotated, Literal
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
+import gemini_transcribe as gemini
 import meeting_brief
 import meeting_edits
 import session_images
@@ -40,7 +43,7 @@ from diagnostics import PROCESS_LOG, compact_logs, log_directory, maintain_logs,
 from native_recordings import capture_active, is_meeting_stage, list_drafts, meeting_title_path, normalize_meeting_title, portable_audio_drafts, read_meeting_title, read_wav_header, recording_marker, recording_metadata, recover_wav, recover_tracks, source_tracks
 from managed_preferences import (ManagedFeatureError, annotate_managed, meetings_managed, opencode_managed,
                                  require_annotation, require_meetings, require_opencode)
-from cleanup_v3 import SpeechCleanupManager
+from cleanup_v3 import SpeechCleanupManager, english_only_language, is_detect_language
 from dictation_output import (MAX_PROFILE_CORRECTIONS, MAX_PROFILE_DOCUMENT, MAX_REWRITE_DEADLINE, MAX_VOCABULARY, correction_rules,
                               numbers_only, parse_portable_profiles, profile_for, rewrite_deadline, rewrite_locally, validate_dictation_vocabulary,
                               vocabulary_terms)
@@ -67,6 +70,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.requests import ClientDisconnect
 
+from video_editor import VideoEdits
 from audio_file import (
     DURATION_ERROR, FILE_ERROR, MAX_AUDIO_SECONDS, PAUSE_AWARE_CHUNKING, audio_blocks, audio_duration,
     codec_binary, decimate_pcm16_to_16k_f32, dictation_has_signal, make_playable, open_audio_pcm,
@@ -78,7 +82,7 @@ from rust_speech import (
     COHERE_LANGUAGES, COHERE_MODELS, RUMBLE_GGUF_NAME, RUMBLE_SELECTION, SPEECH_MODEL_IDS, SpeechModel,
     RustDiarizer, RustSpeechClient, close_cohere_speech, cohere_binary, cohere_filename, discover_speech_binary,
     download_cohere_gguf, initialize_cohere_speech, installed_cohere_models, saved_speech_model,
-    start_bundled_speech, start_speech_process, stop_speech_process,
+    speech_idle_seconds, start_bundled_speech, start_speech_process, stop_speech_process,
 )
 from insights import Insights
 from local_qwen import writing_model_installed
@@ -113,7 +117,7 @@ LANGUAGE_OPTIONS = [
 ]
 IDLE_CACHE_TRIM_SECONDS = 15.0
 IDLE_DIARIZER_UNLOAD_SECONDS = 90.0
-IDLE_MODEL_UNLOAD_SECONDS = 90.0
+IDLE_MODEL_UNLOAD_SECONDS = speech_idle_seconds(90)
 logger = logging.getLogger("uvicorn.error")
 
 
@@ -469,7 +473,7 @@ async def ensure_cohere_speech(state, selection, *, install=False):
         if previous:
             await previous[0].close()
         model = await download_cohere_gguf(folder, selection, allow_download=install)
-        client, process = await start_speech_process(binary, model, idle_unload_seconds=90)
+        client, process = await start_speech_process(binary, model, idle_unload_seconds=IDLE_MODEL_UNLOAD_SECONDS)
         state.cohere_speech[selection] = client, process
         if state.speech_model_error == selection:
             state.speech_model_error = None
@@ -740,6 +744,8 @@ async def recover_bundled_speech(state) -> RustSpeechClient | None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Keep a launcher-provided key out of subprocess environments.
+    environment_key = os.environ.pop("GEMINI_API_KEY", "")
     app.state.status = "loading"
     app.state.inference = SpeechInference()
     app.state.model = None
@@ -761,6 +767,8 @@ async def lifespan(app: FastAPI):
     app.state.windows_dictation_control = None
     app.state.draining = False
     app.state.screenshot_pending = False
+    app.state.screenshot_bindings = None
+    app.state.screenshot_actions = {}
     app.state.live_speakers = {}
     app.state.meeting_subscriber = None
     app.state.sessions_revision = token_hex(16)
@@ -802,6 +810,7 @@ async def lifespan(app: FastAPI):
             windows_screen = windows_screen_helper() is not None
     with open_library(root) as library:
         app.state.library = library
+        app.state.gemini = gemini.Settings(library, environment_key)
         app.state.speech_model = saved_speech_model(library)
         initialize_cohere_speech(app.state, root)
         app.state.speech_model_setup = None
@@ -836,7 +845,7 @@ async def lifespan(app: FastAPI):
             app.state.screen_draft_dir.mkdir(mode=0o700, exist_ok=True)
         annotation_platform = getattr(app.state.portable_dictation, "platform", None)
         if annotation_platform and not annotate_managed():
-            from portable_annotation_shortcut import AnnotationShortcut, notice_helper
+            from portable_annotation_shortcut import AnnotationShortcut, ScreenshotBindings, ScreenshotShortcut, notice_helper
 
             if linux_audio:
                 from linux_screencast import supported
@@ -864,8 +873,17 @@ async def lifespan(app: FastAPI):
 
                     app.state.desktop_annotation = WindowsAnnotationBinding(app.state.portable_annotation_shortcut,
                                                                             app.state.portable_dictation)
+                app.state.screenshot_actions = {
+                    key: ScreenshotShortcut(app.state, key, open_screenshot_picker) for key in ("menu", "direct")
+                }
                 if app.state.desktop_annotation:
                     await app.state.desktop_annotation.restore()
+                    def make_binding(action):
+                        if annotation_platform == "windows":
+                            return WindowsAnnotationBinding(action, app.state.portable_dictation)
+                        return X11AnnotationBinding(action, app.state.portable_dictation.history)
+                    app.state.screenshot_bindings = ScreenshotBindings(app.state, make_binding)
+                    await app.state.screenshot_bindings.restore()
         app.state.submitting = set()
         app.state.annotation_expiry_due = time.monotonic() + 90
         app.state.annotation_expiry = None
@@ -940,10 +958,20 @@ async def lifespan(app: FastAPI):
                 async def restart_from_tray(updater):
                     await restart_from_portable_tray(state, updater, (tray_directory / "window-pid").is_file)
 
+                state.tray_models = available_tray_models(state)
+
+                def switch_model(model):
+                    if state.draining or state.speech_model_setup or model not in available_tray_models(state):
+                        return
+                    try:
+                        select_speech_model(state, model, install=False)
+                    except (OSError, sqlite3.Error, HTTPException):
+                        logger.warning("Could not switch the local speech model from the tray.")
+
                 tray = MeetingTray(state, tray_directory, lambda: portable_recording_busy(state),
                                    lambda: portable_has_live_transcript(state) or latest_portable_meeting(library),
                                    lambda: copy_latest_portable_meeting(state),
-                                   restart=restart_from_tray, meetings=state.portable_calls is not None,
+                                   restart=restart_from_tray, switch_model=switch_model, meetings=state.portable_calls is not None,
                                    shutdown_busy=lambda: engine_work_in_progress(state) or portable_work_in_progress(state))
                 call_tasks.append(asyncio.create_task(tray.run()))
         background.append(asyncio.create_task(watch_retention(app)))
@@ -1018,6 +1046,8 @@ async def lifespan(app: FastAPI):
             if shortcut_restore is not None:
                 shortcut_restore.cancel()
                 await asyncio.gather(shortcut_restore, return_exceptions=True)
+            if state.screenshot_bindings:
+                await state.screenshot_bindings.close()
             if desktop_annotation := state.desktop_annotation:
                 await desktop_annotation.close()
             if annotation := state.portable_annotation_shortcut:
@@ -1291,6 +1321,10 @@ async def status(request: Request, challenge: str = Query("", max_length=64)):
     }
 
 
+def available_tray_models(state):
+    return ("rumble", *installed_cohere_models(state.library.root)) if cohere_binary() else ("rumble",)
+
+
 def speech_model_settings(state):
     installed = installed_cohere_models(state.library.root)
     folder = state.library.root / "speech-models"
@@ -1316,15 +1350,41 @@ def save_speech_model(state, model):
     state.speech_model = model
 
 
-async def activate_cohere_speech(state, model):
+async def activate_cohere_speech(state, model, *, install=True):
     try:
-        await ensure_cohere_speech(state, model, install=True)
+        await ensure_cohere_speech(state, model, install=install)
         save_speech_model(state, model)
     except (OSError, RuntimeError, ValueError, TimeoutError, sqlite3.Error):
         logger.exception("Could not set up %s.", model)
         state.speech_model_error = model
     finally:
         state.speech_model_setup = None
+        if hasattr(state, "tray_models"):
+            state.tray_models = available_tray_models(state)
+
+
+@app.get("/api/settings/gemini")
+async def get_gemini(request: Request):
+    check_client(request)
+    return JSONResponse(await request.app.state.gemini.status(), headers={"Cache-Control": "no-store"})
+
+
+@app.put("/api/settings/gemini")
+async def set_gemini(request: Request):
+    if request.headers.get("origin") != URL or request.headers.get("content-type") != "application/json":
+        raise HTTPException(403, "Open Jaro on this computer.")
+    if request.app.state.draining:
+        raise HTTPException(409, "Jaro is preparing to close.")
+    # Avoid validation error responses that echo rejected input, including the key.
+    try:
+        change = await request.json()
+    except ValueError:
+        raise HTTPException(400, "Invalid Gemini setting.") from None
+    try:
+        status = await request.app.state.gemini.update(change)
+    except gemini.SettingsError as error:
+        raise HTTPException(400, str(error)) from None
+    return JSONResponse(status, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/settings/speech-model")
@@ -1337,7 +1397,10 @@ async def get_speech_model(request: Request):
 async def set_speech_model(request: Request, model: Annotated[SpeechModel, Body(embed=True)]):
     if request.headers.get("origin") != URL:
         raise HTTPException(403, "Open Jaro on this computer.")
-    state = request.app.state
+    return select_speech_model(request.app.state, model, install=request.headers.get("X-Jaro-Installed-Only") != "1")
+
+
+def select_speech_model(state, model, *, install):
     if state.draining or state.speech_model_setup is not None:
         raise HTTPException(409, "Jaro cannot change the speech model right now.")
     if model in COHERE_MODELS and cohere_binary() is None:
@@ -1345,7 +1408,7 @@ async def set_speech_model(request: Request, model: Annotated[SpeechModel, Body(
     state.speech_model_error = None
     if model in COHERE_MODELS:
         state.speech_model_setup = model
-        start_job(state, activate_cohere_speech(state, model))
+        start_job(state, activate_cohere_speech(state, model, install=install))
     else:
         save_speech_model(state, model)
     return speech_model_settings(state)
@@ -1680,8 +1743,44 @@ def list_session_images(request: Request, key: UUID):
         return JSONResponse(session_images.list_images(db, str(key)), headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/screenshots")
+def list_screenshots(request: Request):
+    with request.app.state.library.connection() as db:
+        # Only metadata here. The gallery fetches visible thumbnails lazily.
+        items = [session_images.screenshot_asset(*row) for row in
+                 db.execute("SELECT id, created FROM screenshots ORDER BY created DESC, id DESC")]
+    return JSONResponse(items, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/screenshots/{image_id}")
+def get_screenshot(request: Request, image_id: UUID):
+    with request.app.state.library.connection() as db:
+        data = session_images.screenshot(db, str(image_id))
+    if data is None:
+        raise HTTPException(404, "Screenshot unavailable.")
+    return Response(data, media_type="image/jpeg", headers=PRIVATE_MEDIA_HEADERS)
+
+
+@app.delete("/api/screenshots/{image_id}", status_code=204)
+def delete_screenshot(request: Request, image_id: UUID):
+    if request.headers.get("origin") != URL:
+        raise HTTPException(403, "Remove screenshots from the Jaro workspace.")
+    with request.app.state.library.connection() as db:
+        if not db.execute("DELETE FROM screenshots WHERE id=?", (str(image_id),)).rowcount:
+            raise HTTPException(404, "Screenshot unavailable.")
+
+
+@app.post("/api/screenshots", status_code=201)
+async def save_screenshot(request: Request):
+    return await save_workspace_image(request, None)
+
+
 @app.post("/api/sessions/{key}/images", status_code=201)
 async def attach_session_image(request: Request, key: UUID):
+    return await save_workspace_image(request, key)
+
+
+async def save_workspace_image(request: Request, key: UUID | None):
     if request.headers.get("origin") != URL or request.headers.get("content-type") != "image/jpeg":
         raise HTTPException(403, "Add images from the Jaro workspace.")
     state = request.app.state
@@ -1696,6 +1795,8 @@ async def attach_session_image(request: Request, key: UUID):
     def attach():
         with state.library.connection() as db:
             db.execute("BEGIN IMMEDIATE")
+            if key is None:
+                return session_images.add_screenshot(db, image)
             return session_images.add(db, str(key), image)
 
     try:
@@ -1919,6 +2020,8 @@ async def screencast_status(request: Request):
         status.update(shortcutError=shortcut.feedback, shortcutSaved=shortcut.saved)
         if binding := getattr(state, "desktop_annotation", None):
             options = binding.status()
+            if group := getattr(state, "screenshot_bindings", None):
+                options.update(screenshots=group.enabled, screenshotMessage=group.message)
             status.update(desktopShortcut=options, shortcut=options["shortcut"] if options["enabled"] else "",
                           shortcutPlatform=state.portable_dictation.platform)
         else:
@@ -2438,7 +2541,8 @@ async def run_portable_annotation_command(state, command):
         shortcut.saved = take.draft.key
         return {"phase": "saved", "id": take.draft.key}
     preference = state.portable_dictation.language
-    languages = tuple(dict.fromkeys(command.languages)) if command.languages is not None else ((preference,) if preference else ())
+    languages = tuple(dict.fromkeys(command.languages)) if command.languages is not None else (
+        (preference,) if preference else getattr(state.portable_dictation, "language_hints", ()))
     if any(code not in LANGUAGES for code in languages):
         raise HTTPException(400, "Choose a language from the list.")
     if take and take.phase == "cancelled":
@@ -2446,6 +2550,30 @@ async def run_portable_annotation_command(state, command):
         await discard_screen_take(state, take.draft.key)
     return await start_desktop_annotation(state, command.source, command.target, languages=languages,
                                           draw=action == "draw", area=command.area)
+
+
+class ScreenshotShortcutChange(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: bool
+
+
+@app.post("/api/portable/screencast/screenshots")
+async def configure_screenshot_shortcuts(request: Request, change: ScreenshotShortcutChange):
+    from portable_capture import CaptureError
+
+    state = screencast_action(request)
+    require_annotation()
+    group = getattr(state, "screenshot_bindings", None)
+    if group is None or not getattr(request.state, "portable_desktop", False):
+        raise HTTPException(403, "Change screenshot shortcuts in Jaro’s desktop workspace.")
+    async with state.portable_dictation.control, state.portable_recording_lock:
+        if state.draining or state.portable_screencast:
+            raise HTTPException(409, "Finish the recording before changing shortcuts.")
+        try:
+            await group.configure(change.enabled)
+        except (CaptureError, OSError, ValueError, sqlite3.Error) as error:
+            raise HTTPException(409, "Could not register both screenshot shortcuts. Check for conflicts.") from error
+    return {"screenshots": group.enabled}
 
 
 class AnnotationShortcutChange(BaseModel):
@@ -2472,7 +2600,10 @@ async def configure_annotation_shortcut(request: Request, change: AnnotationShor
             await binding.configure(enabled=change.enabled, shortcut=change.shortcut)
         except CaptureError as error:
             raise HTTPException(409, str(error)) from error
-    return binding.status()
+    options = binding.status()
+    if group := getattr(state, "screenshot_bindings", None):
+        options.update(screenshots=group.enabled, screenshotMessage=group.message)
+    return options
 
 
 class ScreencastRegion(BaseModel):
@@ -2760,8 +2891,21 @@ async def reveal_portable_annotation(request: Request, key: UUID):
     return Response(status_code=204)
 
 
+@app.get("/api/sessions/{key}/video-info")
+async def session_video_info(request: Request, key: UUID):
+    from video_editor import capabilities
+    source, mime = await asyncio.to_thread(request.app.state.library.media, str(key))
+    if mime != "video/mp4":
+        raise HTTPException(404, "Video unavailable.")
+    try:
+        return await capabilities(source)
+    except (OSError, ValueError) as error:
+        raise HTTPException(422, "Video editing is unavailable for this source.") from error
+
+
 class AnnotationVideoRange(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+    edits: VideoEdits | None = None
     startMs: Annotated[int, Field(ge=0, le=MAX_TIMELINE_SECONDS * 1000)]
     endMs: Annotated[int, Field(ge=500, le=MAX_TIMELINE_SECONDS * 1000)]
 
@@ -2794,7 +2938,12 @@ async def export_portable_annotation(request: Request, key: UUID,
         return await asyncio.to_thread(write_package, state.library, str(key), folder)
 
     bounds = (span.startMs, span.endMs) if span else None
-    work = export_package() if kind == "package" else save_annotation_video(state.library, dialog, str(key), bounds)
+    if kind == "package":
+        work = export_package()
+    elif span and span.edits:
+        work = save_annotation_video(state.library, dialog, str(key), bounds, edits=span.edits)
+    else:
+        work = save_annotation_video(state.library, dialog, str(key), bounds)
     state.portable_annotation_export = start_job(state, work)
     try:
         return await asyncio.shield(state.portable_annotation_export)
@@ -4060,6 +4209,9 @@ async def accept_audio(state, source, name, mime, languages, recording, diarizat
             # Resuming a finalization must reconstruct speaker state with the same audio policy.
             options["mixedEchoReduction"] = True
         if meeting:
+            # Persist consent at acceptance. Recovery must also respect a later opt-out.
+            if (settings := getattr(state, "gemini", None)) and settings.enabled["meetings"]:
+                options["finalTranscription"] = gemini.MODEL
             options.update(meeting=True, meetingProvider=meeting_provider, retentionApplies=int(applies_retention),
                            audioChunking=PAUSE_AWARE_CHUNKING, meetingSpeakerMode=MIXED_SPEAKERS)
             if imported_meeting or (recording and stage_id is not None):
@@ -4206,6 +4358,8 @@ async def begin_portable_recording(state, mode, meeting, languages, *, provider=
         try:
             if meeting:
                 voice = await run_in_threadpool(read_meeting_voice_input, state)
+                if voice.pop("excludeDictation", False):
+                    capture.exclude_dictation = getattr(state, "portable_dictation", None)
                 metadata["meetingVoiceInput"] = voice
                 if voice["noiseCleanup"]:
                     stupase_cleanup(state).prepare()
@@ -4519,8 +4673,9 @@ async def act_on_portable_call(request: Request, key: UUID, action: Literal["sto
 
 def read_meeting_voice_input(state):
     with state.library.connection() as db:
-        row = db.execute("SELECT noiseCleanup, boostMicrophone FROM meeting_voice_input WHERE id=1").fetchone()
-    return {"noiseCleanup": bool(row and row[0]), "boostMicrophone": bool(row and row[1])}
+        row = db.execute("SELECT noiseCleanup, boostMicrophone, excludeDictation FROM meeting_voice_input WHERE id=1").fetchone()
+    return {"noiseCleanup": bool(row and row[0]), "boostMicrophone": bool(row and row[1]),
+            "excludeDictation": bool(row and row[2])}
 
 
 @app.get("/api/portable/meeting-voice-input")
@@ -4533,7 +4688,7 @@ def get_portable_meeting_voice_input(request: Request):
 
 
 class MeetingVoiceInputChange(BaseModel):
-    setting: Literal["noiseCleanup", "boostMicrophone"]
+    setting: Literal["noiseCleanup", "boostMicrophone", "excludeDictation"]
     enabled: StrictBool
 
 
@@ -4746,7 +4901,12 @@ class PortableWindowCommand(BaseModel):
                   "live-meeting", "annotate", "home"] | None = None
 
 
-def run_portable_window_command(state, command, *, session=None):
+def open_screenshot_picker(state, action):
+    require_annotation()
+    run_portable_window_command(state, PortableWindowCommand(action="show", pane="annotate"), screenshot=action)
+
+
+def run_portable_window_command(state, command, *, session=None, screenshot=None):
     from desktop_owner import replace_private
     from linux_direct import WINDOW_REQUEST
     from portable_calls import meeting_capture_phase
@@ -4771,6 +4931,8 @@ def run_portable_window_command(state, command, *, session=None):
     if command.action == "show":
         pane = command.pane or "settings"
         navigation = {"id": str(uuid4()), "pane": pane}
+        if screenshot:
+            navigation.update(screenshot=screenshot, expiresAt=int(time.time() * 1000) + 10000)
         if session is not None:
             navigation["session"] = session
         state.portable_window_navigation = navigation
@@ -4861,7 +5023,8 @@ async def run_portable_settings_command(state, command):
                 if (field := "dictation." + key) in changes:
                     setattr(dictation, attribute, changes[field])
             if (languages := changes.get("dictation.languages")) is not None:
-                dictation.language = languages[0] if languages else ""
+                dictation.language = languages[0] if len(languages) == 1 else ""
+                dictation.language_hints = tuple(languages) if len(languages) > 1 else ()
             sound = dictation.sound
             dictation.sound = replace(sound, enabled=changes.get("dictation.sound", sound.enabled),
                                       style=changes.get("dictation.soundSet", sound.style),
@@ -4974,8 +5137,18 @@ class PortableMeetingCommand(BaseModel):
     title: str = Field(default="", max_length=200)
 
 
+class PortableMeetingImport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["import"]
+    title: Literal[""] = ""
+    fileId: UUID
+    name: str = Field(default="", max_length=255)
+    languages: list[str] = Field(default_factory=list, max_length=25)
+
+
 @app.post(windows_dictation_commands.MEETING_COMMAND_ROUTE)
-async def windows_meeting_command(request: Request, command: PortableMeetingCommand):
+async def windows_meeting_command(request: Request, command: PortableMeetingCommand | PortableMeetingImport):
     return await run_portable_meeting_command(windows_desktop_command_state(request), command)
 
 
@@ -5017,7 +5190,8 @@ async def run_linux_meeting_command(state, payload):
     from portable_capture import CaptureError
 
     try:
-        command = PortableMeetingCommand.model_validate(payload)
+        schema = PortableMeetingImport if isinstance(payload, dict) and payload.get("action") == "import" else PortableMeetingCommand
+        command = schema.model_validate(payload)
     except ValueError as error:
         raise CaptureError("Choose a valid meeting command and title.") from error
     try:
@@ -5037,6 +5211,35 @@ def latest_portable_meeting(library):
     return row[0] if row else None
 
 
+async def import_portable_meeting(state, command):
+    if state.status != "ready":
+        raise HTTPException(503, "The local model is unavailable.")
+    if portable_recording_busy(state):
+        raise HTTPException(409, "Finish the current recording or restart before importing a meeting.")
+    if (not command.fileId or not command.name or Path(command.name).name != command.name
+            or not command.name.isprintable() or any(code not in LANGUAGES for code in command.languages)):
+        raise HTTPException(422, "Choose a valid meeting file and languages.")
+    # The command transport supplies a UUID, never a path. Move the entry to a
+    # private directory before inspection so a replacement cannot change the input.
+    root = state.library.root
+    with tempfile.TemporaryDirectory(prefix=".upload-", dir=root) as folder:
+        audio = Path(folder) / "audio"
+        try:
+            os.replace(root / f".meeting-import-{command.fileId}", audio)
+            info = audio.lstat()
+        except OSError as exc:
+            raise HTTPException(404, "The meeting audio is unavailable.") from exc
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size
+                or (os.name == "posix" and (info.st_uid != os.geteuid() or info.st_mode & 0o077))
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise HTTPException(422, "Invalid meeting audio.")
+        result = await accept_audio(state, audio, command.name,
+                                    mimetypes.guess_type(command.name)[0] or "application/octet-stream",
+                                    tuple(dict.fromkeys(command.languages)), False, True, False, False,
+                                    imported_meeting=True)
+        return json.loads(result.body)
+
+
 async def run_portable_meeting_command(state, command):
     from portable_call_pages import Call
     from portable_calls import meeting_capture_phase
@@ -5049,6 +5252,8 @@ async def run_portable_meeting_command(state, command):
         raise HTTPException(409, "Jaro is preparing to restart.")
     if command.title and command.action != "record":
         raise HTTPException(422, "A meeting title is only used when recording starts.")
+    if command.action == "import":
+        return await import_portable_meeting(state, command)
     if command.action == "live":
         return {"meeting": portable_live_meeting(state)}
     if command.action == "copy-last":
@@ -5176,7 +5381,7 @@ async def portable_microphone_options(dictation):
     if dictation.platform == "windows":
         from windows_capture import microphone_inputs
     else:
-        from linux_capture import microphone_inputs
+        from linux_capture import dictation_inputs as microphone_inputs
     try:
         inputs = await microphone_inputs()
     except CaptureError:
@@ -5222,12 +5427,15 @@ class PortableLanguageChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     language: str = Field(max_length=16)
+    hints: list[str] = Field(default_factory=list, max_length=25)
 
 
 @app.post("/api/portable/dictation/language")
 async def change_portable_language(request: Request, change: PortableLanguageChange):
     dictation = portable_dictation(request)
-    if change.language and change.language not in LANGUAGES:
+    codes = [change.language] if change.language else change.hints
+    if ((change.language and change.hints) or len(set(codes)) != len(codes)
+            or any(code not in LANGUAGES for code in codes)):
         raise HTTPException(400, "Choose a language from the list.")
     async with dictation.control:
         if dictation.state.draining:
@@ -5235,10 +5443,11 @@ async def change_portable_language(request: Request, change: PortableLanguageCha
         if dictation.busy:
             raise HTTPException(409, "Finish the current dictation before changing the language.")
         try:
-            await run_in_threadpool(dictation.history.configure, language=change.language)
+            await run_in_threadpool(dictation.history.configure, language=",".join(codes))
         except (OSError, ValueError, sqlite3.Error) as failure:
             raise HTTPException(503, "Could not save the dictation language.") from failure
-        dictation.language = change.language
+        dictation.language = codes[0] if len(codes) == 1 else ""
+        dictation.language_hints = tuple(codes) if len(codes) > 1 else ()
         return dictation.snapshot()
 
 class PortableVocabularyEntry(BaseModel):
@@ -5409,7 +5618,7 @@ async def preview_portable_profiles(request: Request, change: PortableProfilePre
 class PortableVoiceInputChange(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    setting: Literal["noiseCleanup", "speechCleanup", "boostMicrophone"]
+    setting: Literal["noiseCleanup", "speechCleanup", "boostMicrophone", "onlyMyLanguages"]
     enabled: bool
 
 
@@ -5442,6 +5651,7 @@ async def change_portable_voice_input(request: Request, change: PortableVoiceInp
         "noiseCleanup": "noise_cleanup",
         "speechCleanup": "speech_cleanup",
         "boostMicrophone": "boost_microphone",
+        "onlyMyLanguages": "only_my_languages",
     }[change.setting]
     async with dictation.control:
         if dictation.state.draining:
@@ -5641,7 +5851,8 @@ async def change_portable_raw_shortcut(request: Request, change: PortableRawShor
 class PortableShortcutModeChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    mode: Literal["hold", "tap", "holdDouble", "doubleTap"]
+    mode: Literal["hold", "tap", "holdDouble", "doubleTap", "same"]
+    raw: bool = False
 
 
 @app.post("/api/portable/dictation/shortcut-mode")
@@ -5655,7 +5866,12 @@ async def change_portable_shortcut_mode(request: Request, change: PortableShortc
         if dictation.state.draining:
             raise HTTPException(409, "Jaro is preparing to restart.")
         try:
-            await dictation.change_mode(change.mode)
+            if change.raw:
+                await dictation.change_mode(change.mode, raw=True)
+            elif change.mode == "same":
+                raise HTTPException(422, "Choose a primary shortcut mode.")
+            else:
+                await dictation.change_mode(change.mode)
         except CaptureError as failure:
             raise HTTPException(409, str(failure)) from failure
     return await run_in_threadpool(dictation.snapshot)
@@ -5664,7 +5880,8 @@ async def change_portable_shortcut_mode(request: Request, change: PortableShortc
 class PortableHistoryChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    action: Literal["retention", "delete", "clear"]
+    action: Literal["retention", "audioLimit", "delete", "clear"]
+    audioLimit: Literal[0, 1, 5, 10, 25, 50, 100] | None = None
     retention: Literal[0, 1, 7, 30] | None = None
     ids: list[UUID] = Field(default_factory=list, max_length=15)
 
@@ -5710,7 +5927,11 @@ async def change_portable_history(request: Request, change: PortableHistoryChang
     if (change.action == "retention" and change.retention is None) or (change.action == "delete" and not change.ids):
         raise HTTPException(400, "Choose a retention period or select which dictations to delete.")
     try:
-        if change.action == "retention":
+        if change.action == "audioLimit":
+            if change.audioLimit is None:
+                raise HTTPException(400, "Choose an audio limit.")
+            await run_in_threadpool(dictation.history.configure, audio_limit=change.audioLimit)
+        elif change.action == "retention":
             await run_in_threadpool(dictation.history.configure, retention=change.retention)
         elif change.action == "delete":
             await run_in_threadpool(dictation.history.remove, [str(key) for key in change.ids])
@@ -5725,7 +5946,7 @@ async def change_portable_history(request: Request, change: PortableHistoryChang
 async def change_portable_dictation(request: Request, action: Literal[
                                    "enable", "disable", "paste-shortcut", "configure", "toggle", "cancel", "allow-paste",
                                    "disable-paste", "cancel-approval", "enable-commands", "add-gnome-shortcuts", "remove-gnome-shortcuts"],
-                               terminal: bool = False):
+                               terminal: bool = False, compositor: bool = False):
     from portable_capture import CaptureError
 
     state = portable_capture_state(request)
@@ -5809,9 +6030,18 @@ async def change_portable_dictation(request: Request, action: Literal[
         else:
             try:
                 if dictation.platform == "wayland":
-                    if not dictation.command_mode and not dictation.gnome_enabled:
+                    if not dictation.command_mode and not dictation.gnome_enabled and not compositor:
+                        if getattr(dictation, "compositor", False) and dictation.portal is None:
+                            try:
+                                await run_in_threadpool(dictation.history.save_compositor_keys, set())
+                            except (OSError, ValueError, sqlite3.Error) as failure:
+                                raise HTTPException(503, "Could not change the shortcut preference.") from failure
+                            dictation.shortcut_requested = False
                         await dictation.remember_shortcut(True)
-                    await enable_portable_shortcut(dictation)
+                    if compositor:
+                        dictation.enable(compositor=True)
+                    else:
+                        dictation.enable()
                 else:
                     await enable_portable_shortcut(dictation)
                     try:
@@ -6161,7 +6391,7 @@ async def _await_with_disconnect(coro, disconnected):
 async def _transcribe_audio_blocks(
     state, source, languages, *, speakers, pause_aware, limit_seconds, on_block,
     resume_at=0, prepare_block=None, disconnected=None, fast_wav=False,
-    deferred_workers=None, close_speakers=True,
+    deferred_workers=None, close_speakers=True, hosted=None,
 ):
     pending = deque()
     samples = 0
@@ -6182,6 +6412,8 @@ async def _transcribe_audio_blocks(
                 fallback = None
                 if prepare_block is not None:
                     pcm, fallback = await prepare_block(pcm, offset, samples)
+                if hosted and samples > resume_at:
+                    hosted.submit(pcm)
                 if speakers:
                     await _await_with_disconnect(
                         run_inference(state, speakers.push, pcm, exclusive_model=False), disconnected,
@@ -6189,14 +6421,14 @@ async def _transcribe_audio_blocks(
                 if samples <= resume_at:
                     # A local diarizer still sees the prefix to reconstruct its speaker identities.
                     continue
-                if speakers:
-                    pending.append((pcm, offset, fallback))
-                    while pending and speakers.covers(pending[0][1] + len(pending[0][0]) // 4):
-                        if disconnected is not None and await disconnected():
-                            raise ClientDisconnect()
-                        await _await_with_disconnect(on_block(*pending.popleft()), disconnected)
-                else:
-                    await _await_with_disconnect(on_block(pcm, offset, fallback), disconnected)
+                pending.append((pcm, offset, fallback))
+                # Three 25s windows fit in the diarizer's 100s rolling history.
+                while len(pending) >= (gemini.PARALLEL if hosted else 1):
+                    if speakers and not speakers.covers(pending[0][1] + len(pending[0][0]) // 4):
+                        break
+                    if disconnected is not None and await disconnected():
+                        raise ClientDisconnect()
+                    await _await_with_disconnect(on_block(*pending.popleft()), disconnected)
         if not samples:
             raise ValueError(FILE_ERROR)
         if samples < resume_at:
@@ -6207,10 +6439,10 @@ async def _transcribe_audio_blocks(
             await _await_with_disconnect(
                 run_inference(state, speakers.push, b"", final=True, exclusive_model=False), disconnected,
             )
-            for block in pending:
-                if disconnected is not None and await disconnected():
-                    raise ClientDisconnect()
-                await _await_with_disconnect(on_block(*block), disconnected)
+        for block in pending:
+            if disconnected is not None and await disconnected():
+                raise ClientDisconnect()
+            await _await_with_disconnect(on_block(*block), disconnected)
         return samples
     finally:
         _deferred_workers.reset(token)
@@ -6236,7 +6468,23 @@ async def process_mixed_audio(state, key, source, options, duration, *, checkpoi
                 echo_rate = wav.getframerate()
 
     async def transcript(pcm, offset, fallback):
-        result = await decode_pcm(state, pcm, languages, speakers, offset, vocabulary=vocabulary)
+        recognized = await hosted.take() if hosted else None
+        if recognized:
+            from speaker_alignment import word_records
+
+            seconds = len(pcm) / (4 * SAMPLE_RATE)
+            result = {"text": recognized.text, "model": gemini.MODEL, "languages": recognized.languages,
+                      "language": next(iter(recognized.languages), None), "segments": []}
+            if speakers:
+                result["segments"], result["words"] = await _run_tracked_thread(
+                    speakers.label, recognized.text, recognized.words, offset, seconds, include_word_times=True,
+                )
+                result["activity"] = await _run_tracked_thread(speakers.intervals, offset, seconds)
+                state.diarizer_last_used = time.monotonic()
+            else:
+                result["words"] = word_records(recognized.text, recognized.words, offset / SAMPLE_RATE, seconds)
+        else:
+            result = await decode_pcm(state, pcm, languages, speakers, offset, vocabulary=vocabulary)
         if fallback is not None and not result["text"].strip():
             result = await decode_pcm(state, fallback, languages, speakers, offset, vocabulary=vocabulary)
         end = offset + len(pcm) // 4
@@ -6267,6 +6515,8 @@ async def process_mixed_audio(state, key, source, options, duration, *, checkpoi
     # decoder (including its multilingual pause split).
     pause_aware = not meeting or options.get("audioChunking") == PAUSE_AWARE_CHUNKING
     async with AsyncExitStack() as streams:
+        settings = getattr(state, "gemini", None) if meeting and options.get("finalTranscription") == gemini.MODEL else None
+        hosted = await streams.enter_async_context(gemini.batch(settings, "meetings", languages))
         microphone_stream = None
         if (voice.get("noiseCleanup") is True or voice.get("boostMicrophone") is True) and mic_path.is_file():
             with suppress(OSError):
@@ -6294,7 +6544,7 @@ async def process_mixed_audio(state, key, source, options, duration, *, checkpoi
 
         return await _transcribe_audio_blocks(
             state, source, languages, speakers=speakers, pause_aware=pause_aware,
-            limit_seconds=limit, on_block=transcript, resume_at=resume_at,
+            limit_seconds=limit, on_block=transcript, resume_at=resume_at, hosted=hosted,
             prepare_block=prepare_block if (echo_rate or microphone_stream is not None) else None,
         )
 
@@ -6312,6 +6562,11 @@ async def rewrite_dictation(request: Request):
     payload = await request.json()
     text = payload.get("text") if isinstance(payload, dict) else None
     instruction = payload.get("instruction") if isinstance(payload, dict) else None
+    target = payload.get("translation") if isinstance(payload, dict) else None
+    if target is not None:
+        if not isinstance(target, str) or target not in LANGUAGES:
+            raise HTTPException(400, "Choose a supported translation language.")
+        instruction = "Translate"
     if not isinstance(text, str) or not text.strip() or len(text) > 8000:
         raise HTTPException(400, "Rewrite a dictation of up to 8,000 characters.")
     if not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 2500:
@@ -6323,7 +6578,8 @@ async def rewrite_dictation(request: Request):
         raise HTTPException(400, str(error)) from error
     try:
         output = await rewrite_locally(request.app.state.insights, text, instruction, vocabulary, deadline,
-                                       application=payload.get("application"), browser_host=payload.get("browserHost"))
+                                       application=payload.get("application"), browser_host=payload.get("browserHost"),
+                                       **({"translation": LANGUAGES[target]} if target else {}))
     except ValueError as error:
         raise HTTPException(422, str(error)) from error
     return {"text": output}
@@ -6361,7 +6617,7 @@ def engine_work_in_progress(state, *, allowed_jobs=()):
     if (state.draining or any(job not in allowed_jobs for job in (state.jobs or ()))
             or state.submitting or getattr(state, "screenshot_pending", False)
             or state.insights.active_job or state.insights.chat_count
-            or state.status == "loading" or getattr(state, "sdk_pending", 0)):
+            or state.status == "loading" or getattr(state, "sdk_pending", 0) or getattr(state, "sdk_processing", False)):
         return True
     model = state.insights.model
     audio_jobs = getattr(model, "audio_jobs", {})
@@ -6848,26 +7104,26 @@ def clear_recording_stage(path):
 
 
 async def dictate_audio(request, source, languages, vocabulary=None, *, sdk=False, measure_inference=False,
-                        screen_recording=False, release_frame=None, speech_model=None):
-    return await transcribe_dictation(request.app.state, source, languages, vocabulary, sdk=sdk,
+                        screen_recording=False, release_frame=None, speech_model=None, allow_hosted=False):
+    return await transcribe_dictation(request.app.state, source, languages, vocabulary, sdk=sdk, allow_hosted=allow_hosted,
                                      disconnected=request.is_disconnected if sdk else None,
                                      measure_inference=measure_inference, screen_recording=screen_recording,
                                      release_frame=release_frame, speech_model=speech_model)
 
 
-async def transcribe_portable_dictation(state, source, languages=(), *, vocabulary=None, noise_cleanup=False, boost=False):
+async def transcribe_portable_dictation(state, source, languages=(), *, vocabulary=None, noise_cleanup=False, boost=False, only_my_languages=False):
     return await transcribe_with_voice_input(state, source, languages, vocabulary, noise_cleanup=noise_cleanup, boost=boost,
-                                             screen_recording=True, measure_inference=True)
+                                             screen_recording=True, measure_inference=True, only_my_languages=only_my_languages)
 
 
 async def transcribe_with_voice_input(state, source, languages, vocabulary=None, *, noise_cleanup=False, **options):
-    return await transcribe_dictation(state, source, languages, vocabulary,
+    return await transcribe_dictation(state, source, languages, vocabulary, allow_hosted=True,
                                       cleanup=stupase_cleanup(state) if noise_cleanup else None, **options)
 
 
 async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk=False, disconnected=None,
                                measure_inference=False, screen_recording=False, release_frame=None, cleanup=None, boost=False,
-                               speech_model=None):
+                               speech_model=None, allow_hosted=False, screen_terms=(), only_my_languages=False):
     parts = []
     models = set()
     samples = 0
@@ -6876,10 +7132,11 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
     audio_read_ns = 0
     cleanup_ns = None
     used_rust = False
+    english_parts = 0
     before_release = None if release_frame is None else release_frame * SAMPLE_RATE // 48_000
 
     async def recognize(pcm, options):
-        nonlocal inference_ns, speech_queue_ns, used_rust
+        nonlocal inference_ns, speech_queue_ns, used_rust, english_parts
         if boost:
             pcm = boost_microphone(pcm)
         rust = rust_speech_client(state)
@@ -6894,13 +7151,19 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
                         languages=languages,
                         vocabulary=vocabulary or (),
                         screen_speech=screen_recording,
+                        **({"screen_terms": screen_terms} if screen_terms else {}),
+                        **({"only_my_languages": True} if only_my_languages and len(languages) > 1 else {}),
                     )
                     if measure_inference:
                         inference_ns += int(res.get("inferenceMs", 0)) * 1_000_000 or (time.monotonic_ns() - started)
                     used_rust = True
                     if speech_model is not None:
                         models.add(MODEL_ID)
-                    return str(res.get("text", "")).strip()
+                    text = str(res.get("text", "")).strip()
+                    language = res.get("language")
+                    if text and isinstance(language, str) and english_only_language((language,)):
+                        english_parts += 1
+                    return text
                 except Exception:
                     if attempt == 0:
                         restarted = await recover_bundled_speech(state)
@@ -6920,6 +7183,26 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
             speech_queue_ns += result["speechQueueNs"]
         return result["text"].strip()
 
+    pending = deque()
+    hosted_parts = 0
+
+    async def finish_block():
+        nonlocal inference_ns, hosted_parts
+        pcm, original, options = pending.popleft()
+        started = time.monotonic_ns()
+        recognized = await hosted.take() if hosted else None
+        if hosted and measure_inference:
+            inference_ns += time.monotonic_ns() - started
+        if recognized:
+            text = recognized.text.strip()
+            hosted_parts += 1
+        else:
+            text = await recognize(pcm, options)
+        if not text and pcm != original:
+            text = await recognize(original, options)
+        if text:
+            parts.append(text)
+
     try:
         gain = MIC_GAIN if boost else 1.0
         if screen_recording and not await run_in_threadpool(dictation_has_signal, source, release_frame, gain):
@@ -6937,7 +7220,8 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
             vocabulary = await speech_vocabulary(state)
         audio_priority = nullcontext() if getattr(state, "sdk_embedded", False) else state.insights.model.audio_priority()
         priority_requested_at = time.monotonic_ns() if measure_inference else None
-        async with audio_priority:
+        settings = getattr(state, "gemini", None) if allow_hosted and not sdk else None
+        async with audio_priority, gemini.batch(settings, "dictation", languages) as hosted:
             priority_ns = time.monotonic_ns() - priority_requested_at if priority_requested_at is not None else None
             async with aclosing(audio_blocks(source, multilingual=len(languages) > 1, pause_aware=True, fast_wav=True)) as blocks:
                 reading_since = time.monotonic_ns() if measure_inference else None
@@ -6953,7 +7237,7 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
                             raise ValueError(DURATION_ERROR)
                     options = {}
                     if before_release is not None:
-                        if before_release == 0 and not parts:
+                        if before_release == 0 and (hosted or not parts):
                             break
                         if 0 < before_release < count:
                             options["speech_prefix_samples"] = before_release
@@ -6969,16 +7253,18 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
                         finally:
                             if started is not None:
                                 cleanup_ns = (cleanup_ns or 0) + time.monotonic_ns() - started
-                    text = await recognize(pcm, options)
-                    if not text and pcm != original:
-                        text = await recognize(original, options)
-                    if text:
-                        parts.append(text)
+                    pending.append((pcm, original, options))
+                    if hosted:
+                        hosted.submit(boost_microphone(pcm) if boost else pcm)
+                    if not hosted or len(pending) >= gemini.PARALLEL:
+                        await finish_block()
                     if reading_since is not None:
                         reading_since = time.monotonic_ns()
                 else:
                     if reading_since is not None:
                         audio_read_ns += time.monotonic_ns() - reading_since
+            while pending:
+                await finish_block()
     except ValueError as error:
         raise HTTPException(400, str(error)) from error
     except ClientDisconnect:
@@ -6987,6 +7273,11 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
         logger.exception("Dictation inference failed.")
         raise HTTPException(500, "Could not transcribe dictation. Try again.") from error
     result = {"text": " ".join(parts)}
+    # Only the native dictation pipeline consumes this hint. An unknown, mixed
+    # or hosted block leaves the original Auto selection untouched.
+    if (not sdk and screen_recording and parts and english_parts == len(parts)
+            and (is_detect_language(languages) or (len(languages) > 1 and "en" in languages))):
+        result["detectedLanguage"] = "en"
     if sdk:
         result["durationMs"] = round(samples * 1000 / SAMPLE_RATE)
     if speech_model is not None:
@@ -6998,25 +7289,31 @@ async def transcribe_dictation(state, source, languages, vocabulary=None, *, sdk
                                   "audioPriorityMs": round(priority_ns / 1_000_000)}
         if cleanup_ns is not None:
             result["speechTiming"]["voiceCleanupMs"] = round(cleanup_ns / 1_000_000)
-    if used_rust:
+    if hosted_parts:
+        result["speechEngine"] = "gemini" if hosted_parts == len(parts) else "gemini-local"
+    elif used_rust:
         result["speechEngine"] = "rust"
     return result
 
 
 @app.post("/api/personal-notes/dictation")
 async def browser_dictation(request: Request):
+    return await uploaded_dictation(request, allow_hosted=True)
+
+
+async def uploaded_dictation(request, *, allow_hosted=False):
     check_audio_request(request)
     languages = transcription_languages(request)
     with tempfile.TemporaryDirectory(prefix=".upload-", dir=request.app.state.library.root) as folder:
         source = Path(folder) / "dictation"
         await save_upload(request, source)
-        return await dictate_audio(request, source, languages)
+        return await dictate_audio(request, source, languages, allow_hosted=allow_hosted)
 
 
 @app.post("/api/native/transcribe")
 async def native_transcribe_file(request: Request):
     check_native(request)
-    return await browser_dictation(request)
+    return await uploaded_dictation(request)
 
 
 @app.get("/api/native/speech-endpoint")
@@ -7074,8 +7371,64 @@ async def sdk_capabilities(request: Request):
     root = (state.sdk_upload_root if getattr(state, "sdk_embedded", False)
             else getattr(getattr(state, "library", None), "root", None) or library_path())
     return {"apiVersion": SDK_VERSION, "transcription": True, "serviceCapture": available is True,
-            "streams": not getattr(state, "sdk_embedded", False),
+            "streams": not getattr(state, "sdk_embedded", False), "outputProcessing": sdk_processing_available(state),
             "maxUploadBytes": sdk_upload_budget(root, state), "maxAudioSeconds": MAX_AUDIO_SECONDS}
+
+
+def sdk_processing_available(state):
+    from output_transform_policy import TransformPolicy, current_policy
+    return (not getattr(state, "sdk_embedded", False)
+            and os.environ.get("JARO_SDK_OUTPUT_PROCESSING") == "1"
+            and current_policy() != TransformPolicy.DISABLED
+            and (getattr(state, "portable_dictation", None) is not None
+                 if getattr(state, "portable_workspace", False) else bool(getattr(state, "native_token", None))))
+
+
+@sdk_router.post("/processing")
+async def sdk_process_text(request: Request):
+    """Apply the saved default profile without capturing audio or targeting an app."""
+    sdk_record(request)
+    state = request.app.state
+    params = request.query_params
+    language = params.get("language", "en")
+    if (params.getlist("process") != ["global"] or len(params.getlist("language")) > 1
+            or language not in LANGUAGES or set(params) - {"process", "language"}
+            or request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json"):
+        raise HTTPException(400, {"code": "invalid-request"})
+    if not sdk_processing_available(state):
+        raise HTTPException(403, {"code": "processing-disabled"})
+    if state.draining or getattr(state, "sdk_processing", False):
+        raise HTTPException(429, {"code": "queue-full"})
+    state.sdk_processing = True
+    try:
+        body = bytearray()
+        async with asyncio.timeout(10):
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > 256 * 1024:
+                    raise HTTPException(413, {"code": "text-too-large"})
+                body.extend(chunk)
+        try:
+            pairs = json.loads(body.decode("utf8"), object_pairs_hook=tuple)
+        except (ValueError, RecursionError):
+            pairs = None
+        if (not isinstance(pairs, tuple) or len(pairs) != 1 or pairs[0][0] != "text"
+                or not isinstance(text := pairs[0][1], str) or not text.strip() or len(text) > 65_536
+                or re.search(r"[\ud800-\udfff]", text)):
+            raise HTTPException(400, {"code": "invalid-request"})
+        from dictation_output import apply_default_profile
+        portable = getattr(state, "portable_workspace", False)
+        settings = None if portable else await sdk_desktop_request(state, "settings-get", key="dictation.")
+        try:
+            output = await apply_default_profile(text, language, settings, state.portable_dictation if portable else None,
+                                                 getattr(rust_speech_client(state), "process_text", None))
+        except ValueError as error:
+            raise HTTPException(409, {"code": "processing-unavailable", "message": str(error)}) from error
+        return JSONResponse({"text": text, "processed": output.text, "warnings": output.warnings},
+                            headers={"Cache-Control": "no-store"})
+    except TimeoutError as error:
+        raise HTTPException(408, {"code": "request-timeout"}) from error
+    finally:
+        state.sdk_processing = False
 
 
 @sdk_router.get("/models")
@@ -7466,7 +7819,7 @@ async def native_speech_cleanup_clean(request: Request, body: SpeechCleanupReque
 @app.post("/api/native/staging/{key}/dictate")
 async def native_dictation(request: Request, key: UUID,
                            release_frame: Annotated[int | None, Query(ge=0, le=3 * 3600 * 48_000)] = None,
-                           noise_cleanup: bool = False, boost_microphone_input: bool = False):
+                           noise_cleanup: bool = False, boost_microphone_input: bool = False, only_my_languages: bool = False):
     check_native(request)
     languages = transcription_languages(request)
     path = stage_path(request.app.state, key)
@@ -7476,11 +7829,21 @@ async def native_dictation(request: Request, key: UUID,
     if len(vocabulary) > 32 or any(len(word) > 80 for word in vocabulary):
         raise HTTPException(400, "Use up to 32 vocabulary entries of at most 80 characters.")
     state = request.app.state
+    hints = request.headers.get("x-jaro-screen-terms")
+    context = {"only_my_languages": True} if only_my_languages else {}
+    if hints and len(hints) <= 6144:
+        try:
+            terms = json.loads(hints)
+        except ValueError:
+            terms = None
+        if isinstance(terms, list) and len(terms) <= 16 and all(
+                isinstance(t, str) and t.isalpha() and len(t.encode()) <= 48 for t in terms):
+            context["screen_terms"] = tuple(terms)
     state.sdk_native_dictations = getattr(state, "sdk_native_dictations", 0) + 1
     try:
         return await transcribe_with_voice_input(state, path, languages, vocabulary,
                                                 noise_cleanup=noise_cleanup, boost=boost_microphone_input,
-                                                screen_recording=True, measure_inference=True, release_frame=release_frame)
+                                                screen_recording=True, measure_inference=True, release_frame=release_frame, **context)
     finally:
         state.sdk_native_dictations -= 1
 
@@ -7689,7 +8052,9 @@ def workspace_page(request: Request):
         html = html.replace(b"<html", b"<html data-jaro-portable-workspace", 1)
         desktop = getattr(request.state, "portable_desktop", False)
         if desktop:
-            html = html.replace(b"<html ", b"<html data-jaro-desktop-client ", 1)
+            from portable_capture import desktop_text_scale
+            scale = desktop_text_scale()
+            html = html.replace(b"<html ", b'<html data-jaro-desktop-client data-jaro-text-scale="%d" ' % scale, 1)
             with request.app.state.library.connection() as db:
                 drafts = workspace_drafts.boot_data(db)
             html = html.replace(b"</head>", b'<script type="application/json" id="jaro-workspace-drafts">'

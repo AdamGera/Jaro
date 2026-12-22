@@ -154,6 +154,7 @@ void CGEventTapEnable(CFMachPortRef port, bool enabled) {
 @end
 
 @interface JardSystemDictation (QueueTest)
+- (BOOL)stopImmediatelyForPreferences:(NSDictionary *)preferences raw:(BOOL)raw;
 + (NSURL *)audioDirectoryForLibrary:(NSString *)configured defaultLibrary:(NSString *)defaultLibrary bundleID:(NSString *)bundleID;
 @property(nonatomic, strong) NSMutableDictionary *settings;
 @property(nonatomic, strong) NSMutableArray *pendingJobs;
@@ -2842,6 +2843,78 @@ static BOOL shortcutEvent(JardSystemDictation *fixture, CGKeyCode code, CGEventT
     return handled;
 }
 
+static void testScreenshotShortcuts(void) {
+    ShortcutEventFixture *fixture = [[ShortcutEventFixture alloc] initWithSend:nil];
+    [fixture setAnnotationInput:^BOOL(CGEventType type, CGEventRef event, JardAnnotationShortcut shortcut, BOOL free) {
+        return NO;
+    }];
+    __block NSUInteger menus = 0, areas = 0, full = 0;
+    fixture.screenshotShortcut = ^(NSString *source) {
+        if ([source isEqual:@"full"]) full++;
+        else if ([source isEqual:@"area"]) areas++;
+        else menus++;
+    };
+    CGEventFlags flags = kCGEventFlagMaskCommand | kCGEventFlagMaskShift;
+    fixture.settings[@"annotationEnabled"] = @YES;
+    fixture.settings[@"screenshotShortcuts"] = @NO;
+    assert(!press(fixture, kVK_ANSI_1, kCGEventKeyDown, flags, NO));
+    fixture.settings[@"screenshotShortcuts"] = @YES;
+    assert(!press(fixture, kVK_ANSI_1, kCGEventKeyDown, kCGEventFlagMaskCommand, NO));
+    assert(press(fixture, kVK_ANSI_1, kCGEventKeyDown, flags, NO));
+    assert(press(fixture, kVK_ANSI_1, kCGEventKeyDown, flags, YES));
+    assert(press(fixture, kVK_ANSI_1, kCGEventKeyUp, 0, NO));
+    assert(press(fixture, kVK_ANSI_2, kCGEventKeyDown, flags, NO));
+    assert(press(fixture, kVK_ANSI_2, kCGEventKeyUp, flags, NO));
+    fixture.settings[@"pasteCode"] = @(kVK_ANSI_1);
+    fixture.settings[@"pasteFlags"] = @(flags);
+    fixture.settings[@"pasteLabel"] = @"⌘⇧1";
+    assert(!press(fixture, kVK_ANSI_1, kCGEventKeyDown, flags, NO));
+    assert(!menus && !areas);
+    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.03]];
+    assert(menus == 1 && areas == 1 && !full);
+    assert(!press(fixture, kVK_ANSI_3, kCGEventKeyDown, flags, NO));
+    fixture.settings[@"macScreenshotKeys"] = @YES;
+    for (NSNumber *key in @[@(kVK_ANSI_3), @(kVK_ANSI_4), @(kVK_ANSI_5)]) {
+        assert(press(fixture, key.intValue, kCGEventKeyDown, flags, NO));
+        assert(press(fixture, key.intValue, kCGEventKeyUp, flags, NO));
+    }
+    [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.03]];
+    assert(menus == 2 && areas == 2 && full == 1);
+    fixture.settings[@"macScreenshotKeys"] = @NO;
+    assert(!press(fixture, kVK_ANSI_4, kCGEventKeyDown, flags, NO));
+    fixture.settings[@"annotationEnabled"] = @NO;
+    assert(!press(fixture, kVK_ANSI_2, kCGEventKeyDown, flags, NO));
+}
+
+static void testIndependentRawMode(void) {
+    ShortcutEventFixture *fixture = [[ShortcutEventFixture alloc] initWithSend:nil];
+    fixture.dictationKeyEnabled = YES;
+    fixture.settings[@"mode"] = @"hold";
+    fixture.settings[@"rawMode"] = @"tap";
+    assert(![fixture stopImmediatelyForPreferences:fixture.settings raw:YES]);
+    fixture.settings[@"stopToggleImmediately"] = @YES;
+    assert([fixture stopImmediatelyForPreferences:fixture.settings raw:YES]);
+    assert(![fixture stopImmediatelyForPreferences:fixture.settings raw:NO]);
+    NSDictionary *shared = @{@"mode": @"tap", @"rawMode": @"same", @"stopToggleImmediately": @YES};
+    assert([fixture stopImmediatelyForPreferences:shared raw:YES]);
+    assert([fixture stopImmediatelyForPreferences:shared raw:NO]);
+    fixture.settings[@"rawCode"] = @(kVK_F6);
+    fixture.settings[@"rawFlags"] = @0;
+    fixture.settings[@"rawLabel"] = @"F6";
+    fixture.settings[@"shortcutCode"] = @(kVK_F7);
+    fixture.settings[@"shortcutFlags"] = @0;
+    NSTimeInterval t = NSProcessInfo.processInfo.systemUptime - 2;
+    assert(shortcutEvent(fixture, kVK_F6, kCGEventKeyDown, 0, t, NO));
+    assert(shortcutEvent(fixture, kVK_F6, kCGEventKeyUp, 0, t+.1, NO));
+    assert(fixture.shortcut.phase == JardLocked && fixture.shortcut.mode == JardToggle && fixture.usingRawBinding);
+    assert(shortcutEvent(fixture, kVK_F6, kCGEventKeyDown, 0, t+.5, NO));
+    assert(shortcutEvent(fixture, kVK_F6, kCGEventKeyUp, 0, t+.6, NO));
+    fixture.shortcut = (JardShortcut){.mode = JardToggle};
+    assert(shortcutEvent(fixture, kVK_F7, kCGEventKeyDown, 0, t+1, NO));
+    assert(fixture.shortcut.phase == JardHeld && fixture.shortcut.mode == JardHold && !fixture.usingRawBinding);
+    assert(shortcutEvent(fixture, kVK_F7, kCGEventKeyUp, 0, t+1.5, NO));
+}
+
 static void testOptionalBindings(void) {
     [NSUserDefaults.standardUserDefaults removeObjectForKey:@"JardSystemDictation"];
     ShortcutEventFixture *fixture = [[ShortcutEventFixture alloc] initWithSend:nil];
@@ -4434,6 +4507,62 @@ static NSMutableArray *historyRows(NSUInteger count, NSString *text, NSString *r
     return rows;
 }
 
+#ifdef JARO_RUST_PASTE
+static void testOpenCodePasteAudio(void) {
+    NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    const char *prior = getenv("RUMBLE_DATA_DIR");
+    NSString *saved = prior ? @(prior) : nil;
+    setenv("RUMBLE_DATA_DIR", root.fileSystemRepresentation, 1);
+    NSString *staging = [root stringByAppendingPathComponent:@"staging"];
+    NSFileManager *files = NSFileManager.defaultManager;
+    assert([files createDirectoryAtPath:staging withIntermediateDirectories:YES attributes:nil error:nil]);
+    uint8_t header[] = {'R','I','F','F', 42,0,0,0, 'W','A','V','E','f','m','t',' ', 16,0,0,0, 1,0,1,0,
+        128,187,0,0, 0,119,1,0, 2,0,16,0,'d','a','t','a',6,0,0,0, 1,0,2,0,3,0};
+    for (NSUInteger scenario = 0; scenario < 5; scenario++) {
+        __block JardDictationReply respond = nil;
+        DictationDeliveryFixture *paster = [[DictationDeliveryFixture alloc] initWithSend:^(NSString *command,
+                NSDictionary *payload, JardDictationReply reply) {
+            if (![payload[@"action"] isEqual:@"transcribe"]) return;
+            [files removeItemAtPath:[staging stringByAppendingPathComponent:payload[@"id"]] error:nil];
+            respond = reply;
+        }];
+        paster.settings[@"placement"] = @"off";
+        paster.settings[@"retention"] = @0;
+        paster.settings[@"sound"] = @NO;
+        paster.settings[@"output"] = @"paste";
+        paster.settings[@"pasteAudio"] = @(scenario != 2);
+        paster.openCodeAudioAllowed = scenario != 3;
+        paster.editor = AnnotationTargetFixture.new;
+        paster.editor.processIdentifier = getpid();
+        paster.editor.bundleIdentifier = scenario == 1 ? @"anomaly.opencode-rune.preview" :
+            scenario == 4 ? @"anomaly.opencode-runefake" : @"anomaly.opencode-rune";
+        paster.destination = (id)paster.editor;
+        paster.board = NSPasteboard.pasteboardWithUniqueName;
+        [paster.board setString:@"Before" forType:NSPasteboardTypeString];
+        NSString *stage = NSUUID.UUID.UUIDString.lowercaseString;
+        assert([files createFileAtPath:[staging stringByAppendingPathComponent:stage]
+            contents:[NSData dataWithBytes:header length:sizeof(header)] attributes:@{NSFilePosixPermissions: @0600}]);
+        finishTake(paster, stage, NO);
+        assert(respond);
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:1];
+        while (scenario < 2 && ![paster.pendingJobs.firstObject valueForKey:@"pasteAudio"] && deadline.timeIntervalSinceNow > 0)
+            [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.01]];
+        respond(@{@"text": @"Voice test"}, nil);
+        respond = nil;
+        assert(paster.pasteCount == 1);
+        NSData *wav = [paster.board dataForType:@"com.microsoft.waveform-audio"];
+        assert(scenario < 2 ? wav.length == 46 : !wav);
+        waitForDelivery(paster);
+        assert([[paster.board stringForType:NSPasteboardTypeString] isEqual:@"Before"]);
+        assert(![paster.board dataForType:@"com.microsoft.waveform-audio"]);
+        [paster.board releaseGlobally];
+    }
+    [files removeItemAtPath:root error:nil];
+    if (saved) setenv("RUMBLE_DATA_DIR", saved.UTF8String, 1); else unsetenv("RUMBLE_DATA_DIR");
+    puts("OpenCode kept WAV and text together only for eligible pastes and restored the clipboard.");
+}
+#endif
+
 static void testHistoryAudio(void) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSFileManager *files = NSFileManager.defaultManager;
@@ -4516,6 +4645,16 @@ static void testHistoryAudio(void) {
     }];
     assert(!owner.history.count && ![files fileExistsAtPath:clip(first)]);
 
+    assert([owner.settings[@"audioLimit"] isEqual:@0]);
+    owner.settings[@"audioLimit"] = @1;
+    NSString *oldClip = take(owner, YES);
+    take(owner, NO);
+    assert([files fileExistsAtPath:clip(oldClip)]);
+    NSString *newClip = take(owner, YES);
+    assert(owner.history.count == 3 && [owner.history.lastObject[@"text"] isEqual:text]);
+    assert(![files fileExistsAtPath:clip(oldClip)] && [files fileExistsAtPath:clip(newClip)]);
+    owner.settings[@"audioLimit"] = @0;
+    [owner request:@{@"action": @"clearHistory"} reply:^(id result, NSString *error) { assert(!error); }];
     NSString *timed = take(owner, YES);
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
     NSMutableDictionary *row = [owner.history.firstObject mutableCopy];
@@ -4760,12 +4899,17 @@ int main(int argc, const char *argv[]) {
         testWarmMicrophoneWhenAway();
         testWindowOnlyDictationTarget();
         testHistoryTiming();
+#ifdef JARO_RUST_PASTE
+        testOpenCodePasteAudio();
+#endif
         testHistoryAudio();
         testHistoryAudioOwnership();
         testHistoryStats();
         testLargeHistory();
         testCancelShortcuts();
         testAnnotationShortcut();
+        testScreenshotShortcuts();
+        testIndependentRawMode();
         testOptionalBindings();
         testRemappedModifiersAndGlobe();
         testShortcutSide();

@@ -1,3 +1,4 @@
+import { VideoEditor, clipEffects, originalVideo, type VideoEdits } from "./video-edits"
 import { MeetingTranscriptEdit } from "./meeting-transcript-edit"
 import { useInterfaceLanguage } from "@/interface-language"
 import { Component, lazy, Suspense, useCallback, useDeferredValue, useMemo, useEffect, useRef, useState, type ReactNode, type RefObject } from "react"
@@ -79,6 +80,7 @@ function AnnotationPanel({ id, annotation, movie, movieName, videoExpired, unava
   const [canSeek, setCanSeek] = useState(false)
   const [duration, setDuration] = useState(0)
   const [clip, setClip] = useState<{ startMs: number; endMs: number } | null>(null)
+  const [edits, setEdits] = useState<VideoEdits | null>(null)
   const previewing = useRef(false)
   const video = useRef<HTMLVideoElement>(null)
   const attachVideo = useCallback((node: HTMLVideoElement | null) => {
@@ -91,22 +93,38 @@ function AnnotationPanel({ id, annotation, movie, movieName, videoExpired, unava
   const portableSave = document.documentElement.hasAttribute("data-jaro-portable-video-export")
   const canSaveVideo = !!native || portableSave
 
+  async function openMovieEditor() {
+    if (!native || busy) return
+    video.current?.pause()
+    setBusy(true)
+    setShareStatus("")
+    setError("")
+    try {
+      const result = await native.request("export", { id, kind: "annotation-editor" })
+      if (result?.saved) setShareStatus(t("Saved video clip."))
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : t("Could not open the video editor."))
+    } finally { setBusy(false) }
+  }
+
   async function save(kind: "audio" | "annotation-manifest" | "annotation-contact-sheet" | "annotation-clip" | "annotation-package") {
     if (kind === "annotation-clip" && !clip) return
+    const selection = clip && edits ? { ...clip, edits: clipEffects(edits, clip) } : clip
     setShareStatus("")
     setError("")
     setBusy(true)
     try {
       if (native) {
-        const result = kind === "annotation-clip" && clip
-          ? await native.request("export", { id, kind, ...clip })
+        const result = kind === "annotation-clip" && selection
+          ? await native.request("export", { id, kind, ...selection })
           : kind !== "annotation-clip" && await native.request("export", { id, kind })
+        if (result && result.saved && kind === "annotation-clip") setShareStatus(t("Saved video clip."))
         if (result && result.saved && kind === "annotation-package") setShareStatus(t("Saved annotation package."))
       } else if (portableSave) {
         const packageExport = kind === "annotation-package"
         const response = await fetch(`/api/portable/annotations/${id}/export`, {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ kind: packageExport ? "package" : "video", span: kind === "annotation-clip" ? clip : null }),
+          body: JSON.stringify({ kind: packageExport ? "package" : "video", span: kind === "annotation-clip" ? selection : null }),
         })
         const value = await response.json().catch(() => null)
         if (!response.ok || value == null) throw new Error(typeof value?.detail === "string" ? value?.detail : t("Could not export the annotation."))
@@ -122,12 +140,19 @@ function AnnotationPanel({ id, annotation, movie, movieName, videoExpired, unava
     previewing.current = false
     video.current.pause()
     video.current.currentTime = ms / 1000
-    setClip({ ...clip, [boundary]: ms })
+    const range = { ...clip, [boundary]: ms }
+    if (edits?.maskWidth) {
+      const maskStart = Math.max(range.startMs, edits.maskStart), maskEnd = Math.min(range.endMs, edits.maskEnd)
+      setEdits({ ...edits, maskStart: maskStart < maskEnd ? maskStart : range.startMs,
+        maskEnd: maskStart < maskEnd ? maskEnd : range.endMs })
+    }
+    setClip(range)
   }
 
   function toggleTrim() {
     previewing.current = false
     video.current?.pause()
+    setEdits(null)
     setClip(clip ? null : { startMs: 0, endMs: duration })
   }
 
@@ -183,7 +208,12 @@ function AnnotationPanel({ id, annotation, movie, movieName, videoExpired, unava
           : <Button asChild variant="outline" size="sm"><a href={movie} download={movieName}><Download />{t("Download video")}</a></Button>}
         {canSaveVideo && duration > 500 && <Button variant="outline" size="sm" aria-expanded={!!clip}
           disabled={busy} onClick={toggleTrim}><Scissors />{t("Trim video")}</Button>}
+        {native && duration > 500 && !clip && <Button variant="outline" size="sm" disabled={busy}
+          onClick={() => void openMovieEditor()}><Pencil />{t("Open in video editor…")}</Button>}
+        {busy && !clip && <span role="status">{t("Processing…")}</span>}
       </div>
+      {canSaveVideo && duration > 500 && !edits && <Button variant="outline" size="sm" disabled={busy}
+        onClick={() => { if (!clip) toggleTrim(); setEdits(originalVideo) }}><Pencil />{t("Edit video")}</Button>}
       {clip && <div className="annotation-trim" role="group" aria-label={t("Video clip range")}>
         <label>{t("Clip start")}
           <input type="range" min={0} max={Math.floor((clip.endMs - 500) / 100)} value={Math.floor(clip.startMs / 100)}
@@ -197,9 +227,11 @@ function AnnotationPanel({ id, annotation, movie, movieName, videoExpired, unava
             onChange={event => setClipBoundary("endMs", Math.min(duration, event.currentTarget.valueAsNumber * 100))} />
           <span>{annotationTime(clip.endMs / 1000)}</span>
         </label>
+        {edits && <VideoEditor id={id} clip={clip} player={video} value={edits} onChange={setEdits} busy={busy} />}
         <div className="annotation-review-tools">
           <Button variant="outline" size="sm" disabled={busy} onClick={() => void previewClip()}><Play />{t("Preview clip")}</Button>
-          <Button variant="outline" size="sm" disabled={busy} onClick={() => void save("annotation-clip")}><Download />{t("Save clip…")}</Button>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => void save("annotation-clip")}><Download />{t(edits ? "Save edited copy…" : "Save clip…")}</Button>
+          {busy && <span role="status">{t("Processing…")}</span>}
         </div>
       </div>}
     </>}

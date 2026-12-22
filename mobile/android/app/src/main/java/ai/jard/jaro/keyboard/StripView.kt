@@ -22,7 +22,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
-import android.widget.inline.InlineContentView
 import ai.jard.jaro.R
 import ai.jard.jaro.speech.SpeechPhase
 import ai.jard.jaro.typing.Suggestion
@@ -31,11 +30,15 @@ import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-/** The strip above the keys, with the Jaro mark at its trailing end where Gboard has its mic.
+/** The strip above the keys, with the Jaro mark at its trailing end where Gboard has its mic (its leading end
+ * with Labs › Keyboard › Jaro key on the left).
  * Idle it shows three suggestions (the likeliest, or the autocorrection in a small chip, in the
  * middle) or a hint and the Jaro menu button. Dictating, the mark becomes ✓ and the strip becomes
- * the recording bar: the dot waveform's well grows out of it, with ✕ beside ✓. */
-internal class StripView(context: Context, private val ime: JaroKeyboard, private val host: KeyboardView) : FrameLayout(context) {
+ * the recording bar: the dot waveform's well grows out of it, with ✕ beside ✓.
+ * [compact] is Labs › Keyboard › Hardware keyboard's strip without keys: no Jaro menu key, and no tools or emoji
+ * panel whose page the keys are needed for. */
+internal class StripView(context: Context, private val ime: JaroKeyboard, private val host: KeyboardView,
+                         private val compact: Boolean = false) : FrameLayout(context) {
     private val density = resources.displayMetrics.density
     private fun dp(value: Int) = (value * density).roundToInt()
     private fun px(value: Float) = (value * density).roundToInt()
@@ -54,25 +57,32 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
     private val idleRow = LinearLayout(context)
     private val statusText = TextView(context)
     private val slotRow = LinearLayout(context)
-    private val autofillRow = LinearLayout(context)
-    private val autofillScroll = HorizontalScrollView(context)
-    private val autofillScrollable = LinearLayout(context)
-    private val autofillPinned = LinearLayout(context)
+    // Android's inline autofill suggestions (Labs › Keyboard › Password manager suggestions), in the
+    // slots' place while the service has any: its own chips, which Jaro lays out and never reads.
+    private val inlineArea = LinearLayout(context)
+    private val inlineRow = HorizontalScrollView(context)
+    private val inlineChips = LinearLayout(context)
+    // Pinned suggestions may not scroll (Android's inline contract), so they sit at the area's edge.
+    private val inlinePinned = LinearLayout(context)
     private val slotViews = List(3) { FrameLayout(context) }
     private val words = List(3) { Word(context) }
     private val measurePaint = TextPaint()
     private val dividers = List(2) { View(context) }
     private var offered = arrayOfNulls<String>(3)
-    private var typingInStrip = false
     private val menuKey = TextView(context)
     // The tools in the hint's place while the strip has nothing else to show (Labs › Keyboard ›
     // Keyboard tools): emoji, paste, Jaro's Keyboard settings and undo of the last autocorrection.
     private val toolsRow = LinearLayout(context)
     private val toolEmoji = toolButton(R.drawable.ic_emoji, R.string.keyboard_emoji) { host.openEmoji() }
     private val toolPaste = toolButton(R.drawable.ic_paste, R.string.keyboard_tool_paste) { ime.pasteClipboard() }
+    private val toolClipboard = toolButton(R.drawable.ic_clipboard, R.string.keyboard_menu_clipboard) { host.openClipboard() }
     private val toolSettings = toolButton(R.drawable.ic_settings, R.string.keyboard_tool_settings) { ime.openKeyboardSettings() }
     private val toolUndo = toolButton(R.drawable.ic_undo, R.string.keyboard_tool_undo) { ime.engine.undoAutocorrection() }
     private val clipboard = context.getSystemService(ClipboardManager::class.java)
+    // Labs › Keyboard › Keyboard tools between words: a key at the line's start that swaps the suggestions for the
+    // tools and back. The tools stay until the suggestions change (typing, a pick, another field).
+    private val toolsKey = toolButton(R.drawable.ic_tools, R.string.keyboard_tools_show) { toolsPinned = !toolsPinned; update() }
+    private var toolsPinned = false
     // Undo dictation, in the slots' place after a dictation (iPhone Jaro's chip).
     private val undoChip = TextView(context)
     private val undoBox = FrameLayout(context)
@@ -84,6 +94,12 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
     private val noticeText = TextView(context)
     private val noticeClose = FrameLayout(context)
     private var notice: StripNotice? = null
+    // Labs › Keyboard › Offer what I just copied: the text copied in the last 2 minutes, once, in the tools' place.
+    private val copyRow = LinearLayout(context)
+    private val copyChip = TextView(context)
+    private val copyClose = FrameLayout(context)
+    private var copy: CopiedText? = null
+    private val copyExpired = Runnable { update() }
 
     private val well = FrameLayout(context)
     private val scope = DotScopeView(context)
@@ -95,6 +111,8 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
     private val spinner = ProgressBar(context, null, 0, android.R.style.Widget_Material_ProgressBar_Small)
 
     private var idle = true
+    /** Labs › Keyboard › Jaro key on the left, as [placeJaroKey] last laid the strip out. */
+    private var jaroKeyLeft = false
     private var reveal: ValueAnimator? = null
     private val holdHint = context.getString(R.string.keyboard_hint_hold)
     var hint = holdHint
@@ -119,14 +137,20 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
         clipChildren = false
 
         statusText.apply {
-            useInter(500); setTextColor(quiet); textSize = 14f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            useInter(500); setTextColor(quiet); setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f); maxLines = 1; ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, dp(4), 0)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             setOnClickListener { if (choosing) host.backInMenu() }
         }
+        toolsKey.visibility = GONE
+        idleRow.addView(toolsKey, LinearLayout.LayoutParams(dp(40), -1))
         idleRow.addView(statusText, LinearLayout.LayoutParams(0, -1, 1f))
         noticeText.apply {
-            useInter(500); setTextColor(ink); textSize = 14f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            // Two lines when it must, shrinking from 14 dp down to 10 only as far as it must, as a dictation's note beside
+            // the ↶ chip does: "Swipe typing isn’t available in Nederlands yet" names its language even at 360 dp.
+            useInter(500); setTextColor(ink); maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+            includeFontPadding = false; setLineSpacing(0f, 0.85f)
+            setAutoSizeTextTypeUniformWithConfiguration(10, 14, 1, TypedValue.COMPLEX_UNIT_DIP)
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(10), 0, dp(4), 0); isFocusable = true
             setOnClickListener { notice?.let { notice = null; update(); it.tap() } }
         }
@@ -143,58 +167,80 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
             if (i > 0) slotRow.addView(dividers[i - 1].apply { setBackgroundColor(color(R.color.rule)) },
                 LinearLayout.LayoutParams(maxOf(1, dp(1) / 2 + 1), dp(20)).apply { gravity = Gravity.CENTER_VERTICAL })
             words[i].apply {
-                useInter(450); gravity = Gravity.CENTER; setTextColor(ink); textSize = StripText.SIZE
+                useInter(450); gravity = Gravity.CENTER; setTextColor(ink); setTextSize(TypedValue.COMPLEX_UNIT_DIP, StripText.SIZE)
                 maxLines = 1; ellipsize = TextUtils.TruncateAt.END; includeFontPadding = false
                 setPadding(dp(10), 0, dp(10), 0); importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
             }
             slotViews[i].apply {
                 isFocusable = true
-                setOnClickListener { offered[i]?.let(ime.engine::pickSuggestion) }
+                setOnClickListener { host.flushRollover(); offered[i]?.let(ime.engine::pickSuggestion) }
                 addView(words[i], LayoutParams(LayoutParams.WRAP_CONTENT, dp(30), Gravity.CENTER))
             }
             slotRow.addView(slotViews[i], LinearLayout.LayoutParams(0, -1, 1f))
         }
         idleRow.addView(slotRow, LinearLayout.LayoutParams(0, -1, 1f))
-        autofillScrollable.gravity = Gravity.CENTER_VERTICAL
-        autofillPinned.gravity = Gravity.CENTER_VERTICAL
-        autofillScroll.apply {
-            isHorizontalScrollBarEnabled = false
-            addView(autofillScrollable, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
-            setOnScrollChangeListener { _, _, _, _, _ -> clipAutofillSuggestions() }
-            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> clipAutofillSuggestions() }
-        }
-        autofillRow.addView(autofillScroll, LinearLayout.LayoutParams(0, -1, 1f))
-        autofillRow.addView(autofillPinned, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, -1))
-        autofillRow.visibility = GONE
-        idleRow.addView(autofillRow, LinearLayout.LayoutParams(0, -1, 1f))
+        inlineArea.orientation = LinearLayout.HORIZONTAL
+        inlineArea.gravity = Gravity.CENTER_VERTICAL
+        inlineChips.gravity = Gravity.CENTER_VERTICAL
+        inlineRow.isHorizontalScrollBarEnabled = false
+        inlineRow.addView(inlineChips, FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, -1))
+        inlineArea.addView(inlineRow, LinearLayout.LayoutParams(0, -1, 1f))
+        inlinePinned.gravity = Gravity.CENTER_VERTICAL
+        inlineArea.addView(inlinePinned, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, -1))
+        inlineArea.visibility = GONE
+        idleRow.addView(inlineArea, LinearLayout.LayoutParams(0, -1, 1f))
         toolsRow.gravity = Gravity.CENTER_VERTICAL
-        listOf(toolEmoji, toolPaste, toolSettings, toolUndo).forEach {
+        listOf(toolEmoji, toolPaste, toolClipboard, toolSettings, toolUndo).forEach {
             toolsRow.addView(it, LinearLayout.LayoutParams(dp(40), -1))
         }
         toolsRow.visibility = GONE
         idleRow.addView(toolsRow, LinearLayout.LayoutParams(0, -1, 1f))
         undoBox.apply {
             undoChip.apply {
-                text = context.getString(R.string.keyboard_undo_dictation); useInter(500); textSize = 14f; setTextColor(ink)
+                text = context.getString(R.string.keyboard_undo_dictation); useInter(500); setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f); setTextColor(ink)
                 gravity = Gravity.CENTER; includeFontPadding = false; isFocusable = true
                 background = shape(key, dp(15).toFloat()); setPadding(dp(12), 0, dp(14), 0)
                 compoundDrawablePadding = dp(6)
                 setCompoundDrawablesRelativeWithIntrinsicBounds(context.getDrawable(R.drawable.ic_undo)?.mutate()?.apply {
                     setTint(ink); setBounds(0, 0, dp(16), dp(16))
                 }, null, null, null)
-                setOnClickListener { ime.engine.undoDictation() }
+                setOnClickListener { host.flushRollover(); ime.engine.undoDictation() }
             }
             addView(undoChip, LayoutParams(LayoutParams.WRAP_CONTENT, dp(30), Gravity.CENTER))
             visibility = GONE
         }
         idleRow.addView(undoBox, LinearLayout.LayoutParams(0, -1, 1f))
+        copyChip.apply {
+            useInter(500); setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f); setTextColor(ink)
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER_VERTICAL; includeFontPadding = false; isFocusable = true
+            background = shape(key, dp(15).toFloat()); setPadding(dp(12), 0, dp(14), 0)
+            compoundDrawablePadding = dp(6)
+            setCompoundDrawablesRelativeWithIntrinsicBounds(context.getDrawable(R.drawable.ic_clipboard)?.mutate()?.apply {
+                setTint(ink); setBounds(0, 0, dp(16), dp(16))
+            }, null, null, null)
+            setOnClickListener { host.flushRollover(); copy?.let { ClipboardHistory.offered(it.copiedAt); copy = null; ime.pasteCopied(it.text); update() } }
+        }
+        copyClose.apply {
+            isFocusable = true; contentDescription = context.getString(R.string.keyboard_note_dismiss)
+            addView(icon(R.drawable.ic_cancel), LayoutParams(dp(16), dp(16), Gravity.CENTER))
+            setOnClickListener { copy?.let { ClipboardHistory.offered(it.copiedAt); copy = null; update() } }
+        }
+        copyRow.gravity = Gravity.CENTER_VERTICAL
+        copyRow.addView(copyChip, LinearLayout.LayoutParams(0, dp(30), 1f).apply {
+            marginStart = dp(4)
+        })
+        copyRow.addView(copyClose, LinearLayout.LayoutParams(dp(40), -1))
+        copyRow.visibility = GONE
+        idleRow.addView(copyRow, LinearLayout.LayoutParams(0, -1, 1f))
         menuKey.apply {
-            useInter(550); gravity = Gravity.CENTER; textSize = 14f; setTextColor(ink)
-            setOnClickListener { if (choosing) host.closeMenu() else host.openMenu() }
+            useInter(550); gravity = Gravity.CENTER; setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f); setTextColor(ink)
+            setOnClickListener { host.flushRollover(); if (choosing) host.closeMenu() else host.openMenu() }
             setPadding(dp(8), 0, dp(8), 0); isFocusable = true; minimumWidth = dp(40)
         }
         idleRow.addView(menuKey, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, -1))
-        addView(idleRow, LayoutParams(-1, -1).apply { marginStart = side; marginEnd = side + jaroWidth })
+        if (compact) menuKey.visibility = GONE
+        addView(idleRow, LayoutParams(-1, -1))
 
         well.background = shape(color(R.color.sheet), pill / 2f)
         well.clipToOutline = true
@@ -203,10 +249,7 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
         // a pane title would stay behind as the keyboard window's name).
         scope.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
         scope.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-        val wellStart = side + px(KeyboardMetrics.GAP / 2)
-        addView(well, LayoutParams(-1, pill, Gravity.CENTER_VERTICAL).apply {
-            marginStart = wellStart; marginEnd = side + jaroWidth + cancelWidth - (cancelWidth - pill) / 2 + dp(6)
-        })
+        addView(well, LayoutParams(-1, pill, Gravity.CENTER_VERTICAL))
 
         cancelKey.apply {
             contentDescription = context.getString(R.string.keyboard_cancel_dictation); isFocusable = true
@@ -215,13 +258,13 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
                 LayoutParams(pill, pill, Gravity.CENTER))
             addView(icon(R.drawable.ic_cancel), LayoutParams(dp(19), dp(19), Gravity.CENTER))
         }
-        addView(cancelKey, LayoutParams(cancelWidth, -1, Gravity.END).apply { marginEnd = side + jaroWidth })
+        addView(cancelKey, LayoutParams(cancelWidth, -1))
 
         jaroKey.apply {
             isFocusable = true
             jaroFace.isDuplicateParentStateEnabled = true
             addView(jaroFace, LayoutParams(pill, pill, Gravity.CENTER))
-            mark.setImageResource(R.drawable.jaro_mark); mark.imageTintList = ColorStateList.valueOf(context.getColor(R.color.accent))
+            mark.setImageResource(R.drawable.jaro_mark); mark.imageTintList = ColorStateList.valueOf(ink)
             addView(mark, LayoutParams(px(KeyboardMetrics.MARK), px(KeyboardMetrics.MARK), Gravity.CENTER))
             check.setImageResource(R.drawable.ic_check); check.imageTintList = ColorStateList.valueOf(ink)
             addView(check, LayoutParams(dp(19), dp(19), Gravity.CENTER))
@@ -231,19 +274,46 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
             setOnClickListener { ime.toggleSpeech() }
             setOnTouchListener { v, e -> jaroTouch(v, e) }
         }
-        addView(jaroKey, LayoutParams(jaroWidth, -1, Gravity.END).apply { marginEnd = side })
+        addView(jaroKey, LayoutParams(jaroWidth, -1))
+        placeJaroKey()
         showIdle(true)
+    }
+
+    /** The Jaro key's end of the strip: the right, where Gboard has its mic, or the left with Labs › Keyboard ›
+     * Jaro key on the left. ✕ sits beside it and the recording well grows out of it towards the other end; the
+     * idle row (hint, suggestions, menu key) keeps its order in the rest. The keyboard is always laid out
+     * left to right, so start is the left. */
+    fun placeJaroKey() {
+        val left = ime.feedback.jaroKeyLeft
+        jaroKeyLeft = left
+        val edge = if (left) Gravity.START else Gravity.END
+        fun FrameLayout.LayoutParams.ends(jaroEnd: Int, otherEnd: Int) = apply {
+            marginStart = if (left) jaroEnd else otherEnd; marginEnd = if (left) otherEnd else jaroEnd
+        }
+        idleRow.layoutParams = (idleRow.layoutParams as LayoutParams).ends(side + jaroWidth, side)
+        well.layoutParams = (well.layoutParams as LayoutParams).ends(
+            side + jaroWidth + cancelWidth - (cancelWidth - pill) / 2 + dp(6), side + px(KeyboardMetrics.GAP / 2))
+        cancelKey.layoutParams = (cancelKey.layoutParams as LayoutParams).apply { gravity = edge }.ends(side + jaroWidth, 0)
+        jaroKey.layoutParams = (jaroKey.layoutParams as LayoutParams).apply { gravity = edge }.ends(side, 0)
     }
 
     private fun jaroTouch(v: View, e: MotionEvent): Boolean {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                host.flushRollover()
                 held = false; tracking = true; originX = e.x; originY = e.y; v.isPressed = true
-                postDelayed(hold, 350)
+                if (!recording) postDelayed(hold, 350)
             }
-            MotionEvent.ACTION_MOVE -> if (!held && tracking && hypot(originX - e.x, originY - e.y) > slide) {
-                removeCallbacks(hold); host.openMenu()
-                tracking = false; v.isPressed = false
+            MotionEvent.ACTION_MOVE -> if (tracking) {
+                if (recording) {
+                    val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+                    if (e.x < -slop || e.x > v.width + slop || e.y < -slop || e.y > v.height + slop) {
+                        tracking = false; v.isPressed = false
+                    }
+                } else if (!held && hypot(originX - e.x, originY - e.y) > slide) {
+                    removeCallbacks(hold); host.openMenu()
+                    tracking = false; v.isPressed = false
+                }
             }
             MotionEvent.ACTION_UP -> {
                 removeCallbacks(hold); v.isPressed = false
@@ -251,25 +321,28 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
                 held = false; tracking = false
             }
             MotionEvent.ACTION_CANCEL -> {
-                removeCallbacks(hold); if (held) ime.cancelSpeechGesture()
+                removeCallbacks(hold)
+                // A cancelled hold that discards plays Labs › Dictation sounds' cancel sound, as ✕ does: it is a discard.
+                if (held) { if (DictationField.cancelledHoldFinishes(ime.isInputViewShown && isShown)) ime.finishSpeech() else ime.cancelSpeech() }
                 held = false; tracking = false; v.isPressed = false
             }
         }
         return true
     }
 
-    /** Displays each supplied slot with its label, tap target, and accessibility description. */
-    fun suggestions(shown: List<Suggestion?>) {
+    /** The slots left to right, as placed ([Suggestion.place], [SteadyStrip]): with what was typed among
+     * them, typed in quotes on the left then the fix (in a chip) or the likeliest word in the middle;
+     * otherwise the likeliest word in the middle and the next on the left, as Gboard and iPhone place
+     * them. The emoji always keeps the last slot (Labs › Keyboard › Emoji suggestions). */
+    fun suggestions(slots: List<Suggestion?>) {
         // Typing or swiping started: the suggestions (a swipe's word so far) matter more than the notice, which comes
         // back in the next field.
-        typingInStrip = shown.any {
-            it?.kind == Suggestion.Kind.Typed || it?.kind == Suggestion.Kind.Fix || it?.kind == Suggestion.Kind.Word
-        }
-        if (typingInStrip || ime.engine.swiping) {
-            notice = null
-            noting = false
-        }
-        offered = Array(Suggestion.SLOTS) { shown[it]?.text }
+        if (slots.any { it?.kind == Suggestion.Kind.Typed } || ime.engine.swiping) notice = null
+        val shown = List(Suggestion.SLOTS) { slots.getOrNull(it) }
+        val next = Array(Suggestion.SLOTS) { shown[it]?.text }
+        // New suggestions (a letter typed, a word picked, another field) bring them back from the tools key's swap.
+        if (!next.contentEquals(offered)) toolsPinned = false
+        offered = next
         var chip = -1
         for (i in 0..2) {
             val slot = shown[i]
@@ -312,71 +385,66 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
     /** [word]'s width at the strip's own size, whatever size it shrank to for its last slot. */
     private fun naturalWidth(word: TextView): Float {
         measurePaint.set(word.paint)
-        measurePaint.textSize = spToPx(StripText.SIZE, resources.displayMetrics)
+        measurePaint.textSize = dpToPx(StripText.SIZE, resources.displayMetrics)
         return measurePaint.measureText(word.text, 0, word.text.length)
     }
     /** Undo dictation shows in the slots' place, or goes. */
     fun undo(shown: Boolean) { undoing = shown; update() }
-    fun typingStarted() {
-        if (!noting && notice == null) return
-        noting = false
-        notice = null
-        update()
-    }
-
+    /** The notice showing now, if any. */
     val shownNotice get() = notice
     /** Shows [notice] (or none) in the hint's place until typing starts, a tap or its ✕. */
     fun notice(notice: StripNotice?) {
-        if (notice != null && (ime.engine.swiping || typingInStrip)) return
         this.notice = notice
-        if (notice != null) noting = false
         noticeText.text = notice?.text; noticeText.contentDescription = notice?.text
         noticeClose.contentDescription = notice?.dismissLabel
         update()
     }
-
-    fun addInlineSuggestion(chip: View, position: Int, pinned: Boolean) {
-        // Android's content view already has the rendered size and must keep it when added here.
-        val params = LinearLayout.LayoutParams(chip.layoutParams ?: ViewGroup.LayoutParams(dp(56), dp(30)))
-        params.marginEnd = dp(6)
-        val row = if (pinned) autofillPinned else autofillScrollable
-        if (!pinned && chip is InlineContentView)
-            chip.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> clipAutofillSuggestions() }
-        row.addView(chip, position, params)
+    /** Android's inline autofill suggestions in the slots' place: the service's own views, in its
+     * order, which Jaro lays out and never reads. [unpinned] scroll and [pinned] stay at their edge.
+     * Two empty lists bring the slots and their words back; a note or notice still has the line to
+     * itself, and the chips return after it. */
+    fun inlineSuggestions(unpinned: List<View>, pinned: List<View>) {
+        fillInline(inlineChips, unpinned)
+        fillInline(inlinePinned, pinned)
         update()
     }
-
-    private fun clipAutofillSuggestions() {
-        val start = autofillScroll.scrollX - autofillScrollable.left
-        for (index in 0 until autofillScrollable.childCount) {
-            val chip = autofillScrollable.getChildAt(index) as? InlineContentView ?: continue
-            val left = (start - chip.left).coerceIn(0, chip.width)
-            val right = (start + autofillScroll.width - chip.left).coerceIn(left, chip.width)
-            // This view renders on a separate surface outside the normal parent clip.
-            chip.clipBounds = if (left == 0 && right == chip.width) null else Rect(left, 0, right, chip.height)
+    /** A chip keeps the size Android inflated it at: InlineContentView has no onMeasure, so its
+     * content would measure nothing if this row wrapped it. */
+    private fun fillInline(row: LinearLayout, views: List<View>) {
+        row.removeAllViews()
+        for (view in views) {
+            val params = LinearLayout.LayoutParams(view.layoutParams
+                ?: ViewGroup.LayoutParams(dp(56), dp(30)))
+            params.marginEnd = dp(6)
+            row.addView(view, params)
         }
     }
-
-    fun clearInlineSuggestions() {
-        if (autofillScrollable.childCount == 0 && autofillPinned.childCount == 0) return
-        autofillScrollable.removeAllViews()
-        autofillPinned.removeAllViews()
-        update()
-    }
-
     fun update() {
         // A dictation's note wins over the notice (Jaro Preview's update line), which returns with the idle hint:
         // after typing, a tap or the next dictation.
         val spoken = idle && !choosing && noting
         val noted = idle && !choosing && notice != null && !spoken
         val undo = idle && !choosing && undoing && !noted
-        val autofill = idle && !choosing && !undo && !noted && !spoken &&
-            (autofillScrollable.childCount > 0 || autofillPinned.childCount > 0)
-        val show = idle && !choosing && !undo && !noted && !autofill && offered.any { it != null }
-        val tools = KeyboardTools.tools(enabled = ime.feedback.keyboardTools,
-            busy = !idle || choosing || show || autofill || undo || noted || hint != holdHint, secure = { ime.engine.secure },
-            emoji = { ime.engine.emojiAvailable }, canUndo = { ime.engine.canUndoAutocorrection },
-            clipboard = { clipboard.hasPrimaryClip() })
+        // The service's own chips take the slots' place while it has any, and the strip shows nothing
+        // else beside them.
+        val chips = idle && !choosing && !spoken && !noted && !undo &&
+            (inlineChips.childCount > 0 || inlinePinned.childCount > 0)
+        val line = idle && !choosing && !chips && !undo && !noted && offered.any { it != null }
+        val swap = line && ime.feedback.toolsBetweenWords && ime.feedback.keyboardTools && !ime.engine.secure && !compact
+        val pinned = swap && toolsPinned
+        val show = line && !pinned
+        val busy = !idle || choosing || show || chips || undo || noted || hint != holdHint
+        // Suggestions taking the line (typing started) use up the copy it offered, as a tap or its ✕ does.
+        if (show) copy?.let { ClipboardHistory.offered(it.copiedAt) }
+        val fresh = JustCopied.offer(enabled = ime.feedback.offerCopied, history = ime.feedback.clipboardHistory,
+            tools = ime.feedback.keyboardTools, busy = busy, secure = { ime.engine.secure }, fresh = { ClipboardHistory.fresh(context) })
+        showCopy(fresh)
+        val tools = if (fresh != null) emptyList() else KeyboardTools.tools(enabled = ime.feedback.keyboardTools,
+            busy = busy, secure = { ime.engine.secure },
+            emoji = { !compact && ime.engine.emojiAvailable }, canUndo = { ime.engine.canUndoAutocorrection },
+            clipboard = { ime.hasClipboard() }, history = { ime.feedback.clipboardHistory })
+            // The strip without keys has no page for the clipboard history (it opens the Jaro menu's page).
+            .filter { !compact || it != StripTool.Clipboard }
         noticeRow.visibility = if (noted) VISIBLE else GONE
         undoBox.visibility = if (undo) VISIBLE else GONE
         // A note that came with text ("Stopped at 1 minute") shares the line with Undo, which then takes only its width,
@@ -385,15 +453,57 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
         (undoBox.layoutParams as LinearLayout.LayoutParams).apply {
             if ((weight == 0f) != shared) { width = if (shared) LinearLayout.LayoutParams.WRAP_CONTENT else 0; weight = if (shared) 0f else 1f; undoBox.layoutParams = this }
         }
+        // Beside a note, Undo is its ↶ alone, named for TalkBack, so the note can be read whole (on two lines if it
+        // needs them) at 360 dp and large text; once the note goes, the chip has its words again.
+        val look = undoLook(shared)
+        if (undoChip.text.isEmpty() == look.label) {
+            undoChip.text = if (look.label) context.getString(R.string.keyboard_undo_dictation) else ""
+            undoChip.contentDescription = if (look.label) null else context.getString(R.string.keyboard_undo_dictation)
+            undoChip.compoundDrawablePadding = if (look.label) dp(6) else 0
+            undoChip.setPadding(dp(if (look.label) 12 else 13), 0, dp(if (look.label) 14 else 13), 0)
+        }
+        if (statusText.maxLines != look.noteLines) {
+            // Two lines of 14 dp fit the strip's 44 dp only set close together, and Chinese's taller lines only a little
+            // smaller: the note shrinks, down to 10 dp, only as far as it must. In dp as the strip's other words.
+            statusText.maxLines = look.noteLines
+            statusText.includeFontPadding = look.noteLines == 1
+            statusText.setLineSpacing(0f, if (look.noteLines == 1) 1f else 0.85f)
+            if (look.noteLines == 1) {
+                statusText.setAutoSizeTextTypeWithDefaults(TextView.AUTO_SIZE_TEXT_TYPE_NONE)
+                statusText.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
+            } else statusText.setAutoSizeTextTypeUniformWithConfiguration(10, 14, 1, TypedValue.COMPLEX_UNIT_DIP)
+        }
+        inlineArea.visibility = if (chips) VISIBLE else GONE
+        toolsKey.visibility = if (swap) VISIBLE else GONE
+        toolsKey.isActivated = pinned
+        toolsKey.contentDescription = context.getString(if (pinned) R.string.keyboard_tools_hide else R.string.keyboard_tools_show)
         slotRow.visibility = if (show) VISIBLE else GONE
-        autofillRow.visibility = if (autofill) VISIBLE else GONE
         toolsRow.visibility = if (tools.isNotEmpty()) VISIBLE else GONE
         toolEmoji.visibility = if (StripTool.Emoji in tools) VISIBLE else GONE
         toolPaste.visibility = if (StripTool.Paste in tools) VISIBLE else GONE
+        toolClipboard.visibility = if (StripTool.Clipboard in tools) VISIBLE else GONE
         toolUndo.visibility = if (StripTool.Undo in tools) VISIBLE else GONE
-        statusText.visibility = if (idle && !show && !autofill && (!undo || spoken) && !noted && tools.isEmpty()) VISIBLE else GONE
-        menuKey.text = context.getString(when { choosing -> R.string.keyboard_menu_done; show || shared || autofill -> R.string.keyboard_menu_more; else -> R.string.keyboard_menu_open })
+        statusText.visibility = if (idle && !show && !chips && (!undo || spoken) && !noted && tools.isEmpty() && fresh == null) VISIBLE else GONE
+        menuKey.text = context.getString(when {
+            choosing -> R.string.keyboard_menu_done
+            show || shared || chips -> R.string.keyboard_menu_more
+            else -> R.string.keyboard_menu_open
+        })
         menuKey.contentDescription = context.getString(if (choosing) R.string.keyboard_menu_done else R.string.keyboard_menu)
+    }
+    /** The copy chip shows [fresh] (or goes), and goes by itself once the copy is 2 minutes old. */
+    private fun showCopy(fresh: CopiedText?) {
+        if (fresh != copy) {
+            removeCallbacks(copyExpired)
+            copy = fresh
+            if (fresh != null) {
+                val label = JustCopied.label(fresh.text)
+                copyChip.text = label
+                copyChip.contentDescription = context.getString(R.string.keyboard_paste_copied, label)
+                postDelayed(copyExpired, (fresh.copiedAt + JustCopied.FRESH_MS - System.currentTimeMillis()).coerceAtLeast(0) + 1)
+            }
+        }
+        copyRow.visibility = if (fresh != null) VISIBLE else GONE
     }
     /** The menu opened: the hint line shows its page's title and goes back a page when tapped. */
     fun menuOpened() { statusText.isClickable = true }
@@ -426,7 +536,8 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
     fun prepare(phase: SpeechPhase, hint: String) { this.hint = hint; idle = phase == SpeechPhase.Idle }
     fun setLevel(value: Float) = scope.push(value)
 
-    /** Idle: suggestions and the Jaro mark. Dictating: the mark is ✓ and the well grows leftwards out of it. */
+    /** Idle: suggestions and the Jaro mark. Dictating: the mark is ✓ and the well grows out of it, leftwards (or
+     * rightwards with the Jaro key on the left). */
     private fun showIdle(idle: Boolean) {
         reveal?.cancel(); reveal = null
         idleRow.visibility = if (idle) VISIBLE else GONE
@@ -442,9 +553,15 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
             addUpdateListener {
                 val f = it.animatedValue as Float
                 val w = well.width
-                if (w > 0) well.clipBounds = Rect((w * (1 - f)).roundToInt(), 0, w, well.height)
+                if (w > 0) well.clipBounds = if (jaroKeyLeft) Rect(0, 0, (w * f).roundToInt(), well.height)
+                    else Rect((w * (1 - f)).roundToInt(), 0, w, well.height)
                 cancelKey.alpha = f
             }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (reveal === animation) { well.clipBounds = null; cancelKey.alpha = 1f; reveal = null }
+                }
+            })
             start()
         }
     }
@@ -453,6 +570,13 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
         removeCallbacks(hold)
         held = false; tracking = false
         jaroKey.isPressed = false
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(copyExpired)
+        cancelGestures()
+        reveal?.cancel(); reveal = null; well.clipBounds = null
+        super.onDetachedFromWindow()
     }
 
     /** A slot's word: [StripText.SIZE] when it fits, smaller (down to [StripText.MIN]) before the
@@ -465,10 +589,10 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
                 val available = MeasureSpec.getSize(widthMeasureSpec) - compoundPaddingLeft - compoundPaddingRight
                 measure.set(paint)
                 val fitted = fitTextSize(available.toFloat(), StripText.SIZE, StripText.MIN) { sp ->
-                    measure.textSize = spToPx(sp, resources.displayMetrics)
+                    measure.textSize = dpToPx(sp, resources.displayMetrics)
                     ceil(measure.measureText(text, 0, text.length))
                 }
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, fitted)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, fitted)
             }
             super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         }
@@ -480,7 +604,7 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
         addView(View(context).apply { isDuplicateParentStateEnabled = true; background = pressable(android.graphics.Color.TRANSPARENT) },
             LayoutParams(pill, pill, Gravity.CENTER))
         addView(icon(res), LayoutParams(dp(19), dp(19), Gravity.CENTER))
-        setOnClickListener { action() }
+        setOnClickListener { host.flushRollover(); action() }
     }
     private fun icon(res: Int) = ImageView(context).apply { setImageResource(res); imageTintList = ColorStateList.valueOf(ink) }
     private fun shape(fill: Int, radius: Float) = GradientDrawable().apply { setColor(fill); cornerRadius = radius }
@@ -490,7 +614,12 @@ internal class StripView(context: Context, private val ime: JaroKeyboard, privat
     }
 }
 
-/** [size] in sp as pixels through the conversion [TextView.setTextSize] uses: Android 14+ makes it
- * non-linear above a 1.0 font scale, so a cached pixel-per-sp never matches a size set in sp. */
-private fun spToPx(size: Float, metrics: DisplayMetrics): Float =
-    TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, size, metrics)
+/** [size] in dp as pixels. The strip's words are in dp, not sp: as Gboard's suggestions (Gboard 15.1, emulator),
+ * they keep their size whatever the system font size, so a larger font never crowds the strip. */
+private fun dpToPx(size: Float, metrics: DisplayMetrics): Float =
+    TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, size, metrics)
+
+/** How Undo dictation looks beside the hint line: while a dictation's note shares the line ([shared]) the chip is its
+ * ↶ alone and the note may take two lines; otherwise the chip says "Undo dictation" and the line is one. */
+internal data class UndoLook(val label: Boolean, val noteLines: Int)
+internal fun undoLook(shared: Boolean) = if (shared) UndoLook(label = false, noteLines = 2) else UndoLook(label = true, noteLines = 1)

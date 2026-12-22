@@ -1,10 +1,8 @@
 package ai.jard.jaro
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.app.StatusBarManager
-import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
@@ -19,6 +17,7 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,11 +38,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import ai.jard.jaro.keyboard.jaroClip
 import ai.jard.jaro.keyboard.speechNote
+import ai.jard.jaro.speech.DictationPlace
 import ai.jard.jaro.speech.LocalSpeech
 import ai.jard.jaro.speech.MicCapture
+import ai.jard.jaro.speech.OfflineScreen
 import ai.jard.jaro.speech.SpeechPhase
 import ai.jard.jaro.speech.SpeechPreferences
+import ai.jard.jaro.speech.keepAwake
 
 /** Labs › Dictate from Quick Settings: a Quick Settings tile that opens [QuickDictationActivity], a small sheet over the
  * app in front that dictates as the keyboard does and copies the text to paste, for apps where Jaro can't be the
@@ -90,11 +93,11 @@ class QuickDictationTile : TileService() {
 
     override fun onClick() {
         super.onClick()
-        open()
+        if (isLocked) unlockAndRun(::open) else open()
     }
 
-    // The PendingIntent overload was added in API 34. Earlier versions require an Intent.
-    @SuppressLint("StartActivityAndCollapseDeprecated")
+    // Android 12 and 13 have only the Intent overload.
+    @android.annotation.SuppressLint("StartActivityAndCollapseDeprecated")
     private fun open() {
         val intent = Intent(this, QuickDictationActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
@@ -106,8 +109,8 @@ class QuickDictationTile : TileService() {
 
 /** The sheet: it starts listening as it opens, with the keyboard's dictation (the same language, style, model, notes
  * and 1-minute stop), and copies the text. ✕, Back or a tap outside it discard the dictation: nothing is copied. It
- * makes no network request: it neither resumes the model download nor checks for updates. */
-class QuickDictationActivity : ComponentActivity() {
+ * makes no network request: it neither resumes the model download ([OfflineScreen]) nor checks for updates. */
+class QuickDictationActivity : ComponentActivity(), OfflineScreen {
     private val speech by lazy { SpeechPreferences(this) }
     private val setupPrefs by lazy { getSharedPreferences("setup", MODE_PRIVATE) }
     private lateinit var capture: MicCapture
@@ -118,7 +121,7 @@ class QuickDictationActivity : ComponentActivity() {
     private var micNeedsSettings by mutableStateOf(false)
     /** Android's microphone question is up: it is not the person leaving the sheet. */
     private var asking = false
-    private val closeAfterCopy = Runnable { if (copied && phase == SpeechPhase.Idle) close() }
+    private val autoClose = Runnable { close() }
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         asking = false
         if (granted) begin() else {
@@ -134,18 +137,15 @@ class QuickDictationActivity : ComponentActivity() {
         enableEdgeToEdge()
         window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
         window.setDimAmount(0.32f)
-        capture = MicCapture(LocalSpeech(applicationContext),
-            update = { next, reason -> phase = next; note = speechNote(reason)
-                if (next == SpeechPhase.Opening || next == SpeechPhase.Listening)
-                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) },
-            meter = {}, insert = { result, _ -> copy(result.text) })
+        capture = MicCapture(applicationContext, LocalSpeech(applicationContext), DictationPlace.QuickSettings,
+            update = { next, reason -> phase = next; note = speechNote(reason); window.keepAwake(next) },
+            meter = {}, insert = { text, _, _, _ -> copy(text) })
         setContent {
-            JaroTheme {
-                QuickSheet(phase, note, copied, micNeedsSettings, dismiss = ::close, primary = ::primary,
-                    settings = { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) })
-            }
+            QuickSheet(phase, note, copied, micNeedsSettings, dismiss = { close(sound = true) }, primary = ::primary,
+                settings = { startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))) })
         }
+        // Back discards like Cancel, with Labs › Dictation sounds' cancel sound.
+        onBackPressedDispatcher.addCallback(this) { close(sound = true) }
         if (savedInstanceState == null) begin()
     }
 
@@ -156,11 +156,14 @@ class QuickDictationActivity : ComponentActivity() {
     }
 
     private fun begin() {
-        window.decorView.removeCallbacks(closeAfterCopy)
+        window.decorView.removeCallbacks(autoClose)
         note = null; copied = false; micNeedsSettings = false
         val granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         when {
-            granted -> capture.start(speech.options(null))
+            granted -> {
+                if (setupPrefs.getBoolean("asked", false)) setupPrefs.edit().remove("asked").apply()
+                capture.start(speech.options(null))
+            }
             // Setup's own record of having asked: refused for good, Android won't ask again.
             setupPrefs.getBoolean("asked", false) && !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO) -> {
                 micNeedsSettings = true
@@ -182,26 +185,23 @@ class QuickDictationActivity : ComponentActivity() {
     }
 
     private fun copy(text: String) {
-        if (isFinishing || !hasWindowFocus()) return
-        val clipboard = getSystemService(ClipboardManager::class.java)
-        val written = clipboard != null && runCatching {
-            clipboard.setPrimaryClip(ClipData.newPlainText(getString(R.string.app_name), text))
-        }.isSuccess
-        if (!written) {
-            window.decorView.post { if (!isFinishing) note = getString(R.string.quick_copy_failed) }
-            return
-        }
+        getSystemService(ClipboardManager::class.java)?.setPrimaryClip(jaroClip(getString(R.string.app_name), text))
         copied = true
+        window.decorView.removeCallbacks(autoClose)
         // MicCapture publishes a note (the 1-minute stop, low memory) right after this text: decide once it has.
         window.decorView.post {
-            if (!isFinishing && copied) QuickDictation.closeAfterCopyMs(note != null, Build.VERSION.SDK_INT)?.let {
-                window.decorView.postDelayed(closeAfterCopy, it)
+            if (phase == SpeechPhase.Idle && copied) {
+                QuickDictation.closeAfterCopyMs(note != null, Build.VERSION.SDK_INT)?.let {
+                    window.decorView.postDelayed(autoClose, it)
+                }
             }
         }
     }
 
-    private fun close() {
-        if (::capture.isInitialized) capture.cancel()
+    /** [sound]: the person's Cancel or a tap outside, which plays Labs › Dictation sounds' cancel sound. */
+    private fun close(sound: Boolean = false) {
+        window.decorView.removeCallbacks(autoClose)
+        if (::capture.isInitialized) capture.cancel(sound)
         finish()
     }
 
@@ -210,28 +210,22 @@ class QuickDictationActivity : ComponentActivity() {
         super.onStop()
         if (!isChangingConfigurations && !isFinishing && !asking) close()
     }
-    @Suppress("DEPRECATION")
-    override fun onTrimMemory(level: Int) {
-        super.onTrimMemory(level)
-        if (level >= TRIM_MEMORY_RUNNING_LOW && level != TRIM_MEMORY_UI_HIDDEN) ai.jard.jaro.speech.SpeechModel.releaseSoon()
-    }
     override fun onDestroy() {
-        window.decorView.removeCallbacks(closeAfterCopy)
+        window.decorView.removeCallbacks(autoClose)
         if (::capture.isInitialized) capture.close()
         super.onDestroy()
     }
 }
 
 @androidx.compose.runtime.Composable
-internal fun QuickSheet(phase: SpeechPhase, note: String?, copied: Boolean, micNeedsSettings: Boolean,
-                        dismiss: () -> Unit, primary: () -> Unit, settings: () -> Unit, description: String? = null) {
+private fun QuickSheet(phase: SpeechPhase, note: String?, copied: Boolean, micNeedsSettings: Boolean,
+                       dismiss: () -> Unit, primary: () -> Unit, settings: () -> Unit) {
     val none = remember { MutableInteractionSource() }
     // A tap outside the sheet closes it, as Back does.
     Box(Modifier.fillMaxSize().clickable(none, null, onClick = dismiss).safeDrawingPadding().padding(12.dp),
         contentAlignment = Alignment.BottomCenter) {
         Card(Modifier.widthIn(max = 520.dp).clickable(remember { MutableInteractionSource() }, null) {}) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (description != null) Label(description, muted = true, size = 15, lines = 3)
                 val line = when {
                     note != null -> note
                     copied -> stringResource(R.string.quick_copied)

@@ -3,6 +3,7 @@ import { Power } from "lucide-react"
 import type { DesktopBridge, DesktopLoginAction, DesktopLoginItem } from "@/desktop"
 import { useInterfaceLanguage } from "@/interface-language"
 import { SettingGroup, SettingRow, type SettingControlLabels } from "./settings-rows"
+import { InterfaceLanguageRow } from "./desktop-application-settings"
 import { Button } from "./ui/button"
 
 type LoginRequest = (action: DesktopLoginAction) => Promise<DesktopLoginItem>
@@ -34,7 +35,8 @@ async function requestPortableLogin(action: DesktopLoginAction): Promise<Desktop
 export function PortableApplicationSettings() {
   const { t } = useInterfaceLanguage()
   return <SettingGroup id="desktop-application-title" title={t("Application")}>
-    <LoginSwitch request={requestPortableLogin} description={t("Start Jaro in the background when you sign in.")} portable />
+    {portableLogin && <LoginSwitch request={requestPortableLogin} description={t("Start Jaro in the background when you sign in.")} portable />}
+    {document.documentElement.hasAttribute("data-jaro-desktop-client") && <InterfaceLanguageRow />}
   </SettingGroup>
 }
 

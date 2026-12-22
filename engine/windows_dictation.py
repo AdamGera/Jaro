@@ -288,6 +288,8 @@ class WindowsDictation(PortableDictation):
         try:
             chord = windows_shortcut_parts(self.shortcut)[1]
             raw = ("--raw", *windows_shortcut_parts(self.raw_shortcut)[1]) if self.raw_shortcut else ()
+            if raw and self.raw_mode != "same":
+                raw += (self.raw_mode,)
             helper = await self.spawn("listen", self.mode, channel, *chord, *raw)
             if (await asyncio.wait_for(helper.stdout.readline(), 4)).strip() != b"ready":
                 raise CaptureError("Windows did not start Jaro’s keyboard shortcut.")
@@ -408,8 +410,15 @@ class WindowsDictation(PortableDictation):
             if not capture.reply.done():
                 capture.reply.set_result("")
 
-    async def change_mode(self, mode):
-        if mode != self.mode:
+    async def change_mode(self, mode, *, raw=False):
+        if raw:
+            if mode != self.raw_mode:
+                await self.change_listener(
+                    self.mode, self.shortcut, self.raw_shortcut, lambda: self.history.configure(raw_shortcut_mode=mode),
+                    "Finish the current dictation before changing the shortcut mode.",
+                    "Could not change the raw shortcut mode.", raw_mode=mode,
+                )
+        elif mode != self.mode:
             await self.change_listener(
                 mode, self.shortcut, self.raw_shortcut, lambda: self.history.configure(windows_shortcut_mode=mode),
                 "Finish the current dictation before changing the shortcut mode.",
@@ -450,23 +459,25 @@ class WindowsDictation(PortableDictation):
                 "Could not change the Windows dictation shortcut.",
             )
 
-    async def change_listener(self, mode, shortcut, raw_shortcut, save, busy_message, failure_message):
+    async def change_listener(self, mode, shortcut, raw_shortcut, save, busy_message, failure_message, *, raw_mode=None):
         if self.busy or self.gesture_accepted or self.recording_mouse or (self.action is not None and not self.action.done()):
             raise CaptureError(busy_message)
-        previous = self.mode, self.shortcut, self.raw_shortcut
+        previous = self.mode, self.shortcut, self.raw_shortcut, self.raw_mode
         listening = self.enabled
         self.changing_listener = True
         try:
             if listening:
                 await self.disable()
             self.mode, self.shortcut, self.raw_shortcut = mode, shortcut, raw_shortcut
+            if raw_mode is not None:
+                self.raw_mode = raw_mode
             if listening:
                 await self.enable()
             await run_in_threadpool(save)
         except (CaptureError, *HISTORY_ERRORS) as failure:
             if self.enabled:
                 await self.disable()
-            self.mode, self.shortcut, self.raw_shortcut = previous
+            self.mode, self.shortcut, self.raw_shortcut, self.raw_mode = previous
             if listening:
                 try:
                     await self.enable()

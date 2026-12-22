@@ -967,7 +967,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(catalog["dictation.audioWhileDictating"]["choices"], ["none", "lower"])
                 self.assertTrue(catalog["dictation.shortcutLabel"]["readOnly"])
                 before = history.cli_settings()
-                for key, value in (("dictation.soundVolume", False), ("dictation.languages", ["es", "en"]),
+                for key, value in (("dictation.soundVolume", False), ("dictation.languages", ["es", "es"]),
                                    ("dictation.audioWhileDictating", "pause"), ("dictation.shortcutLabel", "Q")):
                     changes = {"dictation.placement": "bottom", key: value}
                     self.assertEqual((await command("apply", changes=changes)).status_code, 400)
@@ -3298,7 +3298,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
             await release.wait()
             raise PortalResponseError(1, {})
 
-        async def choose_video(_source):
+        async def choose_video(_source, restore_token=None):
             picking_video.set()
             await release.wait()
             raise PortalResponseError(1, {})
@@ -3578,6 +3578,50 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         with patch("linux_capture.pulse_info", new=AsyncMock(side_effect=["speaker.monitor\n", sources])):
             with self.assertRaisesRegex(CaptureError, "Select a microphone"):
                 await default_microphone()
+
+    async def test_linux_dictation_checks_bluetooth_on_the_actual_capture_source(self):
+        sources = json.dumps([{"name": "bluez_input.headset"}, {"name": "usb"},
+                              {"name": "headset", "properties": {"device.bus": "bluetooth"}}])
+        for microphone, bluetooth in [("", True), ("headset", True), ("usb", False)]:
+            capture = LinuxRecording(uuid4(), Path("fixture.wav"), "mic", microphone=microphone)
+            capture.dictation = True
+            replies = [sources] if microphone else ["bluez_input.headset", sources]
+            with (patch("linux_capture.pulse_info", side_effect=replies),
+                  patch("linux_capture.asyncio.create_subprocess_exec", new_callable=AsyncMock) as spawn):
+                await capture.spawn()
+            self.assertEqual(capture.bluetooth_microphone, bluetooth)
+            self.assertIn(microphone or "bluez_input.headset", spawn.await_args.args)
+
+    async def test_direct_airpods_requires_known_connected_headset_and_falls_back_on_refusal(self):
+        from linux_capture import AAP_UUID, airpods_targets, dictation_inputs
+        from portable_capture import CaptureEndedBeforeAudio
+
+        address = "01:02:03:04:05:06"
+        device = dict(Alias="Pods", Address=address, UUIDs=[AAP_UUID.upper()], Connected=True, Paired=True)
+        def targets(**overrides):
+            properties = {k: SimpleNamespace(value=v) for k, v in {**device, **overrides}.items()}
+            return airpods_targets({"/device": {"org.bluez.Device1": properties}})
+
+        for denied in ({"Connected": False}, {"ServicesResolved": False}, {"Paired": False}, {"UUIDs": []},
+                       {"Modalias": "bluetooth:v004Cp2003"}, {"Address": "not a valid address"}):
+            self.assertFalse(targets(**denied))
+        selected, = targets()
+        self.assertNotIn(address, selected)
+        with (TemporaryDirectory() as folder, patch("linux_capture.connected_airpods", return_value=targets()),
+              patch("linux_capture.microphone_inputs", return_value=[]), patch("linux_capture.airpods_helper", return_value=Path(sys.executable))):
+            self.assertEqual(await dictation_inputs(), [{"id": selected, "label": "Pods (AirPods Direct)", "default": False}])
+            recorder = LinuxRecording(uuid4(), Path(folder) / "test.wav", "mic", microphone=selected)
+            recorder.dictation = True
+            # A real child consumes the address but exits before the first PCM block.
+            spawn = asyncio.create_subprocess_exec
+            async def refusal(executable, *args, **kwargs):
+                self.assertFalse(args)
+                return await spawn(executable, "-c", f"import sys; assert sys.stdin.read() == {address!r}", **kwargs)
+            with patch("linux_capture.asyncio.create_subprocess_exec", side_effect=refusal):
+                with self.assertRaises(CaptureEndedBeforeAudio):
+                    await recorder.start()
+            self.assertEqual(recorder.process.returncode, 0)
+            self.assertFalse(recorder.path.exists())
 
     async def test_linux_sdk_capture_stops_when_the_input_disappears(self):
         capture = LinuxRecording(uuid4(), Path("fixture.wav"), "mic", microphone="usb")
@@ -3892,6 +3936,14 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                     await dictation.drain_history()
                     self.assertEqual(recognized.await_args.args[2], ())
                     self.assertEqual(history.language(), "")
+                    hints = {"language": "", "hints": ["fr", "en"]}
+                    self.assertEqual((await browser.post(url, headers=headers, json=hints)).json()["languageHints"], hints["hints"])
+                    self.assertEqual(history.cli_settings()["dictation.languages"], hints["hints"])
+                    await dictation.toggle()
+                    await dictation.toggle()
+                    await dictation.drain_history()
+                    self.assertEqual(recognized.await_args.args[2], ("fr", "en"))
+                    await browser.post(url, headers=headers, json={"language": ""})
                     status = (await browser.post(voice_url, headers=headers, json=boost)).json()
                     self.assertTrue(status["boostMicrophone"])
                     self.assertFalse(status["noiseCleanup"])
@@ -3909,6 +3961,7 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(recognized.await_args.kwargs["cleanup"], cleanup)
                     self.assertTrue(recognized.await_args.kwargs["boost"])
                     dictation.deliver.assert_awaited_with(transcript["text"])
+                    await dictation.drain_history()
                     status = (await browser.post(voice_url, headers=headers, json={**noise, "enabled": False})).json()
                     self.assertFalse(status["noiseCleanup"])
                     self.assertTrue(status["boostMicrophone"])
@@ -4391,6 +4444,30 @@ class PortableWorkspaceTests(unittest.IsolatedAsyncioTestCase):
         with patch("linux_capture.pulse_info", new=AsyncMock(side_effect=["missing\n", sinks])):
             with self.assertRaisesRegex(CaptureError, "Select an audio output"):
                 await default_computer_audio()
+
+    async def test_excluded_dictation_never_reaches_meeting_draft(self):
+        from server import read_meeting_voice_input
+        with TemporaryDirectory() as folder:
+            library = SessionStore(Path(folder) / "db")
+            state = SimpleNamespace(library=library)
+            self.assertFalse(read_meeting_voice_input(state)["excludeDictation"])
+            with library.connection() as db:
+                db.execute("INSERT INTO meeting_voice_input(id,excludeDictation) VALUES(1,1)")
+            self.assertTrue(read_meeting_voice_input(state)["excludeDictation"])
+            capture = PortableRecording(uuid4(), Path(folder) / "draft.wav", "both")
+            capture.exclude_dictation = SimpleNamespace(capture=None)
+            async def blocks(*_):
+                for active in [False, True, False, False]:
+                    capture.exclude_dictation.capture = object() if active else None
+                    yield struct.pack("<hh", 9000, 3000)
+            capture.capture_blocks = blocks
+            with patch("portable_capture.monotonic", side_effect=[10, 11, 11.1, 12]):
+                await capture.collect()
+            paths = source_tracks(capture.path)
+            for path, expected in [(capture.path, (6000,1500,1500,6000)), (paths["mic"], (9000,0,0,9000)),
+                                   (paths["system"], (3000,3000,3000,3000))]:
+                with wave.open(str(path), "rb") as wav:
+                    self.assertEqual(struct.unpack("<4h", wav.readframes(4)), expected)
 
     def test_dual_capture_preserves_sources_and_averages_the_mix(self):
         mixed, mic, system, levels = split_audio(struct.pack("<6h", 32_000, 32_000, 100, -100, -20_000, 0))

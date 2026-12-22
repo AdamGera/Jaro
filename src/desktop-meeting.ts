@@ -21,10 +21,11 @@ export async function copySavedMeetingTranscript(id: string, native?: DesktopBri
   await copyFetchedText(`/api/sessions/${encodeURIComponent(id)}/transcript-clipboard`, "Could not copy the meeting transcript.")
 }
 
-export function meetingTimeFormat(locale: string, weekday?: "short") {
-  const english = locale === "en"
+export function meetingTimeFormat(locale: string, clock: "12" | "24" | undefined, weekday?: "short") {
+  const hourCycle = clock === "12" ? "h12" : clock === "24" ? "h23"
+    : new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedOptions().hourCycle
   return new Intl.DateTimeFormat(locale, {
-    weekday, hour: english ? "numeric" : "2-digit", minute: "2-digit", hourCycle: english ? "h12" : "h23",
+    weekday, hour: hourCycle === "h12" || hourCycle === "h11" ? "numeric" : "2-digit", minute: "2-digit", hourCycle,
   })
 }
 

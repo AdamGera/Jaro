@@ -23,57 +23,70 @@ internal class DeleteGesture(private val start: Float, private val step: Float, 
 
 /** Selects whole words back from the cursor while a delete slide runs. Words are what Option-Delete
  * takes on a Mac: the spaces and punctuation before the cursor go with the word in front of them. */
-internal class DeleteSlide(private val target: KeyboardTextTarget, private val cursor: Int, before: String) {
+internal class DeleteSlide(private val target: KeyboardTextTarget, cursor: Int, before: String) {
+    private val anchor = maxOf(0, cursor, before.length)
     private val lengths = wordLengths(before)
     var words = 0
         private set
 
-    fun select(count: Int) {
+    /** Selects [count] words back from the cursor; true when the number of selected words changed. */
+    fun select(count: Int): Boolean {
         val next = count.coerceIn(0, lengths.size)
-        if (next == words) return
+        if (next == words) return false
         words = next
-        target.setSelection(if (next == 0) cursor else cursor - lengths[next - 1], cursor)
+        val from = if (next == 0) anchor else (anchor - lengths[next - 1]).coerceIn(0, anchor)
+        target.setSelection(from, anchor)
+        return true
     }
 
     companion object {
         /** The UTF-16 length of the last character of [before] as people see it (a grapheme cluster). */
         fun lastCharacter(before: String): Int {
+            if (before.isEmpty()) return 0
             var length = 0
             forEachGrapheme(before) { start, end -> length = end - start }
             return length
         }
         /** Cumulative UTF-16 lengths of the last words of [before], nearest first. */
         fun wordLengths(before: String): IntArray {
-            val boundaries = ArrayList<Int>()
-            forEachGrapheme(before) { start, _ -> boundaries.add(start) }
             val out = ArrayList<Int>()
-            var index = boundaries.size
-            while (index > 0) {
-                while (index > 0 && !isWordCharacter(before, boundaries[index - 1])) index--
-                while (index > 0 && isWordCharacter(before, boundaries[index - 1])) index--
-                out.add(before.length - boundaries[index])
+            var i = before.length
+            while (i > 0) {
+                while (i > 0 && !isWordCharacter(before, i)) i = previous(before, i)
+                while (i > 0 && isWordCharacter(before, i)) i = previous(before, i)
+                out.add(before.length - i)
             }
             return out.toIntArray()
         }
-        /** Letters, digits, emoji and apostrophes belong to a word. */
-        private fun isWordCharacter(text: String, start: Int): Boolean {
-            val c = text.codePointAt(start)
+        private fun previous(text: String, i: Int) = if (i >= 2 && Character.isLowSurrogate(text[i - 1]) && Character.isHighSurrogate(text[i - 2])) i - 2 else i - 1
+        /** Letters, digits, emoji and the apostrophe inside "don't" belong to a word. */
+        private fun isWordCharacter(text: String, end: Int): Boolean {
+            val c = text.codePointBefore(end)
             return Character.isLetterOrDigit(c) || c == '_'.code || c == '\''.code || c == '’'.code ||
                 Character.getType(c) == Character.OTHER_SYMBOL.toInt() || Character.getType(c) == Character.NON_SPACING_MARK.toInt()
         }
     }
 }
 
+/** Labs › Keyboard › Delete words when held, as SwiftKey's held delete: after the usual hold
+ * ([KeyboardMetrics.DELETE_REPEAT_DELAY]) the word before the cursor goes at once, then one more word after the
+ * initial delay ([FIRST_GAP] ms by default), each next gap the acceleration ([SPEEDUP]% by default) shorter than the
+ * one before, never under [SHORTEST_GAP] ms: 500, 400, 320, 256… ms. Both are the lab's sliders (#3032). A word is
+ * what a delete slide takes ([DeleteSlide.wordLengths]). */
 internal object HeldDeleteWords {
-    const val DEFAULT_DELAY = 500
-    const val MIN_DELAY = 200
-    const val MAX_DELAY = 1000
+    const val FIRST_GAP = 500
+    const val DELAY_MIN = 200
+    const val DELAY_MAX = 1000
     const val DELAY_STEP = 50
-    const val DEFAULT_ACCELERATION = 20
-    const val MAX_ACCELERATION = 50
-    const val ACCELERATION_STEP = 5
-    const val MIN_GAP = 90L
+    const val SPEEDUP = 20
+    const val SPEEDUP_MIN = 0
+    const val SPEEDUP_MAX = 50
+    const val SPEEDUP_STEP = 5
+    const val SHORTEST_GAP = 90L
 
-    fun nextGap(gap: Long, acceleration: Int): Long =
-        Math.round(gap * (100 - acceleration) / 100.0).coerceAtLeast(MIN_GAP)
+    fun clampDelay(ms: Int) = ms.coerceIn(DELAY_MIN, DELAY_MAX)
+    fun clampSpeedup(percent: Int) = percent.coerceIn(SPEEDUP_MIN, SPEEDUP_MAX)
+    /** The gap before the word after one that waited [gap] ms, each [speedup]% shorter. */
+    fun next(gap: Long, speedup: Int = SPEEDUP): Long =
+        maxOf(SHORTEST_GAP, Math.round(gap * (1 - clampSpeedup(speedup) / 100.0)))
 }

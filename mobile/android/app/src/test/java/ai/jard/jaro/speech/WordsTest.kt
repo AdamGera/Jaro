@@ -12,7 +12,7 @@ class WordsTest {
     @Test fun exportsAndImportsTermsAndMultilineReplacements() {
         val terms = listOf("Jaro", "São Paulo")
         val replacements = listOf(WordReplacement("note footer", "Name\nOffice"))
-        val bytes = WordsWriter.phone("1.0", terms, replacements).bytes
+        val bytes = WordsWriter.phone("1.0", terms, replacements, emptyList(), false).bytes
         val read = WordsReader.read(bytes) as WordsRead.Read
         assertEquals(terms, read.vocabulary.map { it.term })
         assertEquals(WordsLists(terms, replacements), WordsMerge.phone(WordsLists(emptyList(), emptyList()), read).after)
@@ -47,10 +47,10 @@ class WordsTest {
 
     @Test fun fasterEnglishIsOptInAndNeverUsedForOtherLanguagesOrTranslation() {
         val options = SpeechOptions(Style.Verbatim, DictationLanguage.English, clean = false, translate = false)
-        assertFalse(options.useFasterEnglish)
-        assertTrue(options.copy(fasterEnglish = true).useFasterEnglish)
-        assertFalse(options.copy(fasterEnglish = true, spoken = DictationLanguage.Portuguese).useFasterEnglish)
-        assertFalse(options.copy(fasterEnglish = true, translate = true).useFasterEnglish)
+        assertFalse(engineFor(options) == Engine.English)
+        assertTrue(engineFor(options.copy(fastEnglish = true)) == Engine.English)
+        assertFalse(engineFor(options.copy(fastEnglish = true, spoken = DictationLanguage.Portuguese)) == Engine.English)
+        assertFalse(engineFor(options.copy(fastEnglish = true, translate = true)) == Engine.English)
     }
 
     @Test fun rumble2UsesVerifiedLanguagesAndOnlyShortNonTranslatedDictation() {

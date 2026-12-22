@@ -5,7 +5,7 @@ import { SettingGroup, SettingRow } from "./settings-rows"
 import { useInterfaceLanguage } from "@/interface-language"
 
 export function DesktopApplicationSettings({ native }: { native: DesktopBridge }) {
-  const { t, language, locale, selectLanguage, pending: switchingLanguage, error: languageError } = useInterfaceLanguage()
+  const { t } = useInterfaceLanguage()
   const [dock, setDock] = useState<DesktopDockIcon>()
   const [pending, setPending] = useState(false)
   const [error, setError] = useState("")
@@ -37,7 +37,6 @@ export function DesktopApplicationSettings({ native }: { native: DesktopBridge }
   }
 
   const menuUnavailable = dock?.enabled === false && !dock.menuBarAvailable
-  const choices = Object.entries(language?.choices ?? {}).sort((left, right) => left[1].localeCompare(right[1], locale))
   return <SettingGroup id="desktop-application-title" title={t("Application")}>
     <SettingRow icon={Monitor} title={t("Show Dock icon")} find={t("Keep Jard in the Dock or reopen it from the menu bar")}
       detail={menuUnavailable ? t("Jard stays in the Dock while the menu bar item is unavailable.")
@@ -47,6 +46,15 @@ export function DesktopApplicationSettings({ native }: { native: DesktopBridge }
           disabled={pending || !dock} onChange={event => void change(event.target.checked)} />
       )}
     </SettingRow>
+    <InterfaceLanguageRow />
+    {error && <p className="update-settings-feedback" role="alert">{t(error)}</p>}
+  </SettingGroup>
+}
+
+export function InterfaceLanguageRow() {
+  const { t, language, locale, selectLanguage, pending: switchingLanguage, error } = useInterfaceLanguage()
+  const choices = Object.entries(language?.choices ?? {}).sort((left, right) => left[1].localeCompare(right[1], locale))
+  return <>
     <SettingRow icon={Languages} title={t("Interface language")} find={t("Change the language of Jard’s controls and menus")}>
       {labels => (
         <select {...labels} value={language?.selected ?? "system"} disabled={!language || switchingLanguage}
@@ -56,6 +64,6 @@ export function DesktopApplicationSettings({ native }: { native: DesktopBridge }
         </select>
       )}
     </SettingRow>
-    {(error || languageError) && <p className="update-settings-feedback" role="alert">{t(error || languageError)}</p>}
-  </SettingGroup>
+    {error && <p className="update-settings-feedback" role="alert">{t(error)}</p>}
+  </>
 }

@@ -15,6 +15,7 @@
 #import "jard_login_item.h"
 #import "jard_updater.h"
 #import "jard_annotation.h"
+#import "jard_quick_access.h"
 #import "jard_annotation_access.h"
 #import "jard_annotation_result_panel.h"
 #import "jard_meetings.h"
@@ -71,6 +72,7 @@ static BOOL JardForcedBoolean(CFStringRef key) {
 @property(nonatomic, strong) JardLoginItem *loginItem;
 @property(nonatomic, strong) JardUpdater *updater;
 @property(nonatomic, strong) JardAnnotation *annotation;
+@property(nonatomic, strong) JardQuickAccess *quickAccess;
 @property(nonatomic, strong) JardAnnotationAccess *annotationAccess;
 @property(nonatomic) BOOL annotationManaged;
 @property(nonatomic, strong) JardAnnotationResultPanel *annotationResultPanel;
@@ -81,6 +83,8 @@ static BOOL JardForcedBoolean(CFStringRef key) {
 @property(nonatomic, strong) NSMenuItem *automaticUpdatesMenu;
 @property(nonatomic, strong) NSStatusItem *meetingStatusItem;
 @property(nonatomic, strong) NSDictionary<NSString *, NSMenuItem *> *meetingMenuItems;
+@property(nonatomic) BOOL changingSpeechModel;
+@property(nonatomic) NSUInteger speechMenuRevision;
 @property(nonatomic, copy) NSDictionary *meetingMenuStatus;
 @property(nonatomic, strong) NSTimer *updateTimer;
 @property(nonatomic, strong) NSTimer *capturePermissionTimer;
@@ -117,7 +121,8 @@ static BOOL JardForcedBoolean(CFStringRef key) {
 @property(nonatomic, strong) id dragMonitor;
 @property(nonatomic) CGFloat workspaceToolbarInset;
 @property(nonatomic, strong) NSMapTable<NSMenuItem *, NSString *> *menuLabels;
-@property(nonatomic, copy) NSString *menuLanguage, *selectedInterfaceLanguage;
+@property(nonatomic, copy) NSNumber *interfaceTextScale;
+@property(nonatomic, copy) NSString *menuLanguage, *selectedInterfaceLanguage, *meetingClockStyle;
 - (NSApplicationTerminateReply)requestSystemTermination;
 - (void)terminateAfterCleanup;
 - (void)queueInputDeviceEvent;
@@ -337,7 +342,7 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
     environment[@"JARD_UI_EXECUTABLE"] = self.bridgeURL.path;
     environment[@"JARD_UI_INSTANCE"] = @(NSProcessInfo.processInfo.processIdentifier).stringValue;
-    environment[@"JARD_MEETING_CLOCK"] = [JardInterfaceLanguageStatus()[@"resolved"] isEqual:@"en"] ? @"12" : @"24";
+    environment[@"JARD_MEETING_CLOCK"] = JardInterfaceLanguageStatus()[@"clock"];
     child.environment = environment;
     NSPipe *input = NSPipe.pipe;
     NSPipe *output = NSPipe.pipe;
@@ -1012,6 +1017,7 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
         if (!self.systemDictation.annotationEnabled) { [self reject:request reason:@"Annotate is turned off in Settings."]; return; }
         if (![self canStartAnnotation]) { [self reject:request reason:@"Finish the current recording or update first."]; return; }
         NSDictionary *payload = [message[@"payload"] isKindOfClass:NSDictionary.class] ? message[@"payload"] : @{};
+        if ([payload[@"source"] isEqual:@"full"]) { [self reject:request reason:@"Choose a display first."]; return; }
         [self.annotation takeScreenshot:payload[@"source"] reply:^(id result, NSString *error) {
             if (error) [self reject:request reason:error];
             else [self respond:@{@"id": request, @"ok": @YES, @"result": result}];
@@ -1073,7 +1079,7 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     }
     if (self.showingApp && [origin isEqual:self.origin] && [command isEqual:@"jard.systemDictation"]) {
         NSDictionary *payload = [message[@"payload"] isKindOfClass:NSDictionary.class] ? message[@"payload"] : @{};
-        if ([payload[@"action"] isEqual:@"setAnnotationOverlays"] && self.annotationManaged) {
+        if (([payload[@"action"] isEqual:@"setAnnotationOverlays"] || [payload[@"action"] isEqual:@"setScreenshotShortcuts"]) && self.annotationManaged) {
             [self reject:request reason:annotationManagedMessage];
             return;
         }
@@ -1139,7 +1145,7 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     if (([command isEqual:@"jard.record"] || [command isEqual:@"jard.dictation"]) && [payload isKindOfClass:NSDictionary.class]) {
         NSMutableDictionary *publicOptions = [payload mutableCopy];
         [publicOptions removeObjectsForKeys:@[@"global", @"keep", @"preRoll", @"inputDevice", @"avoidBluetooth",
-            @"outputProfile", @"cleanupOnFailure", @"releaseTail", @"noiseCleanup", @"speechCleanup", @"boostMicrophone", @"meeting", @"meetingLabel", @"meetingCalendar", @"meetingTitle",
+            @"outputProfile", @"cleanupOnFailure", @"releaseTail", @"backupMicrophone", @"screenTerms", @"holdTranslation", @"onlyMyLanguages", @"noiseCleanup", @"speechCleanup", @"boostMicrophone", @"meeting", @"meetingLabel", @"meetingCalendar", @"meetingTitle",
             @"meetingApplication", @"meetingSystemAudio"]];
         if ([command isEqual:@"jard.record"] && ![publicOptions[@"mode"] isEqual:@"system"]) {
             NSDictionary *microphone = [self.systemDictation sdkMicrophoneSettings];
@@ -1159,9 +1165,10 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
 }
 
 - (void)sendToHelper:(NSString *)command payload:(id)payload request:(NSString *)request completion:(JardDictationReply)completion {
+    __weak typeof(self) owner = self;
     void (^reject)(NSString *) = ^(NSString *reason) {
         if (completion) completion(nil, reason);
-        if (request) [self reject:request reason:reason];
+        if (request) [owner reject:request reason:reason];
     };
     if (self.closing) { reject(@"Jard is closing."); return; }
     if ((self.preparing || !self.bridge.running) && self.showingApp && ![command isEqual:@"jard.prepare"] &&
@@ -1172,18 +1179,19 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
             return;
         }
         [self.prepareWaiters addObject:^(id result, NSString *error) {
-            if (self.closing) {
+            JardHost *host = owner;
+            if (!host || host.closing) {
                 reject(@"Jard is closing.");
             } else if (error || ![result isKindOfClass:NSDictionary.class] || ![result[@"ready"] boolValue]) {
                 reject(error ?: @"The local model is unavailable. Reopen Jard and check model setup.");
             } else {
-                [self sendToHelper:command payload:payload request:request completion:completion];
+                [host sendToHelper:command payload:payload request:request completion:completion];
             }
         }];
         if (!self.preparing) {
             self.preparing = YES;
             [self sendToHelper:@"jard.prepare" payload:@{} request:nil completion:^(id result, NSString *error) {
-                [self finishPrepareWithResult:result error:error];
+                [owner finishPrepareWithResult:result error:error];
             }];
         }
         return;
@@ -1196,7 +1204,10 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     NSString *wireID = NSUUID.UUID.UUIDString;
     NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"id": wireID, @"command": command,
                                                         @"payload": payload} options:0 error:&error];
-    if (!json || json.length > 262144 || self.pending.count + self.nativePending.count >= 64) {
+    // A native 512 KiB JPEG expands to 699,052 bytes in Base64. Keep the
+    // existing request limit for all workspace commands.
+    NSUInteger maxBytes = !request && [command isEqual:@"jard.saveScreenshot"] ? 700000 : 262144;
+    if (!json || json.length > maxBytes || self.pending.count + self.nativePending.count >= 64) {
         reject(@"The app is busy or the request is too large.");
         return;
     }
@@ -1308,7 +1319,7 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
         @[@"keepRecording", @"Keep Recording"], @[@"copyNew", @"Copy New"], @[@"copyAll", @"Copy All"],
         @[@"indicator", @"Show Recording Indicator"], @[@"privacy", @"Open Recording Privacy Settings"],
         @[@"recoverMeeting", @"Recover Meeting"], @[@"pasteLast", @"Paste Last Dictation"], @[@"vocabulary", @"Vocabulary"],
-        @[@"copyLatest", @"Copy Last Meeting Transcript"],
+        @[@"speechModel", @"Speech model"], @[@"copyLatest", @"Copy Last Meeting Transcript"],
         @[@"update", @"Check for Updates…"], @[@"quit", @"Quit Jaro"]
     ]) {
         NSMenuItem *item = [menu addItemWithTitle:entry[1] action:@selector(meetingMenuAction:) keyEquivalent:@""];
@@ -1319,6 +1330,10 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     NSMenu *vocabulary = [[NSMenu alloc] initWithTitle:@"Vocabulary"];
     vocabulary.autoenablesItems = NO;
     [items[@"vocabulary"] setSubmenu:vocabulary];
+    NSMenu *models = [[NSMenu alloc] initWithTitle:@"Speech model"];
+    models.autoenablesItems = NO;
+    [models addItemWithTitle:JardLocalized(@"Loading…") action:NULL keyEquivalent:@""].enabled = NO;
+    [items[@"speechModel"] setSubmenu:models];
     self.meetingMenuItems = items;
     self.meetingStatusItem.menu = menu;
     [self rememberMenuLabels:menu];
@@ -1385,8 +1400,46 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
         }];
 }
 
+- (void)selectSpeechModel:(NSMenuItem *)sender {
+    if (!self.changingSpeechModel && sender.representedObject) [self refreshSpeechMenu:sender.representedObject];
+}
+
+- (void)refreshSpeechMenu:(NSString *)selection {
+    NSMenu *menu = self.meetingMenuItems[@"speechModel"].submenu;
+    if (!menu || !self.showingApp || self.closing || self.updating || self.changingSpeechModel) return;
+    NSUInteger revision = ++self.speechMenuRevision;
+    self.changingSpeechModel = selection != nil;
+    for (NSMenuItem *item in menu.itemArray) item.enabled = NO;
+    [self sendToHelper:@"jard.speechMenu" payload:selection ? @{@"model": selection} : @{}
+               request:nil completion:^(id result, NSString *error) {
+        if (self.closing || revision != self.speechMenuRevision) return;
+        self.changingSpeechModel = NO;
+        if (selection && error) [self showUpdateNotice:@"Speech model" detail:error];
+        if (selection && !error && self.showingApp)
+            native_sdk_appkit_emit_window_event(self.host, 1, SDK_BYTES(@"jard-speech-model"), "{}", 2);
+        if (self.meetingMenuItems[@"speechModel"].submenu != menu) return;
+        [menu removeAllItems];
+        if (error || ![result isKindOfClass:NSDictionary.class]) {
+            [menu addItemWithTitle:JardLocalized(@"Unavailable") action:NULL keyEquivalent:@""].enabled = NO;
+            return;
+        }
+        NSDictionary *names = @{@"rumble": @"Rumble2 Flash", @"cohere-nano": @"Cohere Transcribe 2 Nano",
+                                @"cohere": @"Cohere Transcribe 2"};
+        for (NSString *model in result[@"models"]) {
+            if (!names[model]) continue;
+            NSMenuItem *item = [menu addItemWithTitle:names[model] action:@selector(selectSpeechModel:) keyEquivalent:@""];
+            item.target = self;
+            item.representedObject = model;
+            BOOL current = [model isEqual:result[@"current"]];
+            item.enabled = !current && ![result[@"busy"] boolValue];
+            item.state = current ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+    }];
+}
+
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     if (menu != self.meetingStatusItem.menu) return;
+    [self refreshSpeechMenu:nil];
     [self updateUpcomingMeetingItems:menu];
     [self.systemDictation configurePasteLastMenuItem:self.meetingMenuItems[@"pasteLast"]];
     NSMenuItem *vocabulary = self.meetingMenuItems[@"vocabulary"];
@@ -1446,6 +1499,8 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     NSDictionary<NSString *, NSMenuItem *> *items = self.meetingMenuItems;
     items[@"start"].hidden = !self.showingApp || self.meetings.managed || busy || permission || recovery;
     items[@"vocabulary"].hidden = !vocabularyMenu;
+    items[@"speechModel"].hidden = !self.showingApp;
+    items[@"speechModel"].enabled = !self.updating;
     items[@"pasteLast"].hidden = !dictationEnabled;
     [self.systemDictation configurePasteLastMenuItem:items[@"pasteLast"]];
     items[@"quit"].hidden = dockRequested;
@@ -1594,22 +1649,26 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
     NSDictionary *status = JardInterfaceLanguageStatus();
     NSString *resolved = status[@"resolved"], *selected = status[@"selected"];
     BOOL resolvedChanged = ![resolved isEqual:self.menuLanguage];
-    if (!resolvedChanged && [selected isEqual:self.selectedInterfaceLanguage]) {
+    BOOL clockChanged = ![status[@"clock"] isEqual:self.meetingClockStyle];
+    BOOL scaleChanged = ![status[@"textScale"] isEqual:self.interfaceTextScale];
+    if (!resolvedChanged && !clockChanged && !scaleChanged && [selected isEqual:self.selectedInterfaceLanguage]) {
         if (completion) completion();
         return;
     }
     self.selectedInterfaceLanguage = selected;
+    self.meetingClockStyle = status[@"clock"];
+    self.interfaceTextScale = status[@"textScale"];
     if (resolvedChanged) {
         self.menuLanguage = resolved;
         [self translateMenuLabels];
         [self updateMenuTitle:[self.updater status]];
     }
     if (self.showingApp && !self.closing) {
-        if (resolvedChanged) [self updateMeetingMenu:nil];
+        if (resolvedChanged || clockChanged) [self updateMeetingMenu:nil];
         NSData *detail = [NSJSONSerialization dataWithJSONObject:status options:0 error:nil];
         if (detail) native_sdk_appkit_emit_window_event(self.host, 1, SDK_BYTES(@"jard-interface-language"), detail.bytes, detail.length);
-        if (resolvedChanged && self.bridge.running && !self.updating) {
-            [self sendToHelper:@"jard.meetingClock" payload:@{@"hours": [resolved isEqual:@"en"] ? @"12" : @"24"}
+        if (clockChanged && self.bridge.running && !self.updating) {
+            [self sendToHelper:@"jard.meetingClock" payload:@{@"hours": self.meetingClockStyle}
                        request:nil completion:^(id result, NSString *error) { if (completion) completion(); }];
             return;
         }
@@ -1735,6 +1794,57 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
         self.meetings.busy || self.otherRecording || self.sdkCaptureID;
 }
 
+- (void)beginQuickScreenshot:(NSString *)source {
+    if (![self canStartAnnotation] || [self.systemDictation sessionUnavailable]) { NSBeep(); return; }
+    if (![source isEqual:@"menu"]) { [self captureQuickScreenshot:source]; return; }
+    NSMenu *menu = NSMenu.new;
+    NSArray *labels = @[@"Choose Area…", @"Choose Window…", @"Choose Display…"];
+    NSArray *sources = @[@"area", @"window", @"display"];
+    for (NSUInteger i = 0; i < labels.count; i++) {
+        NSMenuItem *item = [menu addItemWithTitle:JardLocalized(labels[i]) action:@selector(chooseScreenshotSource:) keyEquivalent:@""];
+        item.representedObject = sources[i];
+        item.target = self;
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:NSEvent.mouseLocation inView:nil];
+}
+
+- (void)chooseScreenshotSource:(NSMenuItem *)item {
+    // Let menu tracking end before showing the selection panel.
+    NSString *source = item.representedObject;
+    dispatch_async(dispatch_get_main_queue(), ^{ [self captureQuickScreenshot:source]; });
+}
+
+- (void)saveQuickImage:(NSString *)jpeg finished:(void (^)(BOOL))finished {
+    [self sendToHelper:@"jard.saveScreenshot" payload:@{@"jpeg":jpeg} request:nil completion:^(id asset, NSString *failure) {
+        if (failure || self.closing || !asset) {
+            [self.systemDictation showScreenshotResult:failure ?: @"Could not save screenshot."];
+            finished(NO);
+            return;
+        }
+        NSData *detail = [NSJSONSerialization dataWithJSONObject:asset options:0 error:nil];
+        if (detail) native_sdk_appkit_emit_window_event(self.host, 1, SDK_BYTES(@"jard-screenshot"), detail.bytes, detail.length);
+        finished(YES);
+    }];
+}
+
+- (void)captureQuickScreenshot:(NSString *)source {
+    if (![self canStartAnnotation] || [self.systemDictation sessionUnavailable]) return;
+    [self.annotation takeScreenshot:source reply:^(id result, NSString *error) {
+        if (error) { [self.systemDictation showScreenshotResult:error]; return; }
+        if (!result[@"jpeg"]) return; // Picker cancelled.
+        [self saveQuickImage:result[@"jpeg"] finished:^(BOOL success) {
+            if (!success) return;
+            if (!self.quickAccess) self.quickAccess = JardQuickAccess.new;
+            __weak typeof(self) weak = self;
+            [self.quickAccess showJPEG:result[@"jpeg"] open:^{
+                [weak controlWindowAction:@"window-show" pane:@"annotate" reply:^(id value, NSString *failure) {}];
+            } save:^(NSString *encoded, void (^done)(BOOL)) {
+                [weak saveQuickImage:encoded finished:done];
+            }];
+        }];
+    }];
+}
+
 - (BOOL)canStartAnnotation {
     return !self.annotationManaged && self.systemDictation.annotationEnabled && self.showingApp &&
         !self.closing && !self.updating && !self.annotation.busy && !self.annotationAccess.resetting &&
@@ -1818,6 +1928,9 @@ static void lidStateChanged(void *context, io_service_t service, natural_t messa
                 CFRelease(location);
             }
         }
+        self.annotation.includeCamera = ![source isEqual:@"phone"] && parameters[@"camera"] == (__bridge id)kCFBooleanTrue;
+        self.annotation.reducedFrameRate = [parameters[@"fps"] isEqual:@30];
+        self.annotation.useHEVC = [parameters[@"codec"] isEqual:@"hevc"];
         [self.annotation start:languages source:source microphone:microphone
             origin:[source isEqual:@"phone"] ? nil : [self.systemDictation annotationOriginSnapshotAllowingPrevious:[source isEqual:@"window"]]
             quartzPointer:pointer reply:^(id result, NSString *error) {
@@ -2336,6 +2449,7 @@ int main(int argc, const char *argv[]) {
                 JardDictationReply completion) {
             [weakApp sendToHelper:command payload:payload request:nil completion:completion];
         }];
+        app.systemDictation.openCodeAudioAllowed = !JardForcedBoolean(CFSTR("DisableOpenCodeProcessing"));
         app.systemDictation.activityChanged = ^{
             JardHost *owner = weakApp;
             if (owner.menuQuitPending && !owner.systemDictation.hasActivity)
@@ -2369,6 +2483,7 @@ int main(int argc, const char *argv[]) {
         };
         app.bridgeURL = [[bundle.bundleURL URLByAppendingPathComponent:@"Contents/Helpers"] URLByAppendingPathComponent:@"jard-ui"];
         app.annotationManaged = JardForcedBoolean(CFSTR("DisableAnnotate"));
+        app.systemDictation.screenContextAllowed = !app.annotationManaged;
         app.annotationAccess = JardAnnotationAccess.new;
         app.annotationAccess.settingsVisitChanged = ^(BOOL granted) {
             [weakApp capturePermissionVisitChanged:JardScreenRecordingPermission granted:granted];
@@ -2424,6 +2539,9 @@ int main(int argc, const char *argv[]) {
             app.annotationRoutePanel.destinationRequest = destinationRequest;
         }
         if (!app.annotationManaged) {
+            app.systemDictation.screenshotShortcut = ^(NSString *source) {
+                [weakApp beginQuickScreenshot:source];
+            };
             [app.systemDictation setAnnotationInput:^BOOL(CGEventType type, CGEventRef event, JardAnnotationShortcut shortcut, BOOL chordFree) {
                 JardHost *owner = weakApp;
                 BOOL allowStart = chordFree && [owner canStartAnnotation];

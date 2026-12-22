@@ -13,8 +13,9 @@ struct MeetingAudioLevel {
         latest[source] = (end, rms.isFinite ? min(1, rms) : 0)
     }
 
-    func rms(at now: Double) -> Double {
-        latest.values.reduce(0) { level, sample in
+    func rms(at now: Double, systemOnly: Bool = false) -> Double {
+        if systemOnly { return latest[.system].map { now - $0.end <= 0.30 ? $0.rms : 0 } ?? 0 }
+        return latest.values.reduce(0) { level, sample in
             now - sample.end <= 0.30 ? max(level, sample.rms) : level
         }
     }
@@ -34,9 +35,9 @@ func microphonePreRoll(_ packets: [MicrophonePacket], from boundary: Double) -> 
 }
 
 struct AudioWindow {
-    let mixed: [Int16]
-    let microphone: [Int16]
-    let system: [Int16]
+    var mixed: [Int16]
+    var microphone: [Int16]
+    var system: [Int16]
 }
 struct CaptureError: LocalizedError {
     let message: String

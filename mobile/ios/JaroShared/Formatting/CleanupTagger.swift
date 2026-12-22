@@ -167,6 +167,7 @@ nonisolated final class CleanupTagger: @unchecked Sendable {
         language: String? = nil,
         protectedTerms: [String] = [],
         numbers: Bool = false,
+        locale: Locale = .current,
         settings: CleanupTaggerSettings = CleanupTaggerSettings(),
         tagger: CleanupTagger = .shared
     ) async -> String {
@@ -180,13 +181,14 @@ nonisolated final class CleanupTagger: @unchecked Sendable {
         // Before the tagger, so a number in digits is a word it never removes outside a
         // self-correction (`CleanupGuard`).
         let text = numbers
-            ? SpokenNumbers.digits(in: counted, language: language, protectedTerms: protectedTerms)
+            ? SpokenNumbers.digits(in: counted, language: language, protectedTerms: protectedTerms, locale: locale)
             : counted
         guard settings.isEnabled else { return text }
         guard SpeechLanguagePicker.isEnglish(language) else {
             return SpokenCleanupRules.clean(text, language: language)
         }
-        return await tagger.clean(text, within: timeBudget, protectedTerms: protectedTerms)
+        let cleaned = await tagger.clean(text, within: timeBudget, protectedTerms: protectedTerms)
+        return numbers ? SpokenNumbers.pounds(in: cleaned, language: language, protectedTerms: protectedTerms, locale: locale) : cleaned
     }
 
     /// Starts loading the model when a dictation stops recording, while it transcribes, so

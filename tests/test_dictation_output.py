@@ -6,6 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import AsyncMock, patch
+
+from output_transform_policy import TransformPolicy
 
 from dictation_cleanup import clean_speech
 from dictation_output import (correct_vocabulary, inspect_output_script, keeps_rewrite_numbers, merge_vocabulary, numbers_only, parse_profiles, process, profile_for, review_output_script,
@@ -13,6 +16,24 @@ from dictation_output import (correct_vocabulary, inspect_output_script, keeps_r
 
 
 class DictationOutputTests(unittest.IsolatedAsyncioTestCase):
+    async def test_batch_spoken_rules_without_reordering_replacements(self):
+        helper = AsyncMock(side_effect=["bonjour", "salut!"])
+        result = await process("euh bonjour", ("fillers", "format", "replace", "symbols"),
+                               "bonjour => salut", languages=("fr",), speech_rules=helper)
+        self.assertEqual(result.text, "salut!")
+        self.assertEqual([call.args for call in helper.await_args_list], [
+            ("euh bonjour", ("fillers", "format"), "fr"), ("salut", ("symbols",), "fr")])
+
+    async def test_spoken_rules_respect_disabled_policy_and_offline_fallback(self):
+        helper = AsyncMock(side_effect=OSError("offline"))
+        with patch("dictation_output.current_policy", return_value=TransformPolicy.DISABLED):
+            result = await process("um hello", ("fillers",), speech_rules=helper)
+            self.assertEqual(result.text, "um hello")
+            helper.assert_not_awaited()
+        result = await process("um hello", ("fillers",), speech_rules=helper)
+        self.assertEqual(result.text, "hello")
+        helper.assert_awaited_once()
+
     def test_cleanup_preserves_negation_and_grammatical_repeats(self):
         for text in (
             "It's not Tuesday, make that Wednesday.",

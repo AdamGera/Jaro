@@ -1166,6 +1166,14 @@ static void testAreaSelection(void) {
     assert(selections == 4 && choice == JardRegionDisplay);
 
     JardAnnotation *annotation = [[JardAnnotation alloc] initWithSend:nil stateChanged:nil];
+    JardSelectionPanel *tiny = JardAnnotationRegionPanel(screen, YES, ^(JardRegionChoice next, NSRect result) {
+        choice = next;
+        selected = result;
+    });
+    [tiny.contentView mouseDown:mouseEvent(NSEventTypeLeftMouseDown, NSMakePoint(100, 100), tiny)];
+    [tiny.contentView mouseUp:mouseEvent(NSEventTypeLeftMouseUp, NSMakePoint(101, 102), tiny)];
+    assert(choice == JardRegionArea && NSWidth(selected) == 1 && NSHeight(selected) == 2);
+
     annotation.identifier = @"region-shortcut";
     annotation.selectionPanel = makePanel();
     [annotation state:@"selecting" message:@""];
@@ -1437,6 +1445,12 @@ int main(int argc, const char *argv[]) {
         assert(origin ? [manifest[@"origin"] isEqual:origin] : !manifest[@"origin"]);
         assert([manifest[@"events"] count] == 4 && [manifest[@"frames"] count] >= 2);
         assert([manifest[@"keyframes"] count] == [manifest[@"frames"] count]);
+        if (verifyFade) {
+            NSArray<NSNumber *> *frames = manifest[@"frames"];
+            assert(frames.count == planned.count);
+            for (NSUInteger i = 0; i < frames.count; i++)
+                assert(fabs(frames[i].doubleValue - [planned[i] doubleValue]) <= 1.0 / 30 + .001);
+        }
         for (NSNumber *index in manifest[@"keyframes"]) {
             NSString *name = [NSString stringWithFormat:@"frame-%02ld.png", index.longValue];
             NSURL *url = [folder URLByAppendingPathComponent:name];

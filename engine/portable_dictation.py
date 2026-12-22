@@ -154,7 +154,8 @@ async def transform_output(state, text, entries, replacements, profile, *, appli
                          global_corrections=replacements, corrections=profile.corrections if profile else "",
                          aliases=dictation_vocabulary_aliases(entries), languages=languages,
                          cleanup_terms=output_vocabulary(entries, profile) if profile and "cleanup-speech" in profile.steps else (),
-                         speech_cleanup=cleanup_hook)
+                         speech_cleanup=cleanup_hook,
+                         speech_rules=getattr(getattr(state, "rust_speech", None), "process_text", None))
 
 
 class PortableDictation:
@@ -199,11 +200,21 @@ class PortableDictation:
         self.microphone = ""
         self.microphone_fallback = False
         self.language = ""
+        self.language_hints = ()
         self.capture_languages = ()
         self.capture_raw = False
         self.noise_cleanup = False
         self.speech_cleanup = False
         self.boost_microphone = False
+        self.only_my_languages = False
+        self.raw_mode = "same"
+        if hasattr(history, "raw_shortcut_mode"):
+            try:
+                saved = history.raw_shortcut_mode()
+                if saved in ("tap", "hold", "doubleTap", "holdDouble"):
+                    self.raw_mode = saved
+            except HISTORY_ERRORS:
+                logger.warning("Could not restore raw shortcut mode.")
         self.capture_voice_input = {}
         self.capture_output = ([], "", [], {})
         self.vocabulary_entries = []
@@ -240,8 +251,10 @@ class PortableDictation:
             logger.warning("Could not read the dictation microphone preference.", exc_info=True)
         try:
             language = history.language()
-            if language in LANGUAGES:
-                self.language = language
+            hints = tuple(language.split(",")) if isinstance(language, str) and language else ()
+            if hints and len(hints) <= 25 and all(code in LANGUAGES for code in hints):
+                self.language = hints[0] if len(hints) == 1 else ""
+                self.language_hints = hints if len(hints) > 1 else ()
         except HISTORY_ERRORS:
             logger.warning("Could not read the dictation language preference.", exc_info=True)
         try:
@@ -249,6 +262,7 @@ class PortableDictation:
             self.noise_cleanup = voice["noiseCleanup"]
             self.speech_cleanup = voice.get("speechCleanup", False)
             self.boost_microphone = voice["boostMicrophone"]
+            self.only_my_languages = voice.get("onlyMyLanguages", False)
         except HISTORY_ERRORS:
             logger.warning("Could not read the dictation voice input preferences.", exc_info=True)
         try:
@@ -352,7 +366,7 @@ class PortableDictation:
                 "authorizing": self.authorizing, "configurable": self.configurable,
                 "phase": self.phase, "message": self.feedback, "canCancel": self.can_cancel,
                 "pendingJobs": len(self.jobs), "canStart": self.can_start_recording, "queueFull": self.queue_full,
-                "language": self.language,
+                "language": self.language, "languageHints": list(self.language_hints), "rawMode": self.raw_mode,
                 "vocabularyEntries": self.vocabulary_entries, "replacements": self.replacements,
                 "outputProfiles": self.output_profiles,
                 "indicatorPosition": self.indicator_position,
@@ -362,10 +376,10 @@ class PortableDictation:
                 "otherAudio": self.audio_preferences.behavior, "otherAudioPercent": self.audio_preferences.percent,
                 "otherAudioModes": self.audio_control.modes,
                 "noiseCleanup": self.noise_cleanup, "speechCleanup": self.speech_cleanup,
-                "boostMicrophone": self.boost_microphone,
+                "boostMicrophone": self.boost_microphone, "onlyMyLanguages": self.only_my_languages,
                 "cleanupStatus": cleanup.status() if self.noise_cleanup and cleanup is not None else "notInstalled",
                 "speechCleanupStatus": speech_cleanup_status,
-                "text": text, "terminal": self.terminal, "retention": settings["retention"],
+                "text": text, "terminal": self.terminal, "retention": settings["retention"], "audioLimit": settings.get("audioLimit", 0),
                 "historyRevision": settings["revision"], "historyAvailable": history_available}
 
     def _speech_cleanup_manager(self):
@@ -720,12 +734,14 @@ class PortableDictation:
             microphone = self.microphone
             position = self.indicator_position
             meter = self.indicator_helper is not None and position != "off"
-            self.capture_languages = (self.language,) if self.language else ()
+            self.capture_languages = (self.language,) if self.language else self.language_hints
             self.capture_raw = raw
             self.capture_voice_input = {"noise_cleanup": self.noise_cleanup, "boost": self.boost_microphone}
+            if self.only_my_languages and len(self.capture_languages) > 1:
+                self.capture_voice_input["only_my_languages"] = True
             self.capture_output = self.vocabulary_entries, self.replacements, self.profiles, self.app_aliases
             self.capture_speech_cleanup = self.speech_cleanup
-            if self.speech_cleanup and not raw and english_only_language(self.capture_languages):
+            if self.speech_cleanup and not raw and (not self.capture_languages or "en" in self.capture_languages or english_only_language(self.capture_languages)):
                 if (mgr := self._speech_cleanup_manager()) is not None:
                     mgr.warm()
             self.microphone_fallback = False
@@ -853,8 +869,9 @@ class PortableDictation:
             text = text.strip()
             result = {**result, "text": text, "raw": raw_text.strip()}
         elif text and (vocabulary or replacements or profile or job.speech_cleanup):
+            output_languages = ("en",) if result.get("detectedLanguage") == "en" else job.languages
             output = await transform_output(self.state, text, vocabulary, replacements, profile,
-                                            application=job.application, browser_host=job.browser_host, languages=job.languages,
+                                            application=job.application, browser_host=job.browser_host, languages=output_languages,
                                             speech_cleanup=job.speech_cleanup)
             text, warnings = output.text, output.warnings
             if not text:

@@ -1,18 +1,19 @@
 package ai.jard.jaro.speech
 
-import ai.jard.jaro.words.WordsReader
-import ai.jard.jaro.words.WordsText
 import java.text.Normalizer
 import java.util.Locale
+import ai.jard.jaro.words.WordsReader
+import ai.jard.jaro.words.WordsText
 
 /** One of Custom vocabulary's Word replacements: words heard, and what Jaro writes instead. */
 internal data class WordReplacement(val heard: String, val write: String)
 
-/** Local, whole-word replacements shared by keyboard dictation and the app. */
+/** Custom vocabulary › Word replacements: a list the person edits, kept in the `speech` preferences and applied
+ * to dictations before learned fixes, by [DictationFixes.apply]'s whole-word, case-following rules with up to
+ * [maxWords] heard words. Entries follow the Jaro words file's limits, so every one can be exported. */
 internal object WordReplacements {
     const val maxCount = WordsReader.MAX_REPLACEMENTS
     const val maxWords = WordsReader.MAX_WORDS
-    private val joiners = setOf('-', '_', '/', '\\', '@', '#', '&', '+', '=', '~', '*', '.')
 
     enum class Problem { NoLetters, Hidden, TooLong, TooManyWords, Blank, Duplicate, Full }
 
@@ -22,61 +23,132 @@ internal object WordReplacements {
     /** Why [entry] (already [cleaned]) can't join [list], or null. [replacing] is the index it would take the
      * place of, when it is an edit. Empty or blank outputs, which delete words, aren't allowed yet. */
     fun problem(entry: WordReplacement, list: List<WordReplacement>, replacing: Int = -1): Problem? {
-        invalid(entry)?.let { return it }
+        when (WordsReader.replacementProblem(entry.heard, entry.write)) {
+            "hiddenCharacters" -> return Problem.Hidden
+            "noLetters" -> return Problem.NoLetters
+            "tooLong" -> return Problem.TooLong
+            "tooManyWords" -> return Problem.TooManyWords
+        }
+        if (WordsText.blank(entry.write)) return Problem.Blank
         val key = WordsText.key(entry.heard)
         if (list.withIndex().any { (i, it) -> i != replacing && WordsText.key(it.heard) == key }) return Problem.Duplicate
         if (replacing < 0 && list.size >= maxCount) return Problem.Full
         return null
     }
 
-    private fun invalid(entry: WordReplacement): Problem? =
-        when (WordsReader.replacementProblem(entry.heard, entry.write)) {
-            "hiddenCharacters" -> Problem.Hidden
-            "noLetters" -> Problem.NoLetters
-            "tooLong" -> Problem.TooLong
-            "tooManyWords" -> Problem.TooManyWords
-            else -> Problem.Blank.takeIf { WordsText.blank(entry.write) }
-        }
-
-    /** Keeps valid entries in order, including when an older preference needs repair. */
+    /** Keeps only entries that still pass [problem], in order, so a damaged preference never reaches a dictation. */
     fun valid(entries: List<WordReplacement>): List<WordReplacement> {
-        val keys = HashSet<String>()
-        return entries.asSequence().map { cleaned(it.heard, it.write) }
-            .filter { invalid(it) == null && keys.add(WordsText.key(it.heard)) }.take(maxCount).toList()
+        val kept = ArrayList<WordReplacement>()
+        for (entry in entries) {
+            val clean = cleaned(entry.heard, entry.write)
+            if (problem(clean, kept) == null) kept += clean
+        }
+        return kept
     }
 
-    /** Writes each entry's output in place of its heard words, whole words only, following the original's case
+    /** One entry a line, heard and output tab-separated and escaped as [DictationFixes.encode] escapes. */
+    fun encode(entries: List<WordReplacement>) =
+        entries.joinToString("\n") { DictationFixes.escape(it.heard) + "\t" + DictationFixes.escape(it.write) }
+
+    fun decode(text: String): List<WordReplacement> = valid(text.split('\n').mapNotNull { line ->
+        val fields = line.split('\t')
+        if (fields.size != 2) null else WordReplacement(DictationFixes.unescape(fields[0]), DictationFixes.unescape(fields[1]))
+    })
+
+    private val symbolChars = setOf('-', '_', '/', '\\', '@', '#', '&', '+', '=', '~', '*', '.', '$', '%')
+    private class Span(val key: String, val start: Int, val end: Int)
+
+    private fun tokenKey(raw: String) = WordsText.key(Normalizer.normalize(raw, Normalizer.Form.NFC)).replace('’', '\'')
+
+    /** Splits [text] into word/symbol spans so symbol-bearing heard entries ("c++", "e-mail", "next.js", "c#") keep
+     * their symbols instead of collapsing "c++" to "c" and rewriting standalone "C". Trailing sentence periods and
+     * outer quotes/brackets stay outside the span. */
+    private fun spans(text: String): List<Span> {
+        val out = ArrayList<Span>()
+        var i = 0
+        while (i < text.length) {
+            val c = text[i]
+            val starts = c.isLetterOrDigit() || c in symbolChars
+            if (!starts) { i++; continue }
+            val from = i
+            while (i < text.length) {
+                val ch = text[i]
+                val innerQuote = (ch == '\'' || ch == '’') && i > from && i + 1 < text.length && text[i + 1].isLetterOrDigit()
+                if (ch.isLetterOrDigit() || DictationText.isMark(ch) || ch in symbolChars || innerQuote) i++ else break
+            }
+            var s = from
+            var e = i
+            // Trim a trailing sentence period or ellipsis ("c++." -> "c++", "Plan C." -> "C") while keeping internal dots ("next.js").
+            if (e - s >= 2 && text[e - 1] == '.' && text[e - 2] == '.') {
+                while (e > s && text[e - 1] == '.') e--
+            } else if (e > s && text[e - 1] == '.') {
+                e--
+            }
+            if (s < e) {
+                val sub = text.substring(s, e)
+                if (WordsText.hasLetterOrDigit(sub)) out += Span(tokenKey(sub), s, e)
+            }
+        }
+        return out
+    }
+
+    private fun entryKeys(heard: String): List<String> {
+        val cleaned = WordsText.line(heard)
+        if (cleaned.isEmpty()) return emptyList()
+        val list = spans(cleaned)
+        if (list.isEmpty()) return emptyList()
+        return list.map { it.key }
+    }
+
+    private fun matchCase(write: String, like: String): String {
+        val letters = like.filter(Char::isLetter)
+        if (letters.length >= 2 && letters == letters.uppercase(Locale.ROOT) && letters != letters.lowercase(Locale.ROOT))
+            return write.uppercase(Locale.ROOT)
+        if (write.any(Char::isUpperCase)) return write
+        val first = like.firstOrNull(Char::isLetter)
+        return if (first?.isUpperCase() == true) write.replaceFirstChar { it.uppercase(Locale.ROOT) } else write
+    }
+
+    /** Writes each entry's output in place of its heard words, whole tokens only, following the original's case
      * unless the output has capitals of its own. */
     fun apply(entries: List<WordReplacement>, text: String): String {
         if (entries.isEmpty() || text.isEmpty()) return text
         val table = LinkedHashMap<List<String>, String>()
         for (entry in entries) {
-            val keys = DictationText.words(entry.heard).map { DictationText.key(it.text) }
+            val cleaned = WordsText.line(entry.heard)
+            val trailingDot = cleaned.endsWith('.') && !cleaned.endsWith("..")
+            val baseKeys = entryKeys(cleaned)
+            val keys = if (trailingDot && baseKeys.isNotEmpty()) baseKeys.dropLast(1) + (baseKeys.last() + ".") else baseKeys
             if (keys.isEmpty() || keys.size > maxWords || WordsText.blank(entry.write) || table.containsKey(keys)) continue
             table[keys] = entry.write
         }
-        return replace(table, text)
-    }
-
-    private fun replace(table: Map<List<String>, String>, text: String): String {
-        if (table.isEmpty() || text.isEmpty()) return text
+        if (table.isEmpty()) return text
         val longest = table.keys.maxOf { it.size }
-        val words = DictationText.words(text)
+        val tokens = spans(text)
+        if (tokens.isEmpty()) return text
         val out = StringBuilder(text.length)
         var copied = 0
         var index = 0
-        while (index < words.size) {
+        while (index < tokens.size) {
             var matched = 0
-            for (count in minOf(longest, words.size - index) downTo 1) {
-                val window = words.subList(index, index + count)
-                if (!joinedBySpaces(window, text)) continue
-                val keys = window.map { DictationText.key(it.text) }
-                val meant = table[keys] ?: continue
+            for (count in minOf(longest, tokens.size - index) downTo 1) {
+                val window = tokens.subList(index, index + count)
+                val joined = (1 until window.size).all { n ->
+                    val gap = text.substring(window[n - 1].end, window[n].start)
+                    gap.isNotEmpty() && gap.all { it == ' ' || it == '\t' }
+                }
+                if (!joined) continue
                 val start = window.first().start
-                val end = window.last().end
-                if (!bounded(start, end, text)) continue
+                var end = window.last().end
+                if (end < text.length && DictationText.isMark(text[end])) continue
+                val baseKeys = window.map { it.key }
+                val hasDot = end < text.length && text[end] == '.' &&
+                    (end + 1 >= text.length || (!text[end + 1].isLetterOrDigit() && text[end + 1] != '.'))
+                val dottedWrite = if (hasDot) table[baseKeys.dropLast(1) + (baseKeys.last() + ".")] else null
+                val write = dottedWrite ?: table[baseKeys] ?: continue
+                if (dottedWrite != null) end++
                 out.append(text, copied, start)
-                out.append(matchCase(meant, text.substring(start, end)))
+                out.append(matchCase(write, text.substring(start, end)))
                 copied = end
                 matched = count
                 break
@@ -86,62 +158,14 @@ internal object WordReplacements {
         return out.append(text, copied, text.length).toString()
     }
 
-    private fun joinedBySpaces(window: List<DictationWord>, text: String) = window.indices.drop(1).all { index ->
-        val gap = text.substring(window[index - 1].end, window[index].start)
-        gap.isNotEmpty() && gap.all { it == ' ' || it == '\t' }
-    }
-
-    /** Not part of a longer token: no joiner right before, and none right after except a sentence-ending
-     * period. */
-    private fun bounded(start: Int, end: Int, text: String): Boolean {
-        if (start > 0 && (text[start - 1] in joiners || DictationText.isMark(text[start - 1]))) return false
-        if (end >= text.length) return true
-        val next = text[end]
-        // A combining mark after the match makes it part of a longer word ("cafe" in "cafe" + U+0301).
-        if (next !in joiners && !DictationText.isMark(next)) return true
-        if (next != '.') return false
-        if (end + 1 >= text.length) return true
-        val following = text[end + 1]
-        return following.isWhitespace() || following == '.' || following in "\"”’')]"
-    }
-
-    private fun matchCase(meant: String, like: String): String {
-        val letters = like.filter(Char::isLetter)
-        if (letters.length >= 2 && letters == letters.uppercase(Locale.ROOT) && letters != letters.lowercase(Locale.ROOT))
-            return meant.uppercase(Locale.ROOT)
-        if (meant.any(Char::isUpperCase)) return meant
-        val first = like.firstOrNull(Char::isLetter)
-        return if (first?.isUpperCase() == true) meant.replaceFirstChar { it.uppercaseChar() } else meant
-    }
-}
-
-private class DictationWord(val text: String, val start: Int, val end: Int)
-
-private object DictationText {
-    fun words(text: String): List<DictationWord> {
-        val words = ArrayList<DictationWord>()
-        var wordStart = -1
-        var i = 0
-        while (i < text.length) {
-            val c = text[i]
-            val join = c == '\'' || c == '’'
-            // A combining mark belongs to the letter before it ("cafe" + U+0301 is one word, not "cafe" and a mark).
-            val word = c.isLetterOrDigit() || (join && wordStart >= 0 && i + 1 < text.length && text[i + 1].isLetter()) ||
-                (isMark(c) && wordStart >= 0)
-            if (word) { if (wordStart < 0) wordStart = i }
-            else if (wordStart >= 0) { words += DictationWord(text.substring(wordStart, i), wordStart, i); wordStart = -1 }
-            i++
+    /** Learned fixes for heard words a Word replacement already has: the person's own entry wins. */
+    fun without(fixes: List<DictationFix>, entries: List<WordReplacement>): List<DictationFix> {
+        if (entries.isEmpty()) return fixes
+        val heard = entries.mapNotNullTo(HashSet()) { entry ->
+            val keys = entryKeys(entry.heard)
+            val plain = DictationText.words(entry.heard).map { DictationText.key(it.text) }
+            if (keys.isNotEmpty() && keys == plain) plain.joinToString(" ") else null
         }
-        if (wordStart >= 0) words += DictationWord(text.substring(wordStart), wordStart, text.length)
-        return words
-    }
-
-    /** How two words compare: lowercased, with a curly apostrophe made straight. */
-    fun key(word: String) = WordsText.key(Normalizer.normalize(word, Normalizer.Form.NFC)).replace('’', '\'')
-
-    /** A combining mark that continues the word before it, never a word on its own. */
-    fun isMark(c: Char) = when (Character.getType(c)) {
-        Character.NON_SPACING_MARK.toInt(), Character.COMBINING_SPACING_MARK.toInt(), Character.ENCLOSING_MARK.toInt() -> true
-        else -> false
+        return fixes.filter { DictationText.phraseKey(it.heard) !in heard }
     }
 }

@@ -17,7 +17,7 @@ import stat
 import subprocess
 import sys
 import time
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 
@@ -687,10 +687,42 @@ def no_speech(json_output):
     raise SystemExit(4)
 
 
+def library_worker():
+    return WORKSPACE_ROOT / "bin" / ("jaro-library.exe" if os.name == "nt" else "jaro-library")
+
+
+def run_library(root, action, *options):
+    helper = library_worker()
+    if not helper.is_file():
+        raise RuntimeError("Rebuild or update the desktop library helper to use this command.")
+    try:
+        result = subprocess.run([helper, root.absolute(), action, *map(str, options)], capture_output=True,
+                                encoding="utf-8", errors="replace", timeout=180)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Library command timed out.") from exc
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or "The library operation failed.")
+    return json.loads(result.stdout)
+
+
+def run_portable_meeting_import(root, args):
+    # The helper opens the original with CLI permissions. The desktop owner
+    # accepts only the random staging ID, never an arbitrary input path.
+    identifier = str(uuid4())
+    source = str(Path(args.target).expanduser().absolute()) if args.action == "import" else args.target
+    staged = root / (".meeting-import-" + identifier)
+    try:
+        info = run_library(root, args.action, identifier, source)
+        return _portable_commands().dispatch_meeting(root, "import", fileId=identifier,
+                                                     name=info["name"], languages=args.language or [])
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def read_meetings(library, args, live, *, meetings_only=True):
     if args.action == "list":
         rows = saved_meetings(library, args.query, args.limit, since=args.since, until=args.until, live=live,
-                              include_in_progress=args.include_in_progress, meetings_only=meetings_only)
+                              include_in_progress=args.include_in_progress, meetings_only=meetings_only, tag=getattr(args, "tag", None))
         return rows if args.json else "\n".join(
             f"{row['id']}  {(row.get('meetingStartedAt') or row['created'])[:10]}  {row['name']}"
             + (f" ({row['status']})" if row["status"] != "complete" else "") for row in rows)
@@ -698,7 +730,7 @@ def read_meetings(library, args, live, *, meetings_only=True):
         target = getattr(args, "meeting", None) if meetings_only else getattr(args, "session", None)
         report = meeting_search_report(library, args.query, args.limit, identifier=target, since=args.since,
                                        until=args.until, live=live, include_in_progress=args.include_in_progress,
-                                       fuzzy=args.fuzzy, meetings_only=meetings_only)
+                                       fuzzy=args.fuzzy, meetings_only=meetings_only, tag=getattr(args, "tag", None))
         return report["passages"] if args.json else render_meeting_search(report, meetings_only=meetings_only)
     if args.action == "chapters":
         listing = chapter_list(get_meeting(library, args.id, turns=False, live=live, meetings_only=meetings_only))
@@ -785,15 +817,19 @@ def read_history(args):
         raise ValueError("Choose either JSON or text output.")
     legacy = not (
         any(value is not None for value in (args.since, args.until, args.app, args.grep, args.search, args.limit))
-        or args.raw or args.oldest_first or args.text
+        or args.raw or args.compare or args.oldest_first or args.text
     )
     page_size = 15 if legacy else 50
     result = read_history_snapshot(
         library_path(),
         since=args.since, until=args.until, app=args.app, grep=args.grep, search=args.search,
         oldest_first=args.oldest_first, query=args.query, offset=args.offset,
-        limit=page_size if args.limit is None else args.limit, raw=args.raw, legacy=legacy,
+        limit=page_size if args.limit is None else args.limit, raw=args.raw or args.compare, legacy=legacy,
     )
+    if args.compare:
+        from saved_dictations import compare_history
+        worker = WORKSPACE_ROOT / "bin" / ("jaro-desktop.dll" if os.name == "nt" else "jaro-desktop.so")
+        compare_history(result["entries"], args.raw, worker)
     return json.dumps(result, ensure_ascii=False) if args.json or legacy else render_history(result)
 
 
@@ -841,6 +877,16 @@ def read_annotations(library, args):
 
     document = None
     inspect_capture = args.action == "inspect" and (args.json or args.strokes)
+    if args.action in ("frames", "zoom") and not is_package_reference(args.id) and library_worker().is_file():
+        options = ["--output", args.output] if args.output else []
+        if args.action == "frames":
+            options.extend(["--from", args.start, "--to", args.end, "--fps", args.fps])
+        else:
+            options.extend(["--at", args.at] if args.at is not None else ["--mark", args.mark])
+            options.extend(["--span", args.span, "--frames", args.frames])
+            if args.full:
+                options.append("--full")
+        return run_library(library.root, args.action, args.id, *options)
     if is_package_reference(args.id):
         document, detail = read_package(args.id)
     else:
@@ -882,6 +928,8 @@ def _add_recording_read_subparsers(subparsers, *, target_flag, json_parent):
     search.add_argument("--no-fuzzy", action="store_false", dest="fuzzy")
     search.add_argument("--limit", type=int, choices=range(1, 51), metavar="1–50", default=10)
     for action in (listing, search):
+        if target_flag == "--meeting":
+            action.add_argument("--tag", help="Only include meetings with this tag.")
         action.add_argument("--since", help="Include items overlapping this date or time onward.")
         action.add_argument("--until", help="Include items starting before this time. A date includes that entire day.")
         action.add_argument("--no-in-progress", action="store_false", dest="include_in_progress")
@@ -993,6 +1041,17 @@ def build_parser():
     meeting_actions = meetings.add_subparsers(dest="action", required=True)
     for action in ("status", "stop", "copy-last"):
         meeting_actions.add_parser(action, parents=[json_parent])
+    tags = meeting_actions.add_parser("tags", parents=[json_parent], help="List, add or remove meeting tags.")
+    tag_actions = tags.add_subparsers(dest="tag_action", required=True)
+    tag_actions.add_parser("list", parents=[json_parent]).add_argument("--prefix", default="")
+    for action in ("add", "remove"):
+        change = tag_actions.add_parser(action, parents=[json_parent])
+        change.add_argument("id")
+        change.add_argument("name")
+    for action in ("import", "retranscribe"):
+        audio = meeting_actions.add_parser(action, parents=[json_parent], help="Queue a new transcript with the configured meeting provider.")
+        audio.add_argument("target", metavar="FILE" if action == "import" else "ID")
+        audio.add_argument("--language", action="append")
     meeting_record = meeting_actions.add_parser("record", parents=[json_parent])
     meeting_record.add_argument("--title", help="Name the meeting when recording starts.")
     meeting_delete = meeting_actions.add_parser("delete", parents=[json_parent], help="Move a saved meeting and its files to Trash.")
@@ -1092,6 +1151,11 @@ def build_parser():
     history.add_argument("--oldest-first", action="store_true")
     history.add_argument("--limit", type=int, metavar="1–10000")
     history.add_argument("--raw", action="store_true", help="Include the original transcript.")
+    if sys.platform in ("linux", "win32"):
+        history.add_argument("--compare", action="store_true",
+                             help="Show changes from the saved original. JSON offsets are UTF-8 bytes.")
+    else:
+        history.set_defaults(compare=False)
     output = history.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     output.add_argument("--text", action="store_true", help="Read history as text.")
@@ -1127,7 +1191,7 @@ def run_history(args):
         return
     if not args.yes:
         raise ValueError("This deletes every retained dictation. Pass --yes to clear history.")
-    if (args.offset or args.oldest_first or args.raw or args.text or any(
+    if (args.offset or args.oldest_first or args.raw or args.compare or args.text or any(
         value is not None for value in (args.query, args.since, args.until, args.app, args.grep, args.search, args.limit)
     )):
         raise ValueError("Clear history removes all entries and does not accept read filters.")
@@ -1497,6 +1561,19 @@ def main():
                 sys.stdout.write(result)
             else:
                 print(result.rstrip("\n") if isinstance(result, str) else json.dumps(result, ensure_ascii=False))
+            return
+        if args.command == "meetings" and args.action == "tags":
+            options = ["--prefix", args.prefix] if args.tag_action == "list" else [args.id, args.name]
+            result = run_library(root, "tags", args.tag_action, *options)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False))
+            else:
+                for tag in result["tags"]:
+                    print(tag if isinstance(tag, str) else f"{tag['name']}\t{tag['meetings']}")
+            return
+        if args.command == "meetings" and args.action in ("import", "retranscribe"):
+            result = run_portable_meeting_import(root, args)
+            print(json.dumps(result) if args.json else f"Meeting queued: {result['id']}")
             return
         if args.command == "meetings" and args.action == "delete":
             result = trash_meeting(root, args.id)

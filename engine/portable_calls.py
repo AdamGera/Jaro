@@ -26,7 +26,7 @@ class App:
 APPS = (
     App("zoom", "Zoom", ("zoom", "zoom.real", "cpthost")),
     App("teams", "Microsoft Teams", ("ms-teams", "msteams", "teams", "teams-for-linux")),
-    App("slack", "Slack", ("slack",)),
+    App("slack", "Slack", ("slack", "blood-slack"), 20),
     App("discord", "Discord", ("discord", "discordcanary", "discordptb", "discord-canary", "discord-ptb", "com.discordapp.discord"), 20),
     App("webex", "Webex", ("webex", "ciscocollabhost")),
     App("whatsapp", "WhatsApp", ("whatsapp", "whatsapp.root"), 20),

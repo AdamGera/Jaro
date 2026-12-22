@@ -3,7 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 import wave
 
 import numpy as np
@@ -23,6 +23,34 @@ def _write_pcm16_wav(path: Path, samples: np.ndarray, *, rate: int, channels: in
 
 
 class DictationFastPathTests(unittest.IsolatedAsyncioTestCase):
+    async def test_auto_cleanup_requires_consistent_local_english(self):
+        state = SimpleNamespace(sdk_embedded=True)
+        for selected, votes, expected in (
+            ((), ["en", "English"], "en"),
+            ((), ["fr", "en"], None),
+            ((), ["en", None], None),
+            (("fr",), ["en"], None),
+            (("en", "fr"), ["en"], "en"),
+            (("en", "fr"), ["en", "fr"], None),
+            (("es", "fr"), ["en"], None),
+        ):
+            with self.subTest(selected=selected, votes=votes):
+                async def blocks(*args, **kwargs):
+                    for _ in votes:
+                        yield bytes(16000 * 4)
+
+                client = SimpleNamespace(transcribe_pcm=AsyncMock(side_effect=[
+                    {"text": "words", "language": language} for language in votes
+                ]))
+                with (patch.object(server, "audio_blocks", blocks),
+                      patch.object(server, "cohere_selection", return_value=False),
+                      patch.object(server, "dictation_has_signal", return_value=True),
+                      patch.object(server, "rust_speech_client", return_value=client)):
+                    result = await server.transcribe_dictation(
+                        state, "test.wav", selected, vocabulary=(), screen_recording=True)
+                self.assertEqual(result.get("detectedLanguage"), expected)
+                self.assertEqual(result["text"], " ".join(["words"] * len(votes)))
+
     async def test_live_decode_pcm_with_speakers_preserves_word_times_when_timed_output_true(self):
         captured = {}
 

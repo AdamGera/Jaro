@@ -2,6 +2,8 @@
 
 Jaro includes a SwiftUI dictation app, a system keyboard, and extensions for Live Activity and Control Center. The keyboard includes swipe typing, autocorrect, layouts, and emoji. The app includes setup, language and vocabulary controls, and dictation styles. Live words, in-keyboard dictation, and other experiments depend on the OS, language, and device.
 
+Save favorites from the emoji panel. **Settings → Experiments** includes **Hold space to dictate** (replaces cursor movement on hold), **Punctuation on the period key** (adds ? and !), and **Live words from the speech model**. The last option reads partial speech with an already loaded Parakeet model and uses additional battery during dictation.
+
 Speech uses Apple's on-device recognizer or the downloadable FluidAudio Parakeet models. The optional model-based cleanup component requires the corresponding Core ML artifact. For local Debug testing, run `scripts/fetch-cleanup-model.sh /path/to/the-local-cleanup-model.zip` before generating the project. Release archives use rules-based cleanup and exclude the trained artifact pending redistribution terms. Available speech and keyboard language combinations are shown in the app.
 
 Under **Settings → Keyboard → Languages**, choose Nederlands, Svenska, or Slovenčina for local layouts and accent menus. Autocorrect and suggestions use the system dictionary when available.
@@ -32,7 +34,7 @@ With a simulator booted, run the test scheme by passing the simulator ID reporte
 
 An unsigned Release archive built on Xcode 26.5 with the app, keyboard, Live Activity and Control Center extension, compiled shaders, icon catalog, and license and privacy files. The archive excludes the trained cleanup model and the Debug-only keyboard app opener. Device signing and physical-device checks remain.
 
-On the iOS 26.5 iPhone Simulator, 984 tests passed and four tests requiring optional speech or typing fixtures were skipped. The suite used the pinned cleanup model in an isolated Debug build. The words-file review opened on both iPhone and iPad Simulator.
+On the iOS 26.5 iPhone Simulator, 1,034 tests passed and four were skipped. The suite used the pinned cleanup model in an isolated Debug build. An earlier build also opened the words-file review on both iPhone and iPad Simulator.
 
 ## Device and release
 

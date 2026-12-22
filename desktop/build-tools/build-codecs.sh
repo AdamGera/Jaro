@@ -7,7 +7,9 @@ tools=$(cd "$(dirname "$0")" && pwd)
 screen_flags=()
 case "$target" in
     macos)
+        export MACOSX_DEPLOYMENT_TARGET=15.2
         platform_flags=(--cc=clang)
+        screen_flags=(--enable-videotoolbox --enable-encoder=h264_videotoolbox)
         jobs=$(sysctl -n hw.logicalcpu)
         programs=(ffmpeg ffprobe)
         ;;
@@ -48,7 +50,7 @@ fi
   --enable-protocol=file,pipe --enable-demuxer=aac,aiff,caf,flac,matroska,mov,mp3,ogg,wav,pcm_s16le,pcm_f32le \
   --enable-decoder='aac*,alac,flac,mp3*,opus,vorbis,pcm_*,adpcm_*,h264,hevc,mpeg4' \
   --enable-parser=aac,aac_latm,flac,mpegaudio,opus,vorbis \
-  --enable-filter=aresample,aformat,amix,anull,apad,atrim,volume,crop,format,fps,scale,showinfo \
+  --enable-filter=aresample,aformat,amix,anull,apad,atrim,volume,crop,format,fps,scale,showinfo,overlay,drawbox,hue,setpts,asetpts,trim,split,setsar \
   --enable-muxer=ipod,mp4,wav,pcm_f32le,pcm_s16le,rawvideo,image2pipe \
   --enable-encoder=aac,pcm_s16le,pcm_f32le,rawvideo,ppm ${screen_flags[@]+"${screen_flags[@]}"}
 make -j "$jobs" "${programs[@]}"

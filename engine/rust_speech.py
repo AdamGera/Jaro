@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import struct
+import sys
 from secrets import token_hex
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -249,6 +250,22 @@ class RustSpeechClient:
         except httpx.HTTPError:
             return False
 
+    async def process_text(self, text: str, steps: tuple[str, ...], language: str) -> str | None:
+        # Never forward an existing document to a remote transcription server.
+        if httpx.URL(self.base_url).host not in ("127.0.0.1", "::1", "localhost"):
+            return None
+        response = await self.http.post(
+            f"{self.base_url}/v1/processing",
+            headers=self._headers(), json={"text": text, "language": language, "steps": steps},
+            timeout=0.5, follow_redirects=False,
+        )
+        response.raise_for_status()
+        result = response.json()
+        processed = result.get("processed") if isinstance(result, dict) else None
+        if not isinstance(processed, str) or len(processed) > max(len(text), 65_536):
+            raise ValueError("Invalid local processing result.")
+        return processed
+
     async def transcribe_pcm(
         self,
         pcm: bytes,
@@ -258,6 +275,8 @@ class RustSpeechClient:
         languages: tuple[str, ...] = (),
         vocabulary: tuple[str, ...] = (),
         screen_speech: bool = True,
+        screen_terms: tuple[str, ...] = (),
+        only_my_languages: bool = False,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {
             "sampleRate": sample_rate,
@@ -270,11 +289,16 @@ class RustSpeechClient:
                 params["prompt"] = prompt
         if vocabulary:
             params["vocabulary"] = ",".join(vocabulary)
+        headers = self._headers({"Content-Type": "application/octet-stream"})
+        if only_my_languages and len(languages) > 1:
+            params["onlyMyLanguages"] = "true"
+        if screen_terms and httpx.URL(self.base_url).host in ("127.0.0.1", "::1", "localhost"):
+            headers["X-Jaro-Screen-Terms"] = json.dumps(screen_terms, ensure_ascii=True)
         response = await self.http.post(
             f"{self.base_url}/v1/transcribe",
             params=params,
             content=pcm,
-            headers=self._headers({"Content-Type": "application/octet-stream"}),
+            headers=headers,
             timeout=120.0,
         )
         response.raise_for_status()
@@ -484,69 +508,10 @@ class RustSpeakerSession:
                         turns.append({"speaker": channel + 1, "start": round(first, 4), "end": round(last, 4)})
         return turns
 
-    def _speaker(self, start: float, end: float, previous=None):
-        import numpy as np
-
-        first = max(0, round(start / self.frame_duration))
-        last = max(first + 1, round(end / self.frame_duration))
-        scores = np.zeros(8, dtype=np.float32)
-        for block_start, activity in self.blocks:
-            left = max(0, first - block_start)
-            right = min(len(activity), last - block_start)
-            if right > left:
-                frames = activity[left:right]
-                scores += np.where(frames > 0.5, frames, 0).sum(axis=0)
-        if not scores.any():
-            return None
-        best = int(scores.argmax())
-        if previous and scores[previous - 1] >= scores[best] * 0.9:
-            return previous
-        return best + 1
-
     def label(self, text: str, words, offset: int, duration: float, *, include_word_times: bool = False):
-        from speaker_alignment import word_records
+        from speaker_alignment import label_speakers
 
-        if not text:
-            return [], []
-        if offset > self.offset:
-            self.previous_speaker = self.last_speaker
-            self.offset = offset
-
-        start = offset / SAMPLE_RATE
-        records = word_records(text, words, start, duration)
-        previous = self.previous_speaker
-        timed_speakers = []
-        for word in records:
-            speaker = self._speaker(word["start"], word["end"], previous) if word["start"] is not None else None
-            timed_speakers.append(speaker)
-            previous = speaker or previous
-
-        first_timed = next((item for item in timed_speakers if item), None)
-        if first_timed:
-            speaker = self.previous_speaker or first_timed
-        else:
-            # With no word anchors, the audio can still identify the voice in this block.
-            speaker = self._speaker(start, start + duration, self.previous_speaker) or self.previous_speaker or 1
-        pieces = []
-        for word, timed_speaker in zip(records, timed_speakers, strict=True):
-            next_speaker = timed_speaker or speaker
-            word_start, word_end = word["start"], word["end"]
-            if not pieces or next_speaker != speaker:
-                pieces.append({
-                    "speaker": next_speaker,
-                    "start": word_start if word_start is not None else round(start, 3),
-                    "end": None,
-                    "text": "",
-                })
-            pieces[-1]["text"] += word["text"] + word["separator"]
-            if word_end is not None:
-                pieces[-1]["end"] = word_end
-            word["speaker"] = next_speaker
-            speaker = next_speaker
-        self.last_speaker = speaker
-        for piece in pieces:
-            piece["text"] = piece["text"].strip()
-        return pieces, records if include_word_times else []
+        return label_speakers(self, text, words, offset, duration, SAMPLE_RATE, include_word_times)
 
     def close(self) -> None:
         if self._closed:
@@ -724,6 +689,29 @@ async def download_gguf(
             partial.replace(model)
             return model
         partial.unlink()
+    proxy = os.environ.get("JARO_WINDOWS_MODEL_PROXY", "").strip()
+    if sys.platform == "win32" and proxy and url.startswith("https://"):
+        tools = str(WORKSPACE_ROOT / "desktop/build-tools")
+        if tools not in sys.path:
+            sys.path.insert(0, tools)
+        from model_setup import windows_transfer
+        item = {"url": url, "size": size}
+        code, status = await windows_transfer(item, partial, lambda _: None, None, proxy)
+        if status == b"416":
+            partial.unlink(missing_ok=True)
+            code, _ = await windows_transfer(item, partial, lambda _: None, None, proxy)
+        if code:
+            raise RuntimeError(f"Could not download {filename}.")
+    else:
+        await _curl_gguf(url, partial, filename)
+    if not await asyncio.to_thread(verified, partial):
+        partial.unlink(missing_ok=True)
+        raise ValueError("The downloaded Rust speech model failed verification.")
+    partial.replace(model)
+    return model
+
+
+async def _curl_gguf(url: str, partial: Path, filename: str) -> None:
     curl = "/usr/bin/curl" if Path("/usr/bin/curl").is_file() else shutil.which("curl")
     if not curl:
         raise RuntimeError("Curl is required to download the Rust speech weights.")
@@ -741,11 +729,13 @@ async def download_gguf(
             with suppress(ProcessLookupError):
                 download.kill()
             await download.wait()
-    if not await asyncio.to_thread(verified, partial):
-        partial.unlink(missing_ok=True)
-        raise ValueError("The downloaded Rust speech model failed verification.")
-    partial.replace(model)
-    return model
+
+
+def speech_idle_seconds(default: int | None = None) -> int | None:
+    value = os.getenv("JARO_SPEECH_IDLE_SECONDS", "").strip()
+    if value.isascii() and value.isdecimal() and len(value) <= 5 and 60 <= int(value) <= 86400:
+        return int(value)
+    return default
 
 
 async def start_bundled_speech(
@@ -755,7 +745,7 @@ async def start_bundled_speech(
     if not binary.is_file():
         return None
     model = await download_rumble_gguf(library / "speech-models")
-    return await start_speech_process(binary, model)
+    return await start_speech_process(binary, model, idle_unload_seconds=speech_idle_seconds())
 
 
 async def start_speech_process(binary: Path, model: Path, *, idle_unload_seconds: int | None = None):

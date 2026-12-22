@@ -48,6 +48,8 @@ type Take = {
 }
 const idle: Take = { phase: "idle" }
 type DesktopAnnotationShortcut = {
+  screenshots?: boolean
+  screenshotMessage?: string
   shortcut: string
   defaultShortcut: string
   enabled: boolean
@@ -161,6 +163,19 @@ function AnnotationShortcutSetting({ busy }: { busy: boolean }) {
     }
   }
 
+  async function bindScreenshots(enabled: boolean) {
+    setFeedback("")
+    setPending(true)
+    try {
+      const response = await request("/screenshots", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled }) })
+      const change = await response.json()
+      setOptions(current => current && { ...current, screenshots: change.screenshots, screenshotMessage: "" })
+    } catch (error) {
+      setFeedback(error instanceof Error ? error.message : "Could not change screenshot shortcuts.")
+    } finally { setPending(false) }
+  }
+
   return <SettingGroup id="desktop-annotation-shortcut" title={t("Screen recording")}>
     <SettingRow icon={Keyboard} title={t("Enable Annotate shortcut")} label={false}
       detail={t("Tap to record the display under the pointer with microphone narration. Tap again to save.")}>
@@ -171,6 +186,12 @@ function AnnotationShortcutSetting({ busy }: { busy: boolean }) {
         {t(options?.enabled ? "Disable shortcut" : "Enable shortcut")}
       </Button>
     </SettingRow>
+    {options?.screenshots !== undefined && <SettingRow icon={Keyboard} title={t("System-wide screenshot shortcuts")}
+      detail={t("Ctrl+Shift+1 opens the screenshot menu. Ctrl+Shift+2 opens the area or desktop picker.")}>
+      {labels => <input {...labels} type="checkbox" role="switch" checked={options.screenshots}
+        disabled={pending || busy} onChange={event => void bindScreenshots(event.target.checked)} />}
+    </SettingRow>}
+    {options?.screenshotMessage && <p role="status">{t(options.screenshotMessage)}</p>}
     {options && <PortableShortcut title="Annotate shortcut" editLabel="Edit Annotate shortcut" shortcut={options.shortcut}
       defaultShortcut={options.defaultShortcut} disabled={pending || busy} save={(shortcut, reportError) => configure({ shortcut }, reportError)} />}
     {(feedback || options?.message) && <p className="update-settings-feedback" role="status">{t(feedback || options?.message || "")}</p>}

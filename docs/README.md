@@ -2,9 +2,11 @@
 
 ## Use Jaro
 
+- [Capture, meeting and dictation changes from the Hex update](hex-sync.md)
 - [Install and use the Mac app](../README.md)
 - [Install and use the Linux app](../desktop/portable/linux/README.md)
 - [System Dictation setup, shortcuts, and settings](system-dictation.md)
+- [Optional Gemini Transcribe 1 for meetings and dictation](gemini-transcription.md)
 - [TypeScript SDK and local transcription service](../sdk/typescript/README.md)
 
 ### CLI tab completion

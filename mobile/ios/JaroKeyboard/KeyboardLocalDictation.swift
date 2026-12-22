@@ -200,6 +200,9 @@ final class KeyboardLocalDictation {
     /// Fired when the visible dictation stage changes (e.g. starting -> recording on first audio),
     /// so the keyboard refreshes on the same frame without waiting for the next poll tick.
     var onPhaseChange: (() -> Void)?
+    /// The page found WebKit's microphone or audio gone (Lockdown Mode,`KeyboardCaptureAvailability`):
+    /// the keyboard says why a dictation can't start, with Open Jaro, and hands it to Jaro after.
+    var onCaptureUnavailable: (() -> Void)?
     /// The words so far while recording (`KeyboardLiveDictation`), for the keyboard to show.
     var liveText: LiveDictationText?
     /// One capture web view shared across presentations in this extension process: making a new
@@ -416,6 +419,8 @@ final class KeyboardLocalDictation {
         capture.onEvent = { [weak capture] event in
             guard let capture else { return }
             switch event {
+            case .capability(let capability):
+                KeyboardCaptureAvailability().record(capability)
             case .loaded:
                 let ms = Int((Date().timeIntervalSince1970 - capture.createdAt) * 1000)
                 KeyboardProbeLog.shared.write("capture page loaded in \(ms) ms \(KeyboardProbeLog.memory())")
@@ -434,6 +439,8 @@ final class KeyboardLocalDictation {
 
     private func handleIdle(_ event: KeyboardWebCapture.Event, capture: KeyboardWebCapture) {
         switch event {
+        case .capability(let capability):
+            recordCapability(capability)
         case .loaded:
             let ms = Int((Date().timeIntervalSince1970 - capture.createdAt) * 1000)
             KeyboardProbeLog.shared.write("capture page loaded in \(ms) ms \(KeyboardProbeLog.memory())")
@@ -765,6 +772,18 @@ final class KeyboardLocalDictation {
             fail(UserFacingError.Context.microphone.fallback, detail: "WebKit capture process ended")
         case .loaded:
             break
+        case .capability(let capability):
+            recordCapability(capability)
+        }
+    }
+
+    private func recordCapability(_ capability: KeyboardWebCaptureCapability) {
+        let known = KeyboardCaptureAvailability()
+        let wasUnavailable = known.isUnavailable
+        known.record(capability)
+        if capability.isUnavailable != wasUnavailable {
+            KeyboardProbeLog.shared.write("web capture capability: mic=\(capability.hasGetUserMedia) audio=\(capability.hasAudioContext)")
+            onCaptureUnavailable?()
         }
     }
 

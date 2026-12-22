@@ -511,6 +511,7 @@ class WindowsDictationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(CaptureError, "different shortcuts"):
                 await controller.change_shortcut("Mouse 4", raw=True)
             await controller.change_shortcut("Shift+Mouse 2", raw=True)
+            await controller.change_mode("doubleTap", raw=True)
 
             restored = WindowsDictation(state, None, history)
             helper = Mock()
@@ -520,7 +521,8 @@ class WindowsDictationTests(unittest.IsolatedAsyncioTestCase):
             await restored.enable()
             await restored.events
             self.assertEqual((restored.shortcut, restored.raw_shortcut), ("Mouse 4", "Shift+Mouse 2"))
-            self.assertEqual(restored.spawn.await_args.args[3:], ("5", "0", "--raw", "2", "4"))
+            self.assertEqual(restored.spawn.await_args.args[3:], ("5", "0", "--raw", "2", "4", "doubleTap"))
+            self.assertEqual(restored.snapshot()["rawMode"], "doubleTap")
 
     async def test_mouse_recorder_keeps_the_live_listener_and_cancels_only_its_own_request(self):
         controller = self.dictation

@@ -248,6 +248,9 @@ def exercise_shared_meeting(binary):
             send({"start": str(root / "first.wav"), "preRoll": False})
             wait_for("started")
             request = str(uuid4())
+            for action, muted in (("mute", True), ("unmute", False)):
+                send({"meeting": meeting, "command": action})
+                assert wait_for("meetingControl", meeting)["muted"] is muted
             send({"meeting": meeting, "command": f"copy {request}"})
             assert wait_for("meetingCopy", meeting)["request"] == request
             send({"meeting": meeting, "command": 'input "fixture-selected"'})

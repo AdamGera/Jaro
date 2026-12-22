@@ -59,7 +59,7 @@ def kde_desktop():
 
 def start_windows_update(staging):
     command = [sys.executable, "-B", "-X", "utf8", ROOT / "engine/portable_update.py", staging, str(os.getppid())]
-    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    flags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
     streams = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         subprocess.Popen(command, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB, **streams)
@@ -121,6 +121,8 @@ def run_owned_workspace(instance, host, *, installed, background):
         environment["JARO_LINUX_PULSE_CAPTURE"] = str(host.with_name("jaro-pulse-capture"))
         environment["JARO_SAVE_VIDEO_DIALOG"] = str(host.with_name("jaro-save-video"))
         environment["JARO_LINUX_PEN"] = str(host.with_name("jaro-pen"))
+        environment["JARO_AIRPODS"] = str(host.with_name("jaro-airpods"))
+        environment["JARO_COMPOSITOR_KEYS"] = str(host.with_name("jaro-compositor-keys"))
         environment["JARO_WAYLAND_FOCUS"] = str(host.with_name("jaro-focused-window"))
         environment["JARO_WAYLAND_CLIPBOARD"] = str(host.with_name("jaro-wayland-clipboard"))
         environment["JARO_DICTATION_INDICATOR"] = str(host.with_name("jaro-indicator"))

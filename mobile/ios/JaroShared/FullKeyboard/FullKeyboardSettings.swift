@@ -69,6 +69,17 @@ struct FullKeyboardSettings {
     /// Simulator scenes pass `--experiment-comma-period-keys` for Settings › Experiments ›
     /// Comma and period keys.
     static let commaPeriodKeysLaunchArgument = "--experiment-comma-period-keys"
+    /// Simulator scenes pass `--experiment-no-comma-key` for Settings › Labs › No comma key.
+    static let noCommaKeyLaunchArgument = "--experiment-no-comma-key"
+    /// Simulator scenes pass `--experiment-period-punctuation` for Settings › Labs ›
+    /// Punctuation on the period key.
+    static let periodPunctuationLaunchArgument = "--experiment-period-punctuation"
+    /// Simulator scenes pass `--experiment-emoji-favourites` for Settings › Labs ›
+    /// Emoji favourites.
+    static let emojiFavouritesLaunchArgument = "--experiment-emoji-favourites"
+    /// Simulator scenes pass `--experiment-hold-space-dictates` for Settings › Labs ›
+    /// Hold space to dictate.
+    static let holdSpaceDictatesLaunchArgument = "--experiment-hold-space-dictates"
     /// Simulator scenes pass `--experiment-quick-accents` for Settings › Experiments ›
     /// Quick accents.
     static let quickAccentsLaunchArgument = "--experiment-quick-accents"
@@ -101,6 +112,10 @@ struct FullKeyboardSettings {
         static let joinKeyboardWhenUnfolded = "experiments.joinKeyboardWhenUnfolded"
         static let dvorakPunctuation = "experiments.dvorakPunctuation"
         static let commaPeriodKeys = "experiments.commaPeriodKeys"
+        static let noCommaKey = "experiments.noCommaKey"
+        static let periodPunctuation = "experiments.periodPunctuation"
+        static let emojiFavourites = "experiments.emojiFavourites"
+        static let holdSpaceDictates = "experiments.holdSpaceDictates"
         static let quickAccents = "experiments.quickAccents"
         static let emojiShortcodes = "experiments.emojiShortcodes"
     }
@@ -366,6 +381,44 @@ struct FullKeyboardSettings {
         get { defaults?.bool(forKey: Key.commaPeriodKeys) ?? false }
         nonmutating set { defaults?.set(newValue, forKey: Key.commaPeriodKeys) }
     }
+    /// Settings › Labs › No comma key (off by default): the comma goes and the period stays,
+    /// wherever Jaro draws a comma of its own — the comma and period beside the space bar
+    /// (`commaPeriodKeys`) and the 123 and #+= pages' punctuation row — with its width given
+    /// back to the space bar or the row beside it. A docked iPad's Apple rows keep their own
+    /// keys as Apple draws them. Stored as `experiments.noCommaKey`.
+    var noCommaKey: Bool {
+        get { defaults?.bool(forKey: Key.noCommaKey) ?? false }
+        nonmutating set { defaults?.set(newValue, forKey: Key.noCommaKey) }
+    }
+
+    /// Settings › Labs › Punctuation on the period key (off by default): a held period on the
+    /// letters page offers `?` and `!` beside its own and `…`, as SwiftKey's does, where
+    /// Android's period already holds both. Off, it offers `.` and `…` as before. Stored as
+    /// `experiments.periodPunctuation`.
+    var periodPunctuation: Bool {
+        get { defaults?.bool(forKey: Key.periodPunctuation) ?? false }
+        nonmutating set { defaults?.set(newValue, forKey: Key.periodPunctuation) }
+    }
+
+    /// Settings › Labs › Emoji favourites (off by default): a long press on an emoji in the panel
+    /// offers to pin it, pinned emoji sit in a Favourites section above Frequently used in the
+    /// order they were pinned, and the same long press takes one out again. Off, the panel is
+    /// exactly as before. Stored as `experiments.emojiFavourites`.
+    var emojiFavourites: Bool {
+        get { defaults?.bool(forKey: Key.emojiFavourites) ?? false }
+        nonmutating set { defaults?.set(newValue, forKey: Key.emojiFavourites) }
+    }
+
+    /// Settings › Labs › Hold space to dictate (off by default): a still hold on the space bar
+    /// starts a dictation where Apple's moves the cursor, and letting go types no space. A slide
+    /// before the hold still switches language, and a tap still types one. On an iPhone the
+    /// space bar has no language list to fall back to, so this is the other thing a hold can do.
+    /// Stored as `experiments.holdSpaceDictates`.
+    var holdSpaceDictates: Bool {
+        get { defaults?.bool(forKey: Key.holdSpaceDictates) ?? false }
+        nonmutating set { defaults?.set(newValue, forKey: Key.holdSpaceDictates) }
+    }
+
 
     /// Settings › Experiments › Quick accents: a held letter's callout opens on its language's
     /// preferred accent (Spanish "o" → "ó"), or the first variant after the key's own where the
@@ -437,6 +490,18 @@ struct FullKeyboardSettings {
         }
         if arguments.contains(Self.commaPeriodKeysLaunchArgument) {
             commaPeriodKeys = true
+        }
+        if arguments.contains(Self.noCommaKeyLaunchArgument) {
+            noCommaKey = true
+        }
+        if arguments.contains(Self.periodPunctuationLaunchArgument) {
+            periodPunctuation = true
+        }
+        if arguments.contains(Self.emojiFavouritesLaunchArgument) {
+            emojiFavourites = true
+        }
+        if arguments.contains(Self.holdSpaceDictatesLaunchArgument) {
+            holdSpaceDictates = true
         }
         if arguments.contains(Self.quickAccentsLaunchArgument) {
             quickAccents = true

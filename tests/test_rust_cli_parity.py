@@ -223,6 +223,137 @@ class RustCliParityTests(unittest.TestCase):
                 self.assertEqual(json.loads(rs.stdout), json.loads(py.stdout), args)
                 self.assertFalse(missing_lib.exists(), f"CLI created missing library for {args}")
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS desktop control")
+    def test_rust_meeting_import_and_retranscribe_through_desktop(self):
+        import asyncio
+        from types import SimpleNamespace
+        from desktop.mac_bridge import MacBridge
+
+        async def exercise(root):
+            mid, sid, _ = seed_library(root)
+            token = root / ".native-token"
+            token.write_text("a" * 64)
+            token.chmod(0o600)
+            bridge = MacBridge(root, SimpleNamespace(headers={}))
+            bridge.root = root
+            bridge.http.headers["X-Jard-Token"] = token.read_text()
+            accepted = []
+            stage = root / "stage"
+
+            async def api(method, route, **kwargs):
+                if route == "native/staging":
+                    stage.touch(mode=0o600, exist_ok=False)
+                    return {"path": str(stage), "id": str(uuid4())}
+                self.assertTrue(route.endswith("/submit"))
+                self.assertEqual(kwargs["params"]["import_meeting"], "true")
+                self.assertEqual(kwargs["params"]["language"], ["en"])
+                accepted.append(stage.read_bytes())
+                stage.unlink()
+                return {"id": route.split("/")[2]}
+
+            bridge.api = api
+            await bridge.start_control()
+            try:
+                audio = root / "voice.wav"
+                audio.write_bytes(b"new audio")
+                for command, value, success in [
+                    ("import", str(audio), True), ("retranscribe", str(mid), True),
+                    ("retranscribe", str(sid), False),
+                ]:
+                    result = await asyncio.to_thread(
+                        subprocess.run, [str(self.rust_bin), "--json", "meetings", command, value, "--language", "en"],
+                        env=self._env(root, root, root / "logs"), capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode == 0, success, result.stderr + result.stdout)
+                    if success:
+                        self.assertNotEqual(json.loads(result.stdout)["id"], str(mid))
+                self.assertEqual(accepted, [b"new audio", b"RIFF" + bytes(40)])
+                self.assertTrue(audio.is_file())
+                self.assertTrue((root / "audio" / str(mid) / "source.wav").is_file())
+                self.assertFalse(list(root.glob(".meeting-import-*")))
+            finally:
+                await bridge.close_control()
+
+        with TemporaryDirectory() as tmp:
+            asyncio.run(exercise(Path(tmp) / "lib"))
+
+    def test_rust_zoom_reads_exact_points_and_crops_edge_strokes(self):
+        import shutil
+        generator = os.environ.get("JARO_TEST_VIDEO_GENERATOR") or shutil.which("ffmpeg")
+        if not generator:
+            self.skipTest("FFmpeg is needed to generate a test video.")
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "lib"
+            _, _, aid = seed_library(root)
+            movie = root / "audio" / str(aid) / "source.mp4"
+            subprocess.run([generator, "-v", "error", "-y", "-f", "lavfi", "-i",
+                            "testsrc2=size=128x96:rate=10:duration=6", "-c:v", "libx264", str(movie)],
+                           check=True, capture_output=True, timeout=20)
+            env = self._env(base, root, base / "logs")
+            def zoom(*args, parent=base, action="zoom"):
+                return subprocess.run([str(self.rust_bin), "--json", "annotate", action, str(aid),
+                                       "--output", str(parent), *args], env=env, capture_output=True,
+                                      text=True, timeout=15)
+
+            for codecs in [None, REPO_ROOT / "desktop/.build/ffmpeg-7.1.1"]:
+                if codecs:
+                    if not (codecs / "ffmpeg").is_file():
+                        continue
+                    env["PATH"] = str(codecs) + os.pathsep + env["PATH"]
+                def get(*args):
+                    proc = zoom(*args)
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    data = json.loads(proc.stdout)
+                    self.assertTrue(Path(data["path"]).read_bytes().startswith(b"\x89PNG"))
+                    return data
+
+                def stills(start, end, fps=4):
+                    result = zoom("--from", start, "--to", end, "--fps", str(fps), action="frames")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    return [Path(path).read_bytes() for path in json.loads(result.stdout)["frames"]]
+
+                images = stills("1.4", "2.4")
+                self.assertEqual(len(set(images)), 4)
+                self.assertTrue(all(image.startswith(b"\x89PNG") for image in images))
+                self.assertEqual(stills("1.49", "1.49"), images[:1])
+                self.assertNotEqual(stills("1.5", "1.5"), images[:1])
+                self.assertNotEqual(zoom("--from", "0", "--to", "2", "--fps", "240", action="frames").returncode, 0)
+                self.assertNotEqual(zoom("--from", "0", "--to", "1", action="frames", parent=root).returncode, 0)
+                self.assertEqual(get("--at", "1.4", "--frames", "1")["frames"], [1.4])
+                self.assertEqual(get("--at", "alignment button", "--frames", "1")["frames"], [0.2])
+                self.assertEqual(get("--at", "1.49", "--frames", "1")["frames"], [1.4])
+                near_end = get("--at", "6", "--frames", "1")
+                self.assertGreaterEqual(near_end["frames"][0], 5.8)
+                crop = get("--mark", "1", "--frames", "4")
+                full = get("--mark", "1", "--frames", "4", "--full")
+                self.assertEqual(crop["frames"], full["frames"])
+                self.assertIn(1.0, crop["frames"])
+                self.assertNotEqual(Path(crop["path"]).read_bytes(), Path(full["path"]).read_bytes())
+            self.assertNotEqual(zoom("--at", "1.4", parent=root).returncode, 0)
+
+    def test_rust_meeting_tags_filter_list_and_search(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            mid, sid, _ = seed_library(base / "lib")
+            env = self._env(base, base / "lib", base / "logs")
+
+            def meetings(*args):
+                proc = subprocess.run([str(self.rust_bin), "--json", "meetings", *args],
+                                      env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return json.loads(proc.stdout)
+
+            self.assertEqual(meetings("tags", "list")["tags"], [])
+            self.assertEqual(meetings("tags", "add", str(mid)[:9], "Review")["tags"], ["Review"])
+            self.assertEqual(meetings("tags", "list", "--prefix", "rev")["tags"],
+                             [{"name": "Review", "meetings": 1}])
+            self.assertEqual([row["id"] for row in meetings("list", "--tag=review")], [str(mid)])
+            self.assertEqual(meetings("list", "--tag", "Other"), [])
+            self.assertEqual(meetings("show", str(mid))["tags"], ["Review"])
+            self.assertTrue(meetings("search", "Kubernetes", "--tag", "REVIEW"))
+            self.assertFalse(meetings("search", "Kubernetes", "--tag", "Other"))
+            self.assertEqual(meetings("tags", "remove", str(mid), "Review")["tags"], [])
+
     def test_meetings_sessions_annotations_and_exports_match_python(self):
         with TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -352,6 +483,12 @@ class RustCliParityTests(unittest.TestCase):
                     self.assertEqual(rs.stdout, py.stdout, f"text mismatch for {args}")
                 else:
                     self.assertEqual(json.loads(rs.stdout), json.loads(py.stdout), f"json mismatch for {args}")
+
+            compare = subprocess.run([str(self.rust_bin), "history", "--json", "--compare"],
+                                     env=env, text=True, capture_output=True, check=True)
+            changes = {row["application"]: row["changes"] for row in json.loads(compare.stdout)["entries"]}
+            self.assertEqual(changes["Terminal"][0], {"byteOffset": 0, "removed": "testing", "inserted": "Testing"})
+            self.assertIsNone(changes["Notes"])
 
             # Logs parity
             py, rs = self.run_both(["logs", "-n", "2"], env)

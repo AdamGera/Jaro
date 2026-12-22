@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState, type ReactNode } from "react"
 import { AppWindow, Check, ChevronDown, Copy, Crop, FolderOpen, Scan, ScreenShare, Search, Smartphone, Square, Trash2, X, type LucideIcon } from "lucide-react"
 import { AlertDialog, DropdownMenu } from "radix-ui"
-import { canRevealPortableFile, type DesktopAnnotation, type DesktopAnnotationAction, type DesktopAnnotationSource, type DesktopBridge } from "@/desktop"
+import { canRevealPortableFile, type DesktopAnnotation, type DesktopAnnotationAction, type DesktopAnnotationSource, type DesktopBridge, type WindowNavigation } from "@/desktop"
 import { copySavedAnnotation, revealSavedAnnotation } from "@/desktop-annotation"
 import { meetingTimeFormat } from "@/desktop-meeting"
 import { useInterfaceLanguage } from "@/interface-language"
 import { useSessionList, type SessionSummary } from "@/session-list"
 import { clock } from "@/speaker-activity"
 import type { SystemDictationControls } from "@/system-dictation"
+import { SessionImages } from "./session-images"
 import { Button } from "./ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs"
 
@@ -46,6 +47,7 @@ export function AnnotateWorkspace({
   onOpen,
   onTrash,
   settingsContent,
+  screenshotRequest, onScreenshotHandled,
   tab: controlledTab,
   onTabChange,
 }: {
@@ -59,10 +61,12 @@ export function AnnotateWorkspace({
   onOpen: (id: string) => void
   onTrash: (row: SessionSummary, trigger: HTMLButtonElement) => void
   settingsContent?: ReactNode
+  screenshotRequest?: WindowNavigation
+  onScreenshotHandled?: () => void
   tab?: "annotations" | "settings"
   onTabChange?: (tab: "annotations" | "settings") => void
 }) {
-  const { t, locale } = useInterfaceLanguage()
+  const { t, locale, language } = useInterfaceLanguage()
   const [internalTab, setInternalTab] = useState<"annotations" | "settings">("annotations")
   const activeTab = settingsContent ? (controlledTab ?? internalTab) : "annotations"
   const setTab = (next: string) => {
@@ -73,6 +77,9 @@ export function AnnotateWorkspace({
 
   const [annotation, setAnnotation] = useState<DesktopAnnotation>()
   const [pending, setPending] = useState(false)
+  const [camera, setCamera] = useState(false)
+  const [reduced, setReduced] = useState(false)
+  const [hevc, setHevc] = useState(false)
   const [captureError, setCaptureError] = useState("")
   const [discarding, setDiscarding] = useState(false)
   const revision = useRef(0)
@@ -120,7 +127,7 @@ export function AnnotateWorkspace({
   const [actionError, setActionError] = useState("")
 
   const dateFormat = new Intl.DateTimeFormat(locale, { dateStyle: "medium" })
-  const timeFormat = meetingTimeFormat(locale)
+  const timeFormat = meetingTimeFormat(locale, language?.clock)
   const now = new Date()
   const today = midnight(now)
   const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime()
@@ -179,7 +186,7 @@ export function AnnotateWorkspace({
       </Button>
       {annotation.phase === "recording" && <Button size="sm" variant="ghost" disabled={pending}
         onClick={() => setDiscarding(true)}>{t("Discard…")}</Button>}
-    </> : canCapture ? <DropdownMenu.Root>
+    </> : canCapture ? <DropdownMenu.Root onOpenChange={open => { if (!open) setCamera(false) }}>
       <DropdownMenu.Trigger asChild>
         <Button size="sm" variant="default" disabled={startDisabled}>
           <Scan aria-hidden="true" />
@@ -191,11 +198,27 @@ export function AnnotateWorkspace({
         <DropdownMenu.Content align="end" className="session-image-menu" sideOffset={6}>
           {captureSources.map(({ source, icon: Icon, title }) => (
             <DropdownMenu.Item key={source} disabled={startDisabled}
-              onSelect={() => void act({ action: "start", source, languages: options?.languages ?? [] })}>
+              onSelect={() => void act({ action: "start", source, languages: options?.languages ?? [],
+                ...(source === "phone" ? {} : { camera, fps: reduced ? 30 : 60, codec: hevc ? "hevc" : "h264" }) })}>
               <Icon aria-hidden="true" />
               {t(title)}
             </DropdownMenu.Item>
           ))}
+          <DropdownMenu.Separator />
+          <DropdownMenu.Label className="capture-options-label">{t("Screen recording")}</DropdownMenu.Label>
+          {([
+            ["Record camera for this take", camera, setCamera],
+            ["Reduce to 30 fps", reduced, setReduced],
+            ["Use HEVC instead of H.264", hevc, setHevc],
+          ] as const).map(([label, checked, change]) =>
+            <DropdownMenu.CheckboxItem key={label} checked={checked} onCheckedChange={change}
+              onSelect={event => event.preventDefault()}>
+              <span className="capture-option-mark"><DropdownMenu.ItemIndicator><Check /></DropdownMenu.ItemIndicator></span>
+              {t(label)}
+            </DropdownMenu.CheckboxItem>)}
+          {camera && <DropdownMenu.Label className="capture-options-label" role="status">
+            {t("Sharing the original also shares camera footage. Choose an overlay in Edit video.")}
+          </DropdownMenu.Label>}
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root> : null
@@ -224,6 +247,9 @@ export function AnnotateWorkspace({
               {t("Show Recording in Finder")}
             </Button>
           </div>}
+          {!query.trim() && enabled && !annotation?.managed && (native || portable) &&
+            <SessionImages quick={{ rows: sorted, open: onOpen, busy: startDisabled || !!annotation?.busy,
+              request: screenshotRequest, handled: onScreenshotHandled }} />}
           <label className="meeting-workspace-search">
             <Search aria-hidden="true" />
             <input type="search" aria-label={t("Search annotations")} placeholder={t("Search annotations…")} value={query}

@@ -41,7 +41,8 @@ NSRect JardAnnotationControlsRect(NSRect available, NSRect area) {
 
 @interface JardRegionView : NSView
 @property(nonatomic, copy) void (^complete)(JardRegionChoice, NSRect);
-@property(nonatomic) NSPoint anchor;
+@property(nonatomic) NSPoint anchor, pointer, lastDrag;
+@property(nonatomic) BOOL moving, hasPointer;
 @property(nonatomic) NSRect selection;
 @property(nonatomic) BOOL moved, dragging, screenshot;
 @property(nonatomic, strong) NSTextField *instruction;
@@ -71,10 +72,11 @@ NSRect JardAnnotationControlsRect(NSRect available, NSRect area) {
         [self finish:JardRegionDisplay area:self.window.frame];
         return;
     }
-    if (NSWidth(self.selection) < JardMinimumRegion || NSHeight(self.selection) < JardMinimumRegion) {
+    CGFloat minimum = self.screenshot ? 1 : JardMinimumRegion;
+    if (NSWidth(self.selection) < minimum || NSHeight(self.selection) < minimum) {
         self.dragging = NO;
         self.selection = NSZeroRect;
-        self.instruction.stringValue = JardLocalized(@"Drag an area at least 36 × 36 points");
+        self.instruction.stringValue = JardLocalized(self.screenshot ? @"Drag an area to capture" : @"Drag an area at least 36 × 36 points");
         self.needsDisplay = YES;
         return;
     }
@@ -84,6 +86,9 @@ NSRect JardAnnotationControlsRect(NSRect available, NSRect area) {
 
 - (void)mouseDown:(NSEvent *)event {
     self.anchor = [self convertPoint:event.locationInWindow fromView:nil];
+    self.lastDrag = self.pointer = self.anchor;
+    self.moving = NO;
+    self.hasPointer = YES;
     self.dragging = YES;
     self.moved = NO;
     self.selection = NSZeroRect;
@@ -92,12 +97,44 @@ NSRect JardAnnotationControlsRect(NSRect available, NSRect area) {
     self.needsDisplay = YES;
 }
 
+- (void)mouseMoved:(NSEvent *)event {
+    if (!self.screenshot) return;
+    self.pointer = [self convertPoint:event.locationInWindow fromView:nil];
+    self.hasPointer = YES;
+    self.needsDisplay = YES;
+}
+
+- (void)moveSelectionByX:(CGFloat)x y:(CGFloat)y {
+    NSRect r = self.selection;
+    x = MAX(-NSMinX(r), MIN(x, NSWidth(self.bounds) - NSMaxX(r)));
+    y = MAX(-NSMinY(r), MIN(y, NSHeight(self.bounds) - NSMaxY(r)));
+    self.selection = NSOffsetRect(r, x, y);
+    self.anchor = NSMakePoint(self.anchor.x + x, self.anchor.y + y);
+    self.pointer = NSMakePoint(self.pointer.x + x, self.pointer.y + y);
+    self.needsDisplay = YES;
+}
+
 - (void)mouseDragged:(NSEvent *)event {
     if (!self.dragging) return;
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
-    CGFloat distance = hypot(point.x - self.anchor.x, point.y - self.anchor.y);
-    self.moved = self.moved || distance >= JardClickTolerance;
-    if (self.moved) self.selection = JardAnnotationDragRect(self.anchor, point, self.bounds);
+    CGFloat dx = point.x - self.lastDrag.x, dy = point.y - self.lastDrag.y;
+    self.lastDrag = point;
+    if (self.screenshot && self.moving && !NSIsEmptyRect(self.selection)) {
+        [self moveSelectionByX:dx y:dy];
+        return;
+    }
+    NSPoint tip = NSMakePoint(self.pointer.x + dx, self.pointer.y + dy);
+    if (self.screenshot && (event.modifierFlags & NSEventModifierFlagShift)) {
+        CGFloat side = MIN(MAX(fabs(tip.x - self.anchor.x), fabs(tip.y - self.anchor.y)),
+                           MIN(tip.x < self.anchor.x ? self.anchor.x : NSWidth(self.bounds) - self.anchor.x,
+                               tip.y < self.anchor.y ? self.anchor.y : NSHeight(self.bounds) - self.anchor.y));
+        tip = NSMakePoint(self.anchor.x + copysign(side, tip.x - self.anchor.x),
+                          self.anchor.y + copysign(side, tip.y - self.anchor.y));
+    }
+    self.pointer = tip;
+    CGFloat distance = hypot(tip.x - self.anchor.x, tip.y - self.anchor.y);
+    self.moved = self.moved || distance >= (self.screenshot ? .5 : JardClickTolerance);
+    if (self.moved) self.selection = JardAnnotationDragRect(self.anchor, tip, self.bounds);
     self.needsDisplay = YES;
 }
 
@@ -111,7 +148,21 @@ NSRect JardAnnotationControlsRect(NSRect available, NSRect area) {
     [self finish:JardRegionCancelled area:NSZeroRect];
 }
 
+- (void)keyUp:(NSEvent *)event {
+    if (self.screenshot && event.keyCode == kVK_Space) self.moving = NO;
+    else [super keyUp:event];
+}
+
 - (void)keyDown:(NSEvent *)event {
+    if (self.screenshot && self.dragging) {
+        switch (event.keyCode) {
+            case kVK_Space: self.moving = YES; return;
+            case kVK_LeftArrow: [self moveSelectionByX:-1 y:0]; return;
+            case kVK_RightArrow: [self moveSelectionByX:1 y:0]; return;
+            case kVK_DownArrow: [self moveSelectionByX:0 y:-1]; return;
+            case kVK_UpArrow: [self moveSelectionByX:0 y:1]; return;
+        }
+    }
     if (event.keyCode == kVK_Escape) [self cancelOperation:nil];
     else if (event.keyCode == kVK_Return || event.keyCode == kVK_ANSI_KeypadEnter) {
         if (!event.ARepeat) [self confirmSelection];
@@ -136,9 +187,16 @@ NSRect JardAnnotationControlsRect(NSRect available, NSRect area) {
     [NSColor.whiteColor setStroke];
     outline.lineWidth = 1;
     [outline stroke];
-    if (!cropped) return;
-
-    NSString *title = [self selectionTitle];
+    if (self.screenshot && self.hasPointer) {
+        NSPoint p = self.pointer;
+        [[NSColor colorWithWhite:1 alpha:.75] setFill];
+        NSRectFill(NSMakeRect(floor(p.x), 0, 1, NSHeight(self.bounds)));
+        NSRectFill(NSMakeRect(0, floor(p.y), NSWidth(self.bounds), 1));
+    }
+    if (!cropped && !(self.screenshot && self.hasPointer)) return;
+    if (!cropped) area = NSMakeRect(self.pointer.x, self.pointer.y, 1, 1);
+    NSString *title = cropped ? [self selectionTitle] :
+        [NSString stringWithFormat:@"%.0f, %.0f", self.pointer.x, NSHeight(self.bounds) - self.pointer.y];
     NSMutableParagraphStyle *paragraph = NSMutableParagraphStyle.new;
     paragraph.lineBreakMode = NSLineBreakByTruncatingTail;
     NSDictionary *style = @{NSForegroundColorAttributeName: NSColor.whiteColor, NSParagraphStyleAttributeName: paragraph,
@@ -203,8 +261,10 @@ JardSelectionPanel *JardAnnotationRegionPanel(NSScreen *screen, BOOL screenshot,
     JardRegionView *view = [[JardRegionView alloc] initWithFrame:NSZeroRect];
     view.complete = complete;
     view.screenshot = screenshot;
-    return selectionPanel(screen, view, screenshot ? @"Select an area to capture" : @"Select an area to annotate",
-        screenshot ? @"Drag an area or click to capture the display" : @"Drag an area or click to record the display");
+    JardSelectionPanel *panel = selectionPanel(screen, view, screenshot ? @"Select an area to capture" : @"Select an area to annotate",
+        screenshot ? @"Drag to select · Shift for a square · Space or arrows to move · Click for full display" : @"Drag an area or click to record the display");
+    panel.acceptsMouseMovedEvents = screenshot;
+    return panel;
 }
 
 static CGRect windowBounds(NSDictionary *window) {

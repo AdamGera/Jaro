@@ -263,6 +263,74 @@ class X11PasteTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(dictation.snapshot()["recoveryShortcut"])
         self.assertIn("Ctrl+Alt+V is unavailable", dictation.feedback)
 
+    async def test_idle_listener_sleeps_until_socket_or_state_change(self):
+        from portable_dictation_history import PortableDictationHistory
+        from x11_dictation import X11Dictation
+
+        with TemporaryDirectory() as folder, patch.dict(os.environ, DISPLAY=self.address):
+            history = PortableDictationHistory(folder)
+            history.initialize()
+            dictation = X11Dictation(SimpleNamespace(draining=False), None, history)
+            try:
+                dictation.enable()
+                await asyncio.sleep(.1)
+                with patch.object(dictation, "update_cancel_binding", wraps=dictation.update_cancel_binding) as update:
+                    await asyncio.sleep(.16)
+                    update.assert_not_called()
+                    dictation.phase = "recording"
+                    async with asyncio.timeout(1):
+                        while not dictation.cancel_binding:
+                            await asyncio.sleep(.01)
+                    dictation.phase = "idle"
+                    async with asyncio.timeout(1):
+                        while dictation.cancel_binding:
+                            await asyncio.sleep(.01)
+            finally:
+                await dictation.close()
+
+    async def test_screen_chords_roll_back_conflict_and_restore_both(self):
+        from portable_annotation_shortcut import ScreenshotBindings, ScreenshotShortcut
+        from portable_capture import CaptureError
+        from portable_dictation_history import PortableDictationHistory
+        from x11_annotation import X11AnnotationBinding
+
+        with TemporaryDirectory() as folder, patch.dict(os.environ, DISPLAY=self.address):
+            history = PortableDictationHistory(folder)
+            history.initialize()
+            state = SimpleNamespace(draining=False, portable_screencast=None, screenshot_pending=False,
+                                    portable_dictation=SimpleNamespace(history=history))
+            events = asyncio.Queue()
+            state.screenshot_actions = {key: ScreenshotShortcut(state, key, lambda _, k: events.put_nowait(k))
+                                        for key in ("menu", "direct")}
+            group = ScreenshotBindings(state, lambda action: X11AnnotationBinding(action, history))
+            self.addAsyncCleanup(group.close)
+            other = X11AnnotationBinding(None, history)
+            self.addAsyncCleanup(other.close)
+            await other.configure(enabled=True, shortcut="Ctrl+Shift+2", store=False)
+            with self.assertRaisesRegex(CaptureError, "already in use"):
+                await group.configure(True)
+            self.assertFalse(any(b.status()["enabled"] for b in group.bindings))
+            self.assertFalse(history.screenshot_shortcuts())
+            await other.close()
+            await group.configure(True)
+            await group.close()
+            await group.restore()
+            self.assertTrue(group.enabled, group.message)
+            client = self.reader.connection
+            for digit, target in [("1", "menu"), ("2", "direct")]:
+                keys = [client.keysym_to_keycode(self.XK.string_to_keysym(n)) for n in ("Control_L", "Shift_L", digit)]
+                for key in keys:
+                    client.xtest_fake_input(self.X.KeyPress, key)
+                for key in reversed(keys):
+                    client.xtest_fake_input(self.X.KeyRelease, key)
+                client.sync()
+                self.assertEqual(await asyncio.wait_for(events.get(), 2), target)
+            state.screenshot_pending = True
+            self.assertFalse(state.screenshot_actions["menu"].tap())
+            self.assertTrue(events.empty())
+            await group.configure(False)
+            self.assertFalse(history.screenshot_shortcuts())
+
     async def test_rebinding_keeps_the_working_shortcut_until_the_new_choice_is_saved(self):
         from portable_capture import CaptureError
         from portable_dictation_history import PortableDictationHistory

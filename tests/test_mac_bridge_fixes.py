@@ -11,6 +11,25 @@ import desktop.mac_bridge as mac_bridge
 
 
 class MacBridgeLiveToggleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_meeting_controls_reject_stale_ids_and_scope_dictation_exclusion(self):
+        with TemporaryDirectory() as directory:
+            bridge = mac_bridge.MacBridge(Path(directory), SimpleNamespace())
+            take = SimpleNamespace(state={"meeting": "new"}, started=True, finished=False,
+                                   child=SimpleNamespace(returncode=None), command=AsyncMock())
+            bridge.captures["recording"] = take
+            for meeting, action in [("old", "pause"), ("new", "stop"), ("new", "include")]:
+                with self.assertRaises(ValueError):
+                    await bridge.meeting_control({"meeting": meeting, "action": action})
+            await bridge.set_dictation_exclusion(True)
+            take.command.assert_not_called()
+            take.state["excludeDictation"] = True
+            await bridge.meeting_control({"meeting": "new", "action": "mute"})
+            await bridge.set_dictation_exclusion(True)
+            await bridge.set_dictation_exclusion(False)
+            take.finished = True
+            await bridge.set_dictation_exclusion(True)
+            self.assertEqual([c.args[0] for c in take.command.await_args_list], ["mute", "exclude", "include"])
+
     async def test_export_a_session_image_uses_the_native_save_panel_and_preserves_the_library(self):
         from annotation_assets import staged_annotation_paths
         from screen_contact_sheet import frame_png
@@ -216,6 +235,47 @@ class MacBridgeLiveToggleTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(take.state["text"], "hello meeting")
             self.assertEqual(len(take.state["meetingTurns"]), 1)
             self.assertTrue(any(args == ("preview",) for args, _ in emitted))
+
+    async def test_menu_switches_only_installed_local_models(self):
+        with TemporaryDirectory() as temp:
+            bridge = mac_bridge.MacBridge(Path(temp), SimpleNamespace())
+            bridge.connected = True
+            status = {"model": "rumble", "cohereAvailable": True, "installed": ["cohere-nano"]}
+            bridge.api = AsyncMock(return_value=status)
+            response = await bridge.dispatch("jard.speechMenu", {})
+            self.assertEqual(response, {"models": ["rumble", "cohere-nano"], "current": "rumble", "busy": False})
+            with self.assertRaises(ValueError):
+                await bridge.dispatch("jard.speechMenu", {"model": "cohere"})
+            self.assertTrue(all(call.args[0] == "GET" for call in bridge.api.await_args_list))
+            bridge.api = AsyncMock(side_effect=[status, {**status, "pending": "cohere-nano"},
+                                                {**status, "model": "cohere-nano"}])
+            response = await bridge.dispatch("jard.speechMenu", {"model": "cohere-nano"})
+            self.assertEqual(response["current"], "cohere-nano")
+            change = bridge.api.await_args_list[1]
+            self.assertEqual(change.kwargs["headers"]["X-Jaro-Installed-Only"], "1")
+            self.assertEqual(change.kwargs["json"], {"model": "cohere-nano"})
+
+    async def test_only_successful_held_translations_are_eligible_for_playback(self):
+        with TemporaryDirectory() as temp:
+            bridge = mac_bridge.MacBridge(Path(temp), SimpleNamespace())
+            bridge.connected = True
+            for response in ({"text": "Bonjour."}, {"text": "   "}, None, ValueError("offline")):
+                stage = str(uuid4())
+                bridge.dictation_stages["capture"] = stage
+                bridge.api = AsyncMock(side_effect=[{"text": "Hello."}, response, {}])
+                with patch.object(mac_bridge, "write_event"):
+                    result = await bridge.dispatch("jard.dictation", {
+                        "id": stage, "action": "transcribe", "languages": ["en"], "holdTranslation": "fr",
+                    })
+                self.assertEqual(result["text"], "Hello.")
+                self.assertNotIn("capture", bridge.dictation_stages)
+                if response == {"text": "Bonjour."}:
+                    self.assertEqual(result["processed"], "Bonjour.")
+                    self.assertEqual(result["translationLanguage"], "fr")
+                else:
+                    self.assertNotIn("translationLanguage", result)
+                    self.assertIn("translation failed", result["outputWarning"])
+                    self.assertEqual(result.get("processed", result["text"]), "Hello.")
 
     async def test_speech_cleanup_keeps_the_original_transcript_in_the_native_result(self):
         text = "Um, I I booked Tuesday, no wait, Wednesday."

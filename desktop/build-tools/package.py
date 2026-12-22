@@ -63,7 +63,7 @@ def prepare_transform_runtime():
     manifest = DESKTOP / "transforms/Cargo.toml"
     target = "aarch64-apple-darwin"
     build = CACHE / "transform-target"
-    env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "26.0", "CARGO_TARGET_DIR": str(build)}
+    env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "15.2", "CARGO_TARGET_DIR": str(build)}
     subprocess.run([cargo, "build", "--release", "--locked", "--manifest-path", manifest, "--target", target],
                    check=True, cwd=REPO, env=env)
     metadata = subprocess.check_output([cargo, "metadata", "--format-version", "1", "--locked",
@@ -79,7 +79,7 @@ def prepare_cli_runtime():
     manifest = DESKTOP / "cli/Cargo.toml"
     target = "aarch64-apple-darwin"
     build = CACHE / "cli-target"
-    env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "26.0", "CARGO_TARGET_DIR": str(build)}
+    env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "15.2", "CARGO_TARGET_DIR": str(build)}
     subprocess.run([cargo, "build", "--release", "--locked", "--manifest-path", manifest, "--target", target],
                    check=True, cwd=REPO, env=env)
     metadata = subprocess.check_output([cargo, "metadata", "--format-version", "1", "--locked",
@@ -113,7 +113,7 @@ def prepare_patched_transcribe(upstream, patch_file):
     extra_cpp = patch_file.parent.parent / "cpp/jaro_nemotron3.cpp"
     patch_hash = hashlib.sha256(patch_file.read_bytes()).hexdigest()
     extra_hash = hashlib.sha256(extra_cpp.read_bytes()).hexdigest() if extra_cpp.is_file() else ""
-    expected = f"{upstream.resolve()}\n{patch_hash}\n{extra_hash}\n"
+    expected = f"{upstream.resolve()}\n{patch_hash}\n{extra_hash}\nmacos-15.2\n"
     if (prefix / "lib/transcribe-link.json").is_file() and stamp_file.is_file() and stamp_file.read_text() == expected:
         return prefix
 
@@ -138,7 +138,7 @@ def prepare_patched_transcribe(upstream, patch_file):
         "-DGGML_METAL_EMBED_LIBRARY=ON",
         "-DGGML_NATIVE=OFF",
         "-DTRANSCRIBE_USE_OPENMP=OFF",
-        "-DCMAKE_OSX_DEPLOYMENT_TARGET=26.0",
+        "-DCMAKE_OSX_DEPLOYMENT_TARGET=15.2",
     )
     run("cmake", "--build", build_dir, "--parallel")
     run("cmake", "--install", build_dir, "--prefix", prefix)
@@ -149,7 +149,7 @@ def prepare_patched_transcribe(upstream, patch_file):
 def prepare_speech_runtime():
     crate = DESKTOP / "speech-engine"
     target = CACHE / "speech-target"
-    env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "26.0", "CARGO_TARGET_DIR": str(target)}
+    env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "15.2", "CARGO_TARGET_DIR": str(target)}
     metadata = subprocess.check_output(
         ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", "aarch64-apple-darwin"],
         cwd=crate, env=env,
@@ -192,8 +192,8 @@ def copy_engine(resources):
     for name in (
         "audio_file.py", "chat_context.py", "cli_completion.py", "diarization.py", "diarizer_worker.py", "diagnostics.py", "engine_lifecycle.py", "engine_paths.py",
         "insights.py", "live_preview.py", "local_qwen.py", "meeting_echo.py", "meeting_transcript.py", "model_installation.py", "native_recordings.py", "note_stream.py", "overview_exchanges.py", "place_hints.py",
-        "personal_notes.py", "rumble_model.py", "rust_speech.py", "annotation_assets.py", "annotation_deliveries.py", "annotation_retention.py", "annotation_routing.py",
-        "annotation_agents.py", "annotation_agent_skill.py", "annotation_automation.py", "annotation_package.py", "annotation_projects.py", "annotation_review.py",
+        "personal_notes.py", "gemini_transcribe.py", "rumble_model.py", "rust_speech.py", "annotation_assets.py", "annotation_deliveries.py", "annotation_retention.py", "annotation_routing.py",
+        "annotation_agents.py", "annotation_agent_skill.py", "annotation_automation.py", "annotation_package.py", "annotation_projects.py", "annotation_review.py", "video_editor.py",
         "annotation_sites.py", "annotation_storage.py", "desktop_file_dialog.py", "screen_contact_sheet.py",
         "annotation_rollback.py", "saved_annotations.py", "cleanup_v3.py", "cleanup_v3_onnx.py", "cleanup_v3_text.py", "dictation_cleanup.py", "dictation_output.py", "dictation_settings.py", "output_transform_catalog.py", "output_transform_network.py", "output_transform_policy.py", "output_transform_operations.py", "output_transform_runtime.py", "output_transform_workspace.py", "jardctl.py", "server.py", "session_images.py", "session_notes.py", "session_store.py",
         "meeting_mcp.py", "meeting_brief.py", "meeting_edits.py", "meeting_exports.py", "meeting_output.py", "meeting_retention.py", "meeting_rolling.py", "meeting_search.py", "meeting_speakers.py", "saved_dictations.py", "saved_meetings.py",
@@ -205,6 +205,7 @@ def copy_engine(resources):
         shutil.copy2(ENGINE / name, target)
     shutil.copytree(REPO / "dist", target / "dist")
     shutil.copytree(REPO / "skills/jaro-annotate", target / "skills/jaro-annotate")
+    shutil.copytree(REPO / "skills/jaro", target / "skills/jaro")
     shutil.copytree(ENGINE / "stupase_model", target / "stupase_model", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(DESKTOP / "transforms" / "starter", target / "transform-starter")
     shutil.copytree(REPO / "licenses", resources / "licenses")
@@ -333,11 +334,11 @@ def assemble(app, updates, transforms, speech, cli):
         "JardUpdates": updates,
         "JardUpdateStartupConfirmation": 3,
         "JardOfflineSettingsProtocol": 1,
-        "LSMinimumSystemVersion": "26.0",
+        "LSMinimumSystemVersion": "15.2",
         "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
         "NSHumanReadableCopyright": "Copyright © 2026 Jard (Joint AI Research & Dynamics)",
         "NSMicrophoneUsageDescription": "Record your voice for dictation or when you choose to record a session.",
-        "NSCameraUsageDescription": "Mirror and record the screen of the iPhone or iPad you connect by USB for an annotation.",
+        "NSCameraUsageDescription": "Record a camera overlay when you choose it, or mirror an iPhone or iPad connected by USB.",
         "NSScreenCaptureUsageDescription": "Record the display you select for an annotation or capture Mac audio for a call.",
         "NSAudioCaptureUsageDescription": "Include the sound from calls and other apps in the recording.",
         "NSCalendarsFullAccessUsageDescription": "Show upcoming meetings and let you join or record them from reminders. Jard only reads calendar events.",
@@ -375,14 +376,24 @@ def assemble(app, updates, transforms, speech, cli):
     copy_transform_licenses(speech_crates, speech_licenses)
     shutil.copy2(speech_upstream / "LICENSE", speech_licenses / "transcribe.cpp.txt")
     shutil.copy2(speech_upstream / "ggml/LICENSE", speech_licenses / "ggml.txt")
-    run("xcrun", "clang", "-O2", "-arch", "arm64", "-mmacosx-version-min=26", TOOLS / "helper.c", "-o", helpers / "jard-engine")
+    run("xcrun", "clang", "-O2", "-arch", "arm64", "-mmacosx-version-min=15.2", TOOLS / "helper.c", "-o", helpers / "jard-engine")
     shutil.copy2(helpers / "jard-engine", helpers / "jard-ui")
-    swift = ["xcrun", "swiftc", "-O", "-parse-as-library", "-swift-version", "5", "-target", "arm64-apple-macos26.0"]
+    swift = ["xcrun", "swiftc", "-O", "-parse-as-library", "-swift-version", "5", "-target", "arm64-apple-macos15.2"]
     capture = DESKTOP / "capture"
-    run(*swift, *(capture / n for n in ("CLI.swift", "Capture.swift", "Recording.swift", "WarmMicrophone.swift",
+    rust = ["rustc", "--edition=2024", "--target", "aarch64-apple-darwin", "-O"]
+    rust_env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": "15.2"}
+    subprocess.run([*rust, DESKTOP / "media/editor.rs",
+                   "-o", helpers / "jaro-video"], check=True, env=rust_env)
+    subprocess.run([*rust, "--crate-type=cdylib", "-C", "panic=abort",
+                    "-C", "link-arg=-Wl,-install_name,@rpath/jaro-speakers.dylib", DESKTOP / "media/speakers.rs",
+                    "-o", helpers / "jaro-speakers.dylib"], check=True, env=rust_env)
+    audio_core = CACHE / "libjaro_meeting_audio.a"
+    subprocess.run([*rust, "--crate-type=staticlib", "-C", "panic=abort",
+                    capture / "meeting_audio.rs", "-o", audio_core], check=True, env=rust_env)
+    run(*swift, "-import-objc-header", capture / "meeting_audio.h", audio_core, *(capture / n for n in ("CLI.swift", "Capture.swift", "Recording.swift", "WarmMicrophone.swift",
                                        "MicrophoneStream.swift", "MeetingSystemAudio.swift")), "-o", helpers / "jard-capture")
-    run(*swift, capture / "JardDialogs.swift", "-o", helpers / "jard-dialog")
-    run("xcrun", "swiftc", "-O", "-swift-version", "5", "-target", "arm64-apple-macos26.0",
+    run(*swift, capture / "JardDialogs.swift", capture / "MovieWindow.swift", "-o", helpers / "jard-dialog")
+    run("xcrun", "swiftc", "-O", "-swift-version", "5", "-target", "arm64-apple-macos15.2",
         DESKTOP / "cleanup/CleanupTagger.swift", "-o", helpers / "jard-cleanup-tagger")
     for name in ("ffmpeg", "ffprobe"):
         shutil.copy2(CACHE / "ffmpeg-7.1.1" / name, helpers)

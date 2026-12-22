@@ -1,5 +1,6 @@
 import { useInterfaceLanguage } from "@/interface-language"
 import { useCallback, useEffect, useEffectEvent, useRef, useState, type ReactNode } from "react"
+import { flushSync } from "react-dom"
 import { AlertDialog, Dialog, DropdownMenu, Tooltip } from "radix-ui"
 import { ChevronDown, Ellipsis, FileAudio2, House, Mic, PanelLeft, Scan, Search, Settings, Trash2, UsersRound } from "lucide-react"
 import { canRevealPortableFile, type DesktopBridge, type WindowNavigation } from "@/desktop"
@@ -12,7 +13,7 @@ import { AnnotateWorkspace, type AnnotateWorkspaceOptions, type PortableAnnotate
 import { SessionSearch } from "./session-search"
 import { MeetingsWorkspace, type MeetingWorkspaceOptions, type PortableMeetingControls } from "./meetings-workspace"
 import { PortableCallBar, type PortableCallBarProps } from "./portable-call-controls"
-import { revealSetting, SettingsSearch } from "./settings-search"
+import { revealSetting, SettingsSearch, SidebarSettingsSearch } from "./settings-search"
 import { WhatsNewSettings, type HighlightDestination } from "./whats-new-settings"
 import { Button } from "./ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs"
@@ -138,6 +139,7 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
   const [pane, setPane] = useState<Pane>()
   const [meetingQuery, setMeetingQuery] = useState("")
   const [annotateQuery, setAnnotateQuery] = useState("")
+  const [screenshotRequest, setScreenshotRequest] = useState<WindowNavigation>()
   const [dictationTab, setDictationTab] = useState<"history" | "settings">("history")
   const [meetingsTab, setMeetingsTab] = useState<"recordings" | "settings">("recordings")
   const [annotateTab, setAnnotateTab] = useState<"annotations" | "settings">("annotations")
@@ -314,7 +316,8 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
       if (destination === "vocabulary" || destination === "add-term") {
         onOpenVocabulary?.(destination === "add-term")
       } else if (destination === "live-meeting") {
-        openLiveMeeting(session)
+        // Commit the transcript tab before the next frame tries to focus it.
+        flushSync(() => openLiveMeeting(session))
       } else if (destination === "home") {
         openPane()
       } else if (destination === "dictation" || destination === "history") {
@@ -325,6 +328,12 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
         setSettingsPage("dictation")
         openPane("settings")
         setOutputRequest(id)
+      } else if (destination === "annotate" && windowNavigation.screenshot && !native) {
+        if (Date.now() >= (windowNavigation.expiresAt ?? 0)) return
+        setAnnotateQuery("")
+        setAnnotateTab("annotations")
+        setScreenshotRequest(windowNavigation)
+        openPane("annotate")
       } else if (destination === "meeting-library") {
         if (session && isSessionIdentifier(session)) {
           openPane()
@@ -454,6 +463,11 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
       </Tooltip.Root>
     </div>
   }
+  function revealSettingsPage(row: HTMLElement) {
+    const page = row.closest<HTMLElement>("[data-settings-page]")?.dataset.settingsPage
+    if (page) setSettingsPage(page)
+  }
+
   const navigation = <nav id="workspace-sidebar" aria-label="Workspace" className="sidebar-navigation">
     <button className="sidebar-home" disabled={busy} onClick={home} aria-current={!pane && !currentId ? "page" : undefined}>
       <House aria-hidden="true" />{t("Home")}
@@ -473,6 +487,8 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
       aria-current={pane === "annotate" ? "page" : undefined} onClick={() => openPane("annotate")}>
       <Scan aria-hidden="true" />{t("Annotate")}
     </button>}
+    {pane === "settings" && expanded && !compact && !busy &&
+      <SidebarSettingsSearch scope={settingsScope} onReveal={revealSettingsPage} />}
     <button className="sidebar-section" aria-expanded={showSessions} aria-controls="sidebar-sessions"
       onClick={() => setShowSessions(!showSessions)}>
       {t("Sessions")}<ChevronDown aria-hidden="true" />
@@ -555,6 +571,7 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
           tab={meetingsTab} onTabChange={setMeetingsTab} />}
       {pane === "annotate" && (annotateOptions || portableAnnotate || settings?.annotate) &&
         <AnnotateWorkspace native={native} options={annotateOptions} portable={portableAnnotate} busy={busy} currentId={currentId}
+          screenshotRequest={screenshotRequest} onScreenshotHandled={() => setScreenshotRequest(undefined)}
           query={annotateQuery} onQuery={setAnnotateQuery} onOpen={id => void select(id)} onTrash={confirmTrash}
           settingsContent={settings?.annotate} tab={annotateTab} onTabChange={setAnnotateTab} />}
       {pane === "settings" && settings && <Tabs value={settingsPage} onValueChange={setSettingsPage} className="workspace-pane-shell workspace-settings-tabs">
@@ -567,10 +584,7 @@ export function SessionLibrary({ busy, importing, currentId, shownCaptureId, onS
             </TabsList>
           </div>
           <div className="workspace-pane-header-end">
-            <SettingsSearch scope={settingsScope} onReveal={row => {
-              const page = row.closest<HTMLElement>("[data-settings-page]")?.dataset.settingsPage
-              if (page) setSettingsPage(page)
-            }} />
+            <SettingsSearch scope={settingsScope} onReveal={revealSettingsPage} />
           </div>
         </header>
         <div className="workspace-pane-body" ref={settingsScope}>

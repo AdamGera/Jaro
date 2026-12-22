@@ -1,5 +1,8 @@
 """Write live portable desktop audio to recoverable drafts."""
 import asyncio
+import ctypes
+from functools import cache
+from engine_paths import WORKSPACE_ROOT
 from collections import deque
 from contextlib import ExitStack, aclosing, contextmanager, suppress
 import os
@@ -43,8 +46,41 @@ def private_wav(path):
         yield writer, file
 
 
-def split_audio(block):
+@cache
+def desktop_helpers():
+    path = WORKSPACE_ROOT / "bin" / ("jaro-desktop.dll" if os.name == "nt" else "jaro-desktop.so")
+    return ctypes.CDLL(str(path)) if path.is_file() else None
+
+
+def desktop_text_scale():
+    helpers = desktop_helpers()
+    return helpers.jaro_text_scale_percent() if helpers else 100
+
+
+@cache
+def audio_splitter():
+    helpers = desktop_helpers()
+    if helpers is None:
+        return None
+    split = helpers.jaro_split
+    split.argtypes = (ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_size_t, ctypes.c_bool)
+    split.restype = ctypes.c_bool
+    return split
+
+
+def split_audio(block, mute=False):
+    frames, remainder = divmod(len(block), 4)
+    if not remainder and 0 < frames <= 48000 and (split := audio_splitter()):
+        size = frames * 2
+        output = ctypes.create_string_buffer(3 * size)
+        levels = (ctypes.c_double * 2)()
+        if split(bytes(block), output, levels, frames, mute):
+            return output[:size], output[size:2 * size], output[2 * size:], tuple(levels)
+    # Source installs without native helpers follow the same privacy rule.
     channels = np.frombuffer(block, dtype="<i2").reshape(-1, 2)
+    if mute:
+        channels = channels.copy()
+        channels[:, 0] = 0
     pcm = channels.astype(np.float32)
     mixed = np.rint(pcm.mean(axis=1)).astype("<i2").tobytes()
     levels = np.minimum(1, np.sqrt(np.mean(pcm ** 2, axis=0)) * (5 / 32_768))
@@ -62,6 +98,8 @@ class PortableRecording:
         self.path = path
         self.mode = mode
         self.meeting = False
+        self.exclude_dictation = None
+        self.mic_guard_until = 0.
         self.seconds = seconds
         self.microphone = microphone
         self.dictation = False
@@ -129,6 +167,17 @@ class PortableRecording:
             if len(data) < block_bytes:
                 return
 
+    def meeting_mic_muted(self):
+        if self.exclude_dictation is None:
+            return False
+        # Mute before the first write, including during microphone startup and
+        # the capture driver's buffered tail. Never mute while just transcribing.
+        now = monotonic()
+        if self.exclude_dictation.capture is not None:
+            self.mic_guard_until = now + .35
+            return True
+        return now < self.mic_guard_until
+
     async def collect(self):
         dual = self.mode == "both"
         frame_bytes = FRAME_BYTES * (2 if dual else 1)
@@ -145,7 +194,7 @@ class PortableRecording:
                         system, system_file = files.enter_context(private_wav(tracks["system"]))
                     async for block in blocks:
                         if dual:
-                            block, microphone, computer_audio, self.levels = split_audio(block)
+                            block, microphone, computer_audio, self.levels = split_audio(block, self.meeting_mic_muted())
                             mic.writeframes(microphone)
                             system.writeframes(computer_audio)
                             mic_file.flush()

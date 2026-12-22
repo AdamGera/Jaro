@@ -512,6 +512,7 @@ fn call_tool(
                 app: args.get("app").and_then(Value::as_str).map(String::from),
                 grep: args.get("grep").and_then(Value::as_str).map(String::from),
                 search: args.get("search").and_then(Value::as_str).map(String::from),
+                compare: false,
                 raw: args.get("raw").and_then(Value::as_bool).unwrap_or(false),
                 oldest_first: args.get("oldest_first").and_then(Value::as_bool).unwrap_or(false),
                 offset: args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,

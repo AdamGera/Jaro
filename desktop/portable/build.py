@@ -81,7 +81,46 @@ def build(target, output):
             "-Dweb-layer=include", "-Djs-bridge=false", "-Dwebview-inspect=false",
             "--prefix", output,
         ], cwd=project, check=True)
+        editor = output / "bin" / ("jaro-video.exe" if target == "windows" else "jaro-video")
+        cross = []
+        if target == "windows" and os.name != "nt":
+            cross = ["--target", "x86_64-pc-windows-gnu", "-C", f"linker={HERE / 'windows/link-rust.sh'}", "-C", "panic=abort"]
+        subprocess.run(["rustc", "--edition=2024", "-O", *cross, HERE.parent / "media/editor.rs", "-o", editor], check=True)
+        # Share the Rust tag store and the single-pass decoder with the Mac CLI.
+        triple = "x86_64-pc-windows-gnu" if cross else None
+        env = os.environ.copy()
+        cargo = ["cargo", "build", "--release", "--locked", "--bin", "jaro-library",
+                 "--features", "portable-library", "--manifest-path", HERE.parent / "cli/Cargo.toml"]
+        cache = HERE.parent / ".build" / "library-target"
+        if triple:
+            cargo.extend(["--target", triple])
+            for tool, command in (("x86_64-w64-mingw32-dlltool", "dlltool"), ("jaro-ar", "ar")):
+                wrapper = Path(work) / tool
+                wrapper.write_text(f'#!/bin/sh\nexec zig {command} "$@"\n')
+                wrapper.chmod(0o755)
+            # cc-rs passes a Rust target triple that Zig cannot parse.
+            compiler = Path(work) / "jaro-cc"
+            compiler.write_text("""#!/bin/bash
+args=()
+for arg in "$@"; do
+    case "$arg" in --target=*) ;; *) args+=("$arg");; esac
+done
+exec zig cc -target x86_64-windows-gnu "${args[@]}"
+""")
+            compiler.chmod(0o755)
+            env.update(PATH=work + os.pathsep + env["PATH"],
+                       CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=str(HERE / "windows/link-rust.sh"),
+                       CC_x86_64_pc_windows_gnu=str(compiler),
+                       AR_x86_64_pc_windows_gnu=str(Path(work) / "jaro-ar"))
+        subprocess.run([*cargo, "--target-dir", cache], env=env, check=True)
+        library = editor.with_name("jaro-library.exe" if target == "windows" else "jaro-library")
+        shutil.copy2(cache / (triple or "") / "release" / library.name, library)
+        mixer = editor.with_name("jaro-desktop.dll" if target == "windows" else "jaro-desktop.so")
+        subprocess.run(["rustc", "--edition=2024", "--crate-type", "cdylib", "-O", *cross,
+                        HERE.parent / "media/portable.rs", "-o", mixer], check=True)
         if target == "windows":
+            subprocess.run(["rustc", "--edition=2024", "-O", *cross, HERE / "windows/update_fetch.rs",
+                            "-o", output / "bin/jaro-update-fetch.exe"], check=True)
             flags = [zig, "cc", "-target", "x86_64-windows-gnu", "-O2", "-Wall", "-Wextra", "-Werror"]
             subprocess.run([*flags, HERE / "windows_capture.c", HERE / "windows_browser_pages.c",
                             "-municode", "-lole32", "-loleaut32", "-luser32", "-o", output / "bin/jaro-capture.exe"], check=True)
@@ -103,6 +142,9 @@ def build(target, output):
                             "-lole32", "-lapi-ms-win-core-winrt-l1-1-0", "-lapi-ms-win-core-winrt-string-l1-1-0",
                             "-o", output / "bin/jaro-audio-control.exe"], check=True)
         else:
+            subprocess.run(["cargo", "build", "--release", "--locked", "--target-dir", cache,
+                            "--manifest-path", HERE / "linux/airpods/Cargo.toml"], check=True)
+            shutil.copy2(cache / "release/jaro-airpods", output / "bin/jaro-airpods")
             flags = linux_layer_shell_flags(output, Path(work))
             subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", HERE / "linux/pen.c",
                             *flags, "-lm", "-o", output / "bin/jaro-pen"], check=True)
@@ -120,7 +162,11 @@ def build(target, output):
 
             wayland = subprocess.check_output(["pkg-config", "--cflags", "--libs", "wayland-client", "xkbcommon"],
                                               text=True).split()
+            keys = Path(work) / "compositor.a"
+            subprocess.run(["rustc", "--edition=2024", "-O", "--crate-type=staticlib", "-C", "panic=abort",
+                            HERE / "linux/compositor_keys.rs", "-o", keys], check=True)
             helpers = (
+                ("compositor_keys.c", "jaro-compositor-keys", ("xx-hotkey-v1",)),
                 ("wayland_clipboard.c", "jaro-wayland-clipboard", ("ext-data-control-v1", "wlr-data-control-unstable-v1")),
                 ("focused_window.c", "jaro-focused-window", ("wlr-foreign-toplevel-management-unstable-v1",)),
             )
@@ -132,6 +178,8 @@ def build(target, output):
                     subprocess.run(["wayland-scanner", "client-header", protocol, header], check=True)
                     subprocess.run(["wayland-scanner", "private-code", protocol, source], check=True)
                     sources.append(source)
+                if implementation == "compositor_keys.c":
+                    sources.extend([keys, "-ldl", "-lpthread", "-lm"])
                 subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-Werror", "-I", work,
                                 HERE / "linux" / implementation, *sources, *wayland,
                                 "-o", output / "bin" / executable], check=True)

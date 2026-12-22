@@ -771,6 +771,49 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var drainError: String?
     private var timeline: Timeline
     private var epoch = 0.0
+    // Accessed only on the mix queue. Keep manual mute independent of dictation.
+    private let edits = jaro_timeline_new()!
+    private var paused = false, micMuted = false, excluding = false, edited = false
+    deinit { jaro_timeline_free(edits) }
+
+    func meetingControl(_ command: String) {
+        let instant = hostSeconds()
+        queue.sync {
+            guard retainSources, saveSourceTracks else { return }
+            switch command {
+            case "pause": paused = true
+            case "resume": paused = false
+            case "mute": micMuted = true
+            case "unmute": micMuted = false
+            case "exclude": excluding = true
+            case "include": excluding = false
+            default: return
+            }
+            edited = true
+            let lookback = command == "exclude" ? 0.25 : 0
+            let frame = accepting ? max(timeline.cursor, Int((instant - epoch - lookback) * Double(Timeline.rate))) : 0
+            jaro_control(edits, UInt64(frame), (paused ? 1 : 0) | (micMuted || excluding ? 2 : 0))
+            emitCapture(["event": "meetingControl", "paused": paused, "muted": micMuted, "excluding": excluding,
+                         "frame": jaro_saved_frame(edits, UInt64(frame))])
+        }
+    }
+
+    private func compact(_ chunk: inout AudioWindow, at frame: Int) {
+        let count = chunk.mixed.count
+        guard edited, count > 0, chunk.microphone.count == count, chunk.system.count == count else { return }
+        let kept = chunk.mixed.withUnsafeMutableBufferPointer { mix in
+            chunk.microphone.withUnsafeMutableBufferPointer { mic in
+                chunk.system.withUnsafeMutableBufferPointer { system in
+                    jaro_apply_audio(edits, UInt64(frame), count, mix.baseAddress, mic.baseAddress, system.baseAddress)
+                }
+            }
+        }
+        if kept < count {
+            chunk.mixed.removeLast(count - kept)
+            chunk.microphone.removeLast(count - kept)
+            chunk.system.removeLast(count - kept)
+        }
+    }
     private var startFrame = 0
     private var microphoneInterruption: MicrophoneInterruption?
     private var microphonePermissionDeniedAtStart = false
@@ -1489,7 +1532,14 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             micEnergy = 0
             micFrames = 0
         }
-        if retainSources { meter["meetingRms"] = meetingLevel.rms(at: now) }
+        if retainSources {
+            meter["meetingRms"] = paused ? 0 : meetingLevel.rms(at: now, systemOnly: micMuted || excluding)
+            if edited {
+                meter["seconds"] = Double(jaro_saved_frame(edits, UInt64(max(0, elapsed) * Double(Timeline.rate)))) / Double(Timeline.rate)
+                if paused || micMuted || excluding { meter["mic"] = 0 }
+                if paused { meter["system"] = 0 }
+            }
+        }
         emitCapture(meter)
         levels.removeAll(keepingCapacity: true)
     }
@@ -1508,8 +1558,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             if tick { end = min(end, timeline.cursor + 2 * Timeline.rate) }
         }
         while timeline.cursor < end {
-            let chunk = timeline.renderWindow(through: min(end, timeline.cursor + Timeline.rate / 4),
+            let start = timeline.cursor
+            var chunk = timeline.renderWindow(through: min(end, timeline.cursor + Timeline.rate / 4),
                                               includeSources: saveSourceTracks)
+            if edited { compact(&chunk, at: start) }
             try sink?.append(chunk.mixed)
             try microphoneSink?.append(chunk.microphone)
             try systemSink?.append(chunk.system)
@@ -1524,7 +1576,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             // after the margin for callbacks from the two independent audio sources.
             let elapsed = max(0, pressed - epoch)
             let frame = min(Timeline.limit, Int(elapsed * Double(Timeline.rate)))
-            emitCapture(["event": "meetingCopy", "request": request.uuidString.lowercased(), "frame": frame])
+            emitCapture(["event": "meetingCopy", "request": request.uuidString.lowercased(), "frame": jaro_saved_frame(edits, UInt64(frame))])
         }
     }
 

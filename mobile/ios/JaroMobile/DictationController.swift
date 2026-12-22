@@ -945,7 +945,8 @@ final class DictationController {
                 guard let self, self.jobGeneration == captureGeneration, !Task.isCancelled else {
                     return
                 }
-                let effectiveLanguage = detectedLanguage ?? session.language
+                let fallbackLanguage = rumbleText == nil ? await activeTranscriber.lastTranscriptLanguage : nil
+                let effectiveLanguage = detectedLanguage ?? fallbackLanguage ?? session.language
                 // The steps in-keyboard dictation runs too, plus Apple Intelligence's cleanup.
                 let pipeline = DictationPipeline(
                     preferences: session.preferences,

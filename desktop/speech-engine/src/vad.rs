@@ -9,6 +9,7 @@ use anyhow::Result;
 use transcribe_cpp::{Backend, Model, ModelOptions, VadOptions, VadSession};
 
 use crate::pause_segmenter::SAMPLE_RATE;
+use crate::recovery::{Evidence, over_noise};
 
 /// Tuned Silero thresholds: keeps short utterances ("Ok", "Yes")
 /// and quiet whispers while rejecting keyboard clicks and room noise.
@@ -40,6 +41,16 @@ impl SpeechDetector {
 
     pub fn has_silero(&self) -> bool {
         self.session.is_some()
+    }
+
+    pub fn evidence(&mut self, samples: &[f32], minimum_ms: usize) -> Evidence {
+        if self.contains_speech(samples) {
+            Evidence::Detected
+        } else if self.has_silero() && over_noise(samples, minimum_ms) {
+            Evidence::Unconfirmed
+        } else {
+            Evidence::Silent
+        }
     }
 
     /// Returns whether `samples` (16 kHz mono f32) likely contain speech.
@@ -104,10 +115,8 @@ pub fn has_energy_signal(samples: &[f32]) -> bool {
     }
     let window = SAMPLE_RATE / 20; // 50 ms
     const MIN_VARIANCE: f64 = 1e-6; // -60 dBFS RMS
-    for chunk in samples.chunks(window) {
-        if chunk.is_empty() {
-            continue;
-        }
+    let mut active = 0;
+    for chunk in samples.chunks_exact(window) {
         let mut sum = 0.0f64;
         let mut sq_sum = 0.0f64;
         for &v in chunk {
@@ -121,7 +130,10 @@ pub fn has_energy_signal(samples: &[f32]) -> bool {
         let n = chunk.len() as f64;
         let mean = sum / n;
         if sq_sum / n - mean * mean >= MIN_VARIANCE {
-            return true;
+            active += 1;
+            if active >= 2 { return true; }
+        } else {
+            active = 0;
         }
     }
     false
@@ -135,6 +147,13 @@ mod tests {
     fn silence_and_dc_offset_are_rejected() {
         assert!(!has_energy_signal(&vec![0.0; 16_000]));
         assert!(!has_energy_signal(&vec![0.35; 16_000]));
+    }
+
+    #[test]
+    fn isolated_click_is_not_speech() {
+        let mut clip = vec![0.; SAMPLE_RATE];
+        clip[500] = 1.;
+        assert!(!has_energy_signal(&clip));
     }
 
     #[test]

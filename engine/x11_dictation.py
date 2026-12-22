@@ -78,6 +78,7 @@ class X11Dictation(LinuxDictation):
     recovery_shortcut = RECOVERY_SHORTCUT
 
     def __init__(self, state, transcribe, history):
+        self.monitor_ready = asyncio.Event()
         super().__init__(state, transcribe, history)
         try:
             self.shortcut = x11_shortcut_parts(history.desktop_shortcut() or DEFAULT_SHORTCUT)[0]
@@ -117,7 +118,7 @@ class X11Dictation(LinuxDictation):
         conflict = self.cancel_attempted and not self.cancel_binding
         return {**super().snapshot(), "defaultShortcut": DEFAULT_SHORTCUT, "recoveryShortcut": self.recovery_shortcut if self.recovery_binding else None,
                 "rawShortcut": self.raw_shortcut, "rawShortcutError": self.raw_shortcut_error,
-                "cancelShortcut": "Esc" if self.enabled and self.shortcut_mode != "hold" and not conflict else "",
+                "cancelShortcut": "Esc" if self.enabled and (self.shortcut_mode != "hold" or self.raw_binding and self.binding_mode(True) != "hold") and not conflict else "",
                 "cancelShortcutConflict": conflict}
 
     async def record_mouse_shortcut(self, capture, pid, disconnected):
@@ -339,6 +340,7 @@ class X11Dictation(LinuxDictation):
             raise CaptureError("Jaro could not rebind the shortcut on this X11 desktop.") from failure
         finally:
             self.changing_shortcut = False
+            self.monitor_ready.set()
             if connection is not None:
                 with suppress(OSError, error.DisplayError, error.ConnectionClosedError):
                     if connection is not self.display:
@@ -351,7 +353,7 @@ class X11Dictation(LinuxDictation):
         if self.cancel_binding and self.cancel_binding[0][1] in held:
             return
         active = self.enabled and not self.state.draining and self.can_cancel and (
-            self.cancel_attempted or self.shortcut_mode == "tap" or self.shortcut_take == "locked")
+            self.cancel_attempted or self.binding_mode(self.shortcut_owner) == "tap" or self.shortcut_take == "locked")
         if active and not self.cancel_attempted:
             self.cancel_attempted = True
             key = connection.keysym_to_keycode(XK.string_to_keysym("Escape"))
@@ -362,10 +364,17 @@ class X11Dictation(LinuxDictation):
             if binding:
                 self.ungrab(connection, binding)
 
+    def update_cancel_shortcut(self):
+        # Starting a take from the workspace also needs an Escape grab.
+        self.monitor_ready.set()
+
     async def monitor(self, connection):
         held = {}
+        loop, fd = asyncio.get_running_loop(), connection.fileno()
+        loop.add_reader(fd, self.monitor_ready.set)
         try:
             while True:
+                self.monitor_ready.clear()
                 while connection.pending_events():
                     event = connection.next_event()
                     if self.paste is not None:
@@ -418,7 +427,15 @@ class X11Dictation(LinuxDictation):
                 self.update_cancel_binding(connection, held)
                 if self.paste is not None:
                     self.paste.expire()
-                await asyncio.sleep(.01 if self.paste and self.paste.waiting else .04)
+                # Xlib can queue events internally while reading a synchronous reply.
+                # Only poll while checking physical releases or serving clipboard data.
+                if connection.pending_events():
+                    continue
+                if held or self.held_buttons or self.tap_timer or self.cancel_attempted or self.busy or (
+                        self.paste and (self.paste.waiting or self.paste.transfers)):
+                    await asyncio.sleep(.01 if self.paste and self.paste.waiting else .04)
+                else:
+                    await self.monitor_ready.wait()
         except (OSError, error.DisplayError, error.ConnectionClosedError, error.XError):
             self.focus = None
             with suppress(OSError, error.DisplayError, error.ConnectionClosedError):
@@ -434,6 +451,8 @@ class X11Dictation(LinuxDictation):
             self.display = None
             self.paste = None
             self.feedback = "The X11 shortcut disconnected. Enable it again to reconnect."
+        finally:
+            loop.remove_reader(fd)
 
     async def command_paste_last(self):
         self.watch_focus()

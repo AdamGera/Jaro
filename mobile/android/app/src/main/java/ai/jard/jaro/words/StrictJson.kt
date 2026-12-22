@@ -13,7 +13,7 @@ internal sealed interface Json {
 /** Why [StrictJson] refused a text: `tooDeep`, `duplicateKey` or `notJSON`, the Jaro words file's names. */
 internal class JsonRefusal(val reason: String) : Exception(reason, null, false, false)
 
-/** The Jaro words file's check pass and parser in one walk ("Reading"): exactly one
+/** The Jaro words file's check pass and parser in one walk (docs/specs/jaro-words.md, "Reading"): exactly one
  * RFC 8259 value, refused at the first problem met. `org.json` is lenient, and neither it nor
  * `android.util.JsonReader` runs in JVM unit tests. Nesting is checked as each `{` or `[` opens, so the
  * recursion never goes deeper than [maxDepth] and 10,000 levels can't exhaust a stack. */

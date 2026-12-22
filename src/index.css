@@ -784,6 +784,14 @@ html:has(.workspace-settings)::-webkit-scrollbar,
 .annotation-trim { display: grid; gap: .65rem; width: min(100%, 32rem); padding: .8rem; border: 1px solid var(--line); border-radius: .7rem; }
 .annotation-trim label { display: grid; grid-template-columns: 5rem minmax(0, 1fr) 4.5rem; align-items: center; gap: .6rem; font-size: .82rem; }
 .annotation-trim input { width: 100%; }
+.video-edits { display: grid; gap: .6rem; min-width: 0; padding: .65rem 0; border-block: 1px solid var(--line); }
+.video-edits canvas { width: 100%; max-height: 36vh; object-fit: contain; background: #111318; border-radius: .4rem; }
+.video-edits legend { font-weight: 600; padding-right: .5rem; }
+.video-edits p { font-size: .8rem; color: var(--quiet); }
+.video-edits label { grid-template-columns: minmax(6rem, 30%) minmax(0, 1fr) 4rem; }
+.video-edits select { grid-column: 2 / -1; padding: .3rem; }
+.video-edits input[type=checkbox] { width: auto; justify-self: start; }
+.video-edits button { justify-self: start; }
 .annotation-trim label span { text-align: end; font-variant-numeric: tabular-nums; }
 .annotation-destinations {
   width: min(34rem, calc(100vw - 2rem)); display: flex; flex-direction: column;
@@ -1462,3 +1470,27 @@ button.annotation-agent-stack { width: 3.65rem; background: var(--soft-surface);
 .session-image-message { margin-block: .55rem; color: var(--muted-foreground); font-size: .82rem; }
 .session-images > .annotation-review { margin-block: .9rem 0; }
 @media (prefers-reduced-motion: reduce) { .session-images-chevron { transition: none; } }
+
+.quick-access { min-width: 0; margin: 0; padding: 0; border: 0; }
+.quick-access .session-images-grid {
+  display: flex; align-items: center; overflow-x: auto;
+  padding: .2rem; margin: .5rem 0 0; scroll-snap-type: x proximity;
+}
+.quick-access :is(.session-image-tile, .quick-movie) {
+  flex: 0 0 10rem; min-width: 0; scroll-snap-align: start;
+}
+.quick-movie {
+  display: grid; gap: .25rem; padding: .65rem; text-align: start; aspect-ratio: 436 / 282;
+  border: 1px solid var(--line); border-radius: .6rem; background: var(--soft-surface);
+  font-size: .8rem; align-content: center;
+}
+.quick-movie:is(:hover, :focus-visible) { border-color: var(--ring); }
+.quick-movie strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.quick-movie span { color: var(--quiet); font-size: .72rem; }
+
+.session-image-menu [role="menuitemcheckbox"] {
+  display: flex; align-items: center; gap: .45rem; font-size: .82rem;
+  padding: .4rem .55rem; outline: none; cursor: default; border-radius: .4rem;
+}
+.capture-option-mark { display: inline-flex; width: .92rem; }
+.capture-options-label { max-width: 17rem; padding: .35rem .55rem; font-size: .77rem; color: var(--quiet); }

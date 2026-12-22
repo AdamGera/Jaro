@@ -6,6 +6,7 @@ The engine remains the only owner of sessions and model inference.
 """
 
 import asyncio
+import base64
 import contextlib
 import datetime
 import fcntl
@@ -17,6 +18,7 @@ import mimetypes
 import os
 import shutil
 import signal
+import stat
 import sys
 import tempfile
 from time import monotonic, time
@@ -105,6 +107,24 @@ async def run_helper(path, *args):
             err.decode(errors="replace").strip() or f"{Path(path).name} failed."
         )
     return out.decode()
+
+
+async def mux_annotation_audio(ffmpeg, source, narration, target, has_audio):
+    audio = ["-map", "1:a:0", "-af", "apad"]
+    if has_audio:
+        mix = ("[0:a:0]aresample=48000:async=1:first_pts=0[mac];"
+               "[1:a:0]aresample=48000:async=1:first_pts=0[mic];"
+               "[mac][mic]amix=inputs=2:duration=longest,apad[mix]")
+        # Keep the default mix for existing players and transcription. The
+        # editor uses the two labelled sources, never the mix plus sources.
+        audio = ["-filter_complex", mix, "-map", "[mix]", "-map", "1:a:0", "-map", "0:a:0",
+                 "-filter:a:1", "apad", "-filter:a:2", "apad",
+                 "-metadata:s:a:0", "handler_name=Combined audio", "-disposition:a:0", "default",
+                 "-metadata:s:a:1", "handler_name=Microphone", "-disposition:a:1", "0",
+                 "-metadata:s:a:2", "handler_name=Computer audio", "-disposition:a:2", "0"]
+    await run_helper(ffmpeg, "-nostdin", "-v", "error", "-y", "-i", source, "-i", narration,
+                     "-map", "0:v:0", *audio, "-c:v", "copy", "-c:a", "aac", "-shortest",
+                     "-movflags", "+faststart", "-f", "mp4", target)
 
 
 def transcript_export(data):
@@ -363,7 +383,7 @@ class MacBridge:
                                   "dictation-start-raw", "dictation-toggle-raw", "dictation-stop-print",
                                   "dictation-start-print", "dictation-start-raw-print", "history-clear",
                                   "history-checkpoint", "history-snapshot",
-                                  "meeting-status", "meeting-record", "meeting-stop", "meeting-copy-last", "meeting-live",
+                                  "meeting-status", "meeting-record", "meeting-stop", "meeting-copy-last", "meeting-live", "meeting-import",
                                   "annotation-status", "annotation-start", "annotation-stop", "annotation-toggle", "annotation-cancel",
                                   "annotation-storage",
                                   "annotation-route", "annotation-destinations", "annotation-remember", "annotation-forget", "annotation-send", "annotation-undo", "annotation-correct",
@@ -372,6 +392,14 @@ class MacBridge:
                                   "window-show", "window-hide", "launch-at-login", "check-for-updates", "update-channel",
                                   "sdk-available", "sdk-start", "sdk-finish", "sdk-cancel", "sdk-heartbeat", "sdk-levels", "sdk-audio"):
                     raise ValueError("Unknown Jard control action.")
+                if action == "meeting-import":
+                    deadline.reschedule(asyncio.get_running_loop().time() + 120)
+                    try:
+                        data = await self.import_cli_meeting(request)
+                    except httpx.HTTPError as error:
+                        raise ValueError(explain(error)) from error
+                    await self.write_control_reply(writer, {"ok": True, "result": data})
+                    return
                 if action == "meeting-live":
                     result = {"ok": True, "result": self.live_meeting(turns=request.get("turns", True) is True)}
                     await self.write_control_reply(writer, result)
@@ -720,6 +748,36 @@ class MacBridge:
             },
         )
 
+    async def import_cli_meeting(self, request):
+        require_meetings()
+        # The CLI copies just the requested audio into the private library.
+        # Never open a caller-supplied path with the desktop app's permissions.
+        identifier = request.get("fileId")
+        name = request.get("name")
+        if (not isinstance(identifier, str) or str(UUID(identifier)) != identifier
+                or not isinstance(name, str) or not name or Path(name).name != name
+                or any(ord(char) < 32 for char in name)):
+            raise ValueError("Invalid meeting import.")
+        source = self.root / (".meeting-import-" + identifier)
+        async with self.capture_lock:
+            if self.updating or self.captures or self.annotation or self.sdk_capture.busy:
+                raise ValueError("Finish the current recording or restart before importing a meeting.")
+            info = source.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or info.st_mode & 0o077 or not info.st_size):
+                raise ValueError("Invalid meeting audio file.")
+            options = self.options({"languages": request.get("languages", [])})
+            stage = await self.api("POST", "native/staging")
+            try:
+                os.replace(source, stage["path"])
+                return await self.submit(stage["id"], {**options, "import_meeting": "true"},
+                                         name=name, mime=mimetypes.guess_type(name)[0] or "application/octet-stream",
+                                         recording=False)
+            except BaseException:
+                with contextlib.suppress(httpx.HTTPError):
+                    await self.api("DELETE", "native/staging/" + stage["id"])
+                raise
+
     async def open_audio(self, args):
         importing = args.get("importMeeting") is True
         if importing:
@@ -940,6 +998,23 @@ class MacBridge:
             self.meeting_mic_available.set()
             asyncio.create_task(self.reconcile_warm())
 
+    async def meeting_control(self, args):
+        action = args.get("action")
+        if action not in ("pause", "resume", "mute", "unmute"):
+            raise ValueError("Unknown meeting control.")
+        async with self.capture_lock:
+            take = self.captures.get("recording")
+            if (not take or not take.started or take.finished or not args.get("meeting")
+                    or take.state.get("meeting") != args["meeting"] or take.child.returncode is not None):
+                raise ValueError("This meeting is no longer recording.")
+            await take.command(action)
+            return {"sent": True}
+
+    async def set_dictation_exclusion(self, exclude):
+        take = self.captures.get("recording")
+        if take and take.state.get("excludeDictation") and not take.finished and take.child.returncode is None:
+            await take.command("exclude" if exclude else "include")
+
     async def select_meeting_input(self, args):
         uid = args.get("inputDevice")
         if not isinstance(uid, str) or len(uid) > 1024 or "\x00" in uid:
@@ -1034,6 +1109,8 @@ class MacBridge:
             stage = await self.api("POST", "native/staging", params=stage_options, **({"json": calendar} if calendar else {}))
             marker = None
             try:
+                if global_dictation:
+                    await self.set_dictation_exclusion(True)
                 marker = (
                     Path(stage["path"]).with_suffix(".dictation" if dictation else ".recording").open("r+b")
                 )
@@ -1117,6 +1194,7 @@ class MacBridge:
                         warm_events = warm.events = asyncio.Queue()
                         queued_at = args.get("queuedAt")
                         warm.child.stdin.write((json.dumps({
+                            **({"backupMicrophone": True} if global_dictation and args.get("backupMicrophone") is True else {}),
                             "start": stage["path"], "preRoll": args.get("preRoll") is not False and not (cold_recovery and not shared_worker),
                             **({"queuedAt": queued_at} if type(queued_at) in (int, float) and 0 < queued_at < math.inf else {}),
                         }) + "\n").encode())
@@ -1140,6 +1218,9 @@ class MacBridge:
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 )
             except BaseException:
+                if global_dictation:
+                    with contextlib.suppress(OSError):
+                        await self.set_dictation_exclusion(False)
                 if marker:
                     marker.close()
                 await self.api("DELETE", "native/staging/" + stage["id"])
@@ -1151,6 +1232,7 @@ class MacBridge:
                 **({"dictation": dictation} if dictation else {"session": stage["id"]}),
                 **({"sharedRecording": shared_recording_id} if shared_recording_id and not meeting and warm_events is not None else {}),
                 **({"meeting": meeting, "meetingLabel": meeting_label, "meetingCalendar": calendar,
+                    "excludeDictation": args.get("excludeDictation") is True,
                     "meetingTurns": [], **({"meetingTitle": title} if title else {})} if meeting else {}),
                 "seconds": 0,
                 "text": "",
@@ -1162,6 +1244,9 @@ class MacBridge:
                            warm_events=warm_events)
             self.captures[slot] = take
             take.job = asyncio.create_task(self.record_events(slot, take))
+            if meeting and speaking and speaking.global_dictation and not speaking.finished:
+                with contextlib.suppress(OSError):
+                    await self.set_dictation_exclusion(True)
         return {"starting": True}
 
     async def live_titles(self, take):
@@ -1548,6 +1633,9 @@ class MacBridge:
                         capture["microphoneAvailable"] = event["microphoneAvailable"]
                         capture["microphonePermissionDenied"] = event.get("microphonePermissionDenied") is True
                         notify_session_sources()
+                elif kind == "meetingControl" and meeting:
+                    notify(kind, paused=event.get("paused") is True, muted=event.get("muted") is True,
+                           excluding=event.get("excluding") is True)
                 elif kind == "levels" and take.started:
                     capture["seconds"] = event["seconds"]
                     if take.global_dictation and type(event["mic"]) in (int, float) and 0 <= event["mic"] <= 1:
@@ -1637,6 +1725,9 @@ class MacBridge:
                     await child.wait()
         finally:
             take.finished = True
+            if take.global_dictation:
+                with contextlib.suppress(OSError):
+                    await self.set_dictation_exclusion(False)
             if shared_recording:
                 self.release_meeting_mic(take)
             take.stop_titles()
@@ -1733,6 +1824,23 @@ class MacBridge:
 
     async def export(self, args):
         key, kind = str(UUID(args["id"])), args["kind"]
+        if kind == "annotation-editor":
+            from video_editor import worker
+            library = SessionStore(self.root, read_only=True)
+            session = await self.api("GET", "sessions/" + key)
+            if not session.get("annotation") or not session.get("audioUrl") or self.updating:
+                raise ValueError("The saved recording is unavailable.")
+            source, _ = await asyncio.to_thread(library.media, key)
+            metadata = await worker(self.helpers / "jaro-video", source, "--inspect", timeout=10)
+            if not metadata or json.loads(metadata)["duration"] < 500:
+                raise ValueError("Choose a recording of at least half a second.")
+            with tempfile.TemporaryDirectory(prefix=".jaro-preview-") as scratch:
+                selection = await self.dialog("edit-movie", source, metadata.decode().strip(), scratch)
+            if not selection:
+                return {"saved": False}
+            args = {"id": key, "kind": "annotation-clip", "startMs": selection["startMs"],
+                    "endMs": selection["endMs"], "edits": selection["edits"]}
+            kind = "annotation-clip"
         if kind == "annotation-package":
             choice = (await self.dialog("annotation-export-folder", "")).get("path")
             if not choice:
@@ -1743,7 +1851,10 @@ class MacBridge:
             raise ValueError("Unsupported export format.")
         if kind == "session-image" and self.updating:
             raise ValueError("Jaro is preparing to restart.")
-        session = await self.api("GET", "sessions/" + key)
+        standalone = kind == "session-image" and args.get("screenshot") is True
+        if standalone and (args.get("imageId") != key and not args.get("composition") or args.get("frame") or args.get("crop")):
+            raise ValueError("Choose a saved screenshot.")
+        session = {} if standalone else await self.api("GET", "sessions/" + key)
         library = SessionStore(self.root, read_only=True)
         protected = self.root.resolve()
         capture_folder = None
@@ -1781,6 +1892,14 @@ class MacBridge:
             annotation = session.get("annotation")
             if not annotation or annotation.get("missingVideo") or not session.get("audioUrl"):
                 raise ValueError("The annotation video is unavailable.")
+            from video_editor import VideoEdits, render
+            edits = VideoEdits.model_validate(args["edits"]) if "edits" in args else None
+            camera = None
+            if edits and edits.corner and not edits.recordedCamera:
+                location = (await self.dialog("open-camera")).get("path")
+                if not location:
+                    return {"saved": False}
+                camera = Path(location)
             name = Path(session["audioName"]).stem + "-clip.mp4"
         elif annotation_kind in ANNOTATION_ASSETS:
             name = Path(session["audioName"]).stem + "-" + ANNOTATION_ASSETS[annotation_kind][0]
@@ -1818,7 +1937,12 @@ class MacBridge:
             source, _ = await asyncio.to_thread(library.media, key)
             with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".jaro-export-") as directory:
                 partial = Path(directory) / "clip.mp4"
-                await run_helper(self.helpers / "jard-capture", "trim-annotation", source, partial, str(start), str(end))
+                if edits:
+                    if camera and resolved == camera.resolve():
+                        raise ValueError("Choose a destination separate from the camera recording.")
+                    await render(source, partial, start, end, edits, camera, helpers=self.helpers)
+                else:
+                    await run_helper(self.helpers / "jard-capture", "trim-annotation", source, partial, str(start), str(end))
                 partial.replace(dest)
             return {"saved": True}
 
@@ -2043,13 +2167,20 @@ class MacBridge:
             narration = self.annotation_narration
             if narration.is_symlink() or narration.parent != source.parent or not narration.is_file():
                 raise ValueError("The shared annotation narration could not be read.")
+        camera_offset = args.get("cameraStartMs")
+        camera = None
+        if camera_offset is not None and not narration_only:
+            camera = source.with_name("Camera.mov")
+            if (type(camera_offset) is not int or not 0 <= camera_offset <= 30000 or
+                    camera.is_symlink() or not camera.is_file()):
+                raise ValueError("The recorded camera is unavailable.")
         start = self.annotation_started_at
         origin = annotation_origin(args.get("routeOrigin")) if assets else None
         stage = await self.api("POST", "native/staging", params={"annotation_id": key})
         try:
             target = Path(stage["path"])
             def copy_annotation():
-                if narration is None:
+                if narration is None and camera is None:
                     shutil.copyfile(source, target)
                 if assets:
                     for kind, destination in staged_annotation_paths(target).items():
@@ -2064,7 +2195,18 @@ class MacBridge:
                                 with suppress(OSError):
                                     destination.unlink(missing_ok=True)
 
-            if narration is not None:
+            if camera is not None:
+                from video_editor import worker
+                # The staging service reserves an empty file. Generate a sibling
+                # and atomically replace the reservation only after successful mux.
+                with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+                    combined = Path(folder) / "combined.mp4"
+                    if await worker(self.helpers / "jaro-video", "--attach-camera", source, camera,
+                                    narration or "-", combined, str(camera_offset), timeout=3600) is None:
+                        raise ValueError("Could not attach the camera. The source recordings are available in Finder.")
+                    combined.chmod(0o600)
+                    combined.replace(target)
+            elif narration is not None:
                 packaged_ffmpeg = self.helpers / "ffmpeg"
                 ffmpeg = str(packaged_ffmpeg) if packaged_ffmpeg.is_file() else shutil.which("ffmpeg")
                 if not ffmpeg:
@@ -2072,15 +2214,7 @@ class MacBridge:
                 try:
                     packaged_probe = self.helpers / "ffprobe"
                     _, has_audio = await annotation_movie_info(source, packaged_probe if packaged_probe.is_file() else "ffprobe")
-                    audio = ["-map", "1:a:0", "-af", "apad"]
-                    if has_audio:
-                        mix = ("[0:a:0]aresample=48000:async=1:first_pts=0[mac];"
-                               "[1:a:0]aresample=48000:async=1:first_pts=0[mic];"
-                               "[mac][mic]amix=inputs=2:duration=longest,apad[mix]")
-                        audio = ["-filter_complex", mix, "-map", "[mix]"]
-                    await run_helper(ffmpeg, "-nostdin", "-v", "error", "-y", "-i", source, "-i", narration,
-                                     "-map", "0:v:0", *audio, "-c:v", "copy", "-c:a", "aac", "-shortest",
-                                     "-movflags", "+faststart", "-f", "mp4", target)
+                    await mux_annotation_audio(ffmpeg, source, narration, target, has_audio)
                 except (RuntimeError, OSError, ValueError) as error:
                     raise ValueError("Could not attach narration. The screen recording and narration are available in Finder.") from error
             await asyncio.to_thread(copy_annotation)
@@ -2391,11 +2525,37 @@ class MacBridge:
             return None
         if not self.connected:
             raise ValueError("Open the local workspace first.")
+        if command == "jard.speechMenu":
+            route = "settings/speech-model"
+            status = await self.api("GET", route)
+            models = ["rumble"]
+            if status["cohereAvailable"]:
+                models.extend(m for m in ("cohere-nano", "cohere") if m in status["installed"])
+            selected = args.get("model")
+            if selected is not None:
+                if selected not in models or status.get("pending"):
+                    raise ValueError("Choose an installed speech model after setup finishes.")
+                status = await self.api("PUT", route, headers={"Origin": URL, "X-Jaro-Installed-Only": "1"},
+                                        json={"model": selected})
+                async with asyncio.timeout(45):
+                    while status.get("pending"):
+                        await asyncio.sleep(.25)
+                        status = await self.api("GET", route)
+                if status.get("error") == selected or status.get("model") != selected:
+                    raise ValueError("Could not switch speech models. Check the model in Settings.")
+            return {"models": models, "current": status["model"], "busy": bool(status.get("pending"))}
         if command == "jard.meetingClock":
             clock = args.get("hours")
             if clock not in ("12", "24"):
                 raise ValueError("Choose a 12- or 24-hour meeting clock.")
             return await self.sync_meeting_clock(clock)
+        if command == "jard.saveScreenshot":
+            encoded = args.get("jpeg")
+            if not isinstance(encoded, str) or not 0 < len(encoded) <= 4 * ((512 * 1024 + 2) // 3):
+                raise ValueError("Invalid screenshot.")
+            image = base64.b64decode(encoded, validate=True)
+            return await self.api("POST", "screenshots", content=image,
+                                  headers={"Origin": URL, "Content-Type": "image/jpeg"})
         if command == "jard.annotationLease":
             return await self.annotation_lease(args)
         if command == "jard.annotationAudio":
@@ -2577,6 +2737,8 @@ class MacBridge:
             return await self.microphone_level()
         if command == "jard.record":
             return await self.record(args)
+        if command == "jard.meetingControl":
+            return await self.meeting_control(args)
         if command == "jard.copyMeeting":
             return await self.copy_meeting_through_now(args)
         if command == "jard.meetingInput":
@@ -2688,6 +2850,8 @@ class MacBridge:
                             warning = str(error)
                     vocabulary = merge_vocabulary(profile.vocabulary if profile else (), vocabulary)
                     params = {**self.options(args), "vocabulary": vocabulary}
+                    if args.get("onlyMyLanguages") is True and len(params["language"]) > 1:
+                        params["only_my_languages"] = "true"
                     if args.get("noiseCleanup") is True:
                         params["noise_cleanup"] = "true"
                     if args.get("boostMicrophone") is True:
@@ -2695,16 +2859,26 @@ class MacBridge:
                     if key in self.dictation_release_frames:
                         params["release_frame"] = self.dictation_release_frames[key]
                     requested_at = monotonic()
+                    hints = args.get("screenTerms")
+                    request_options = {}
+                    if isinstance(hints, list) and 0 < len(hints) <= 16:
+                        request_options["headers"] = {"X-Jaro-Screen-Terms": json.dumps(hints, ensure_ascii=True)}
                     result = await self.api("POST", "native/staging/" + key + "/dictate",
-                                            params=params)
+                                            params=params, **request_options)
                     speech_request_ms = round((monotonic() - requested_at) * 1000)
                     succeeded = True
                     write_event("dictation", "inference_complete", inference_ms=result.get("inferenceMs"))
                     if not result.get("text"):
                         return result
                     result["speechRequestMs"] = speech_request_ms
+                    output_languages = ["en"] if result.get("detectedLanguage") == "en" else params["language"]
                     if profile:
                         result["profile"] = profile.target
+                    speech_rules = None
+                    if result.get("speechEngine") == "rust":
+                        async def speech_rules(value, steps, language):
+                            client = await self._rust_speech_client(params["language"])
+                            return await client.process_text(value, steps, language) if client else None
                     speech_cleanup_enabled = args.get("speechCleanup") is True
                     speech_cleanup_hook = None
                     if speech_cleanup_enabled:
@@ -2715,7 +2889,7 @@ class MacBridge:
                                     "POST", "native/speech-cleanup/clean",
                                     json={
                                         "text": value,
-                                        "languages": list(params["language"]),
+                                        "languages": list(output_languages),
                                         "vocabulary": list(vocabulary),
                                         "asr": "qwen3",
                                     },
@@ -2755,8 +2929,8 @@ class MacBridge:
                             script_digest=script_digest, script_allowed=lambda: self.approved_output_script == expected_approval,
                             script_grants={key: key in allowed for key in CAPABILITIES},
                             script_runtime=self.helpers / "jaro-transforms",
-                            script_context=script_context, languages=params["language"], cleanup_terms=vocabulary,
-                            speech_cleanup=speech_cleanup_hook,
+                            script_context=script_context, languages=output_languages, cleanup_terms=vocabulary,
+                            speech_cleanup=speech_cleanup_hook, speech_rules=speech_rules,
                         )
                         result["processed"] = processed.text
                         if observation := processed.processing:
@@ -2766,7 +2940,7 @@ class MacBridge:
                             if observation.rewrite_attempted:
                                 result["processing"]["model"] = REWRITE_MODEL_NAME
                         warning = " ".join(processed.warnings)
-                    elif speech_cleanup_enabled:
+                    elif speech_cleanup_enabled or (speech_rules and (settings.get("fillerWords") or settings.get("spokenFormatting"))):
                         default_steps = []
                         if settings.get("fillerWords") is True:
                             default_steps.append("fillers")
@@ -2776,8 +2950,8 @@ class MacBridge:
                             default_steps.append("replace")
                         processed = await process_output(
                             result["text"], tuple(default_steps), settings.get("replacements", ""),
-                            aliases=settings.get("aliases", ()), languages=params["language"],
-                            cleanup_terms=vocabulary, speech_cleanup=speech_cleanup_hook,
+                            aliases=settings.get("aliases", ()), languages=output_languages,
+                            cleanup_terms=vocabulary, speech_cleanup=speech_cleanup_hook, speech_rules=speech_rules,
                         )
                         result["processed"] = processed.text
                         if observation := processed.processing:
@@ -2785,6 +2959,20 @@ class MacBridge:
                                 "latencyMs": observation.latency_ms, "fallbacks": observation.fallbacks,
                             }
                         warning = " ".join(processed.warnings)
+                    target = args.get("holdTranslation")
+                    if isinstance(target, str) and target:
+                        try:
+                            translated = await self.api("POST", "native/dictation-rewrite", json={
+                                "text": result.get("processed") or result["text"], "translation": target,
+                                "vocabulary": vocabulary, "deadline": 30,
+                            })
+                            if (not isinstance(translated, dict) or not isinstance(translated.get("text"), str)
+                                    or not translated["text"].strip()):
+                                raise ValueError("Empty translation")
+                            result["processed"] = translated["text"]
+                            result["translationLanguage"] = target
+                        except (ValueError, httpx.HTTPError, KeyError):
+                            warning = "Local translation failed. Kept the original dictation."
                     if warning:
                         result["outputWarning"] = warning
                     return result
