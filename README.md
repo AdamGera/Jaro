@@ -36,7 +36,7 @@ Double-tap **Right Option** for hands-free dictation, then press it again to fin
 
 ### macOS
 
-Before downloading, open **Apple menu → About This Mac**. Jaro requires an **Apple chip** (such as M1) and **macOS 15.2 or later** for builds from this checkout. Earlier releases may require macOS 26. Finder may show a crossed-out app icon if your Mac doesn’t meet these requirements. [Apple’s guide to identifying your Mac’s chip](https://support.apple.com/en-us/116943)
+Before downloading, open **Apple menu → About This Mac**. Jaro requires an **Apple chip** (such as M1) and **macOS 15.2 or later** starting with Jaro 0.0.23. Earlier releases may require macOS 26. Finder may show a crossed-out app icon if your Mac doesn’t meet these requirements. [Apple’s guide to identifying your Mac’s chip](https://support.apple.com/en-us/116943)
 
 Open the DMG, drag the app to **Applications**, and open it. First launch downloads about 4 GB of models. After setup, transcription, speaker labeling, and summaries work offline.
 

@@ -67,16 +67,18 @@ Jaro retains its own interface, model choices and native hosts. These difference
 
 Local recordings and synthetic inputs covered media processing. Actual camera and backup microphone permissions, audio routing on real AirPods, a live LM Studio handoff, a managed Windows proxy, native Windows installation and physical mobile keyboards still need device testing.
 
-## Earlier verification for this update
+## Verification for Jaro 0.0.23
+
+Counts overlap across platforms. The Mac installer and update ZIP use the Jard publisher certificate and ship without Apple notarization.
 
 | Environment | Result |
 | --- | --- |
-| Apple Silicon, macOS 26 | 84 Rust tests passed across speech, CLI, media, meeting audio, shortcut and updater components. The opt-in Cohere Transcribe 2 test needs separate model and audio fixtures. Python discovery passed 802 tests and skipped 121. A separate installed-only model switch test passed. |
-| Local Mac app bundle | Startup and signature verification passed. Real Rumble and Nemotron fixtures covered transcription, streaming, two speakers, recovery, retention and embedded helpers. The Rust worker loaded Rumble, unloaded it after 60 idle seconds and reloaded it on request. WebKit exercised the workspace, the translation playback setting and the refresh after a menu selection. After changing the speaker library’s install name, the final preview passed startup, signature checks and 52 focused speech tests. The 30 fps video test checked contact-sheet timestamps to within one frame. |
-| Debian ARM64 in Docker | 354 tests passed with two skips. After the model proxy changes, all 106 update and call tests passed in a focused rerun that overlaps this count. A separate Xvfb recording interruption test passed. All 22 Rust AirPods tests passed, including a socket-pair simulation of the headset. The Wayland test server exercised grant, denial, repeated key presses, restart and revocation. Some cases overlap the Mac suite. |
-| Windows x64 | Cross-build passed. Nine Rust tests, a DLL smoke test, tag listing and file staging ran under Wine. Wine reported a 32-bit setup warning under Rosetta. Native Windows hardware, permissions and installer behavior remain unverified. |
-| Android, JDK 17 | 614 debug, 617 preview and 614 release unit tests passed. Debug APK signature verified. |
-| iOS 26.5 simulator | 1,034 passed and 4 skipped. The simulator used a temporary cleanup model fixture. No physical keyboard device testing or store signing was performed. |
+| Apple Silicon | 86 Rust tests passed. The optional Cohere retry test also passed with both Nano and full models. Python discovery passed 805 tests and skipped 121. Both opt-in Qwen meeting brief tests passed separately. |
+| Mac app and updater | The 0.0.21 and 0.0.22 upgrade checks passed. The signed app launched and served the workspace after installation over 0.0.22. Packaged tests covered Rumble, Nemotron, Qwen, streaming, two speakers, recovery, retention, CLI and embedded helpers. WebKit, image pixel checks, video export and updater rollback fixtures passed. |
+| Debian ARM64 in Docker | 358 tests passed with two skips. The Xvfb recording interruption test passed separately and the AppKit case ran on Mac. All 22 Rust AirPods tests passed with simulated hardware. |
+| Windows x64 | The cross-build passed. Ten Rust tests, DLL calls, tag listing and file staging passed under Wine. |
+| Android, JDK 17 | 614 debug, 617 preview and 614 release unit tests passed. APK and app bundle checks used test keys. Lint reported warnings and zero errors. |
+| iOS 26.5 simulator | 1,034 passed and four optional cases were skipped. The unsigned device Release build also passed for the app, keyboard and widgets. |
 
 On the Apple Silicon test host, 100 warm authenticated Rust processing requests for 1,000 characters of French text took 0.71 ms at the median and 1.09 ms at the 95th percentile. The stereo PCM split and mix benchmark used 100 ms blocks and four runs of 10,000 calls. Best per-call times were 2.19 µs with Rust and 23.86 µs with NumPy. These measurements exclude microphone, speech recognition and paste latency.
 

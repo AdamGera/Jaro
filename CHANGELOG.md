@@ -1,21 +1,32 @@
 # Jaro release notes
 
-## 0.0.23 · Unreleased
+## 0.0.23 · December 23, 2026
 
-- Capture screenshots and recordings from Annotate. Use Quick Access to reopen them. On Mac, enable system-wide screenshot shortcuts for a floating card with Copy, Edit and Open library actions. Save a cropped or marked-up copy while keeping the source.
-- Trim recordings, adjust color and zoom, mix separate audio tracks, position a camera overlay and arrange timed masks and highlights. Original recordings can contain all source tracks, including the camera. Review the exported copy before sharing.
-- Pause or mute a meeting from the Mac capsule. Exclude dictation from supported meeting microphone tracks, manage tags and transcribe saved meeting audio again.
-- Search settings, switch between installed speech models, compare dictations and apply transformations to saved text. An optional Gemini integration can send completed recordings to Google with your own API key. Local processing remains the default.
-- Use the CLI and MCP setup tools and the Jaro skill. Desktop Rust workers handle media effects, speaker matching, dictation cleanup and history comparisons.
-- Mobile keyboards add emoji favorites and typing improvements. See the [platform notes](docs/hex-sync.md) for shortcut behavior, experiments and supported configurations.
+The Mac installer now supports Apple Silicon Macs running macOS 15.2 or later. You can update directly from 0.0.21. This release also includes the CLI and MCP changes from the unpublished 0.0.22 build.
 
-## 0.0.22 · December 10, 2026
+### Screenshots and recordings
 
-### CLI and MCP
+- Open **Annotate → Quick Access** to take a screenshot, reopen a recording or import a picture. Enable system-wide screenshot shortcuts in **Settings → Annotate** to use **⌘⇧1** for the capture menu and **⌘⇧2** to select an area. The floating Mac card lets you copy, crop, mask or highlight a screenshot and save a separate copy.
+- Choose **Open in video editor…** on Mac to trim a recording, adjust zoom and color, mix separate microphone and computer audio tracks, or position a recorded camera overlay. Add up to twelve timed masks and highlights. Preview up to five seconds from the selected start time and save an edited copy.
+- **Review the export before sharing.** The original recording can retain camera footage and separate microphone and computer audio tracks even when the player only shows the screen.
 
-- `jardctl transcribe` adds `--diarize` and `--no-diarize` to toggle local Nemotron-3 speaker labels with timestamps, sharing the same stateful diarization pipeline used by Sessions and Meetings across both the running app and the embedded helper.
-- `jardctl mcp` adds a read-only `transcribe_file` tool (with `diarize`, `languages`, and `model` options) across both the native Rust and Python MCP servers. Long transcriptions run off the stdio loop so `ping`, other tools, and `notifications/cancelled` stay responsive, with bounded request timeouts.
-- File transcription uploads now stream directly without the 64 MiB byte cap while enforcing a free-disk-space staging reserve on the library volume and keeping the numeric SDK v1 `maxUploadBytes` capability contract.
+### Meetings and dictation
+
+- Pause or resume a meeting from the Mac capsule, or mute just the meeting microphone. **Exclude dictation from meetings** keeps dictation off the meeting microphone track while preserving call audio.
+- Manage meeting tags, import audio and transcribe saved audio again. Re-transcription creates a new meeting and keeps the original transcript, tags and notes.
+- Switch installed speech models from the menu bar and use a separate shortcut for raw dictation. Compare saved dictations, transform text before copying and limit the number of retained audio clips.
+- Local transcription remains the default. If you enable [Gemini Transcribe 1](docs/gemini-transcription.md) with your own API key, Jaro sends completed audio for the selected features to Google. Meetings and Dictation have separate switches.
+
+### Settings, CLI and integrations
+
+- Search settings with **⌘K** on Mac or **Ctrl+K** on Windows and Linux. The workspace follows the system display language and text size.
+- Use the setup tools for CLI and MCP integrations, or install the [Jaro skill](skills/jaro/SKILL.md). The opt-in SDK endpoint can apply built-in Global mode processing to existing text.
+- Use `jardctl transcribe --diarize` for local speaker labels and timestamps, or `--no-diarize` to skip labeling. Both MCP servers support `transcribe_file` with model, language and speaker options. File uploads stream with a free-space reserve.
+
+### Other platforms
+
+- Windows and Linux source builds add standalone screen recording and tray controls for installed speech models. Linux gains Wayland shortcut handling and direct AirPods capture. Windows gains CPU fallback when Vulkan finds no GPU.
+- Both mobile keyboards add emoji favorites. Android adds hardware dictation shortcuts, a Korean layout and configurable key height and hold delay. iOS adds opt-in hold-space dictation, live words and period-key punctuation. See the [platform guide](docs/hex-sync.md) for details and test coverage.
 
 ## 0.0.21 · December 10, 2026
 
