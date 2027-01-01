@@ -261,15 +261,16 @@ class MacBridge:
 
     async def lease(self):
         while True:
-            try:
-                await self.api("POST", "clients/" + self.client_id)
-            except httpx.ConnectError:
-                # Another client may have explicitly quit the shared engine.
-                # Finalize on disk so the recording is recoverable at next launch.
-                await asyncio.gather(*(self.stop(take) for take in list(self.captures.values())))
-                await self.sdk_capture.close()
-            except httpx.HTTPError:
-                pass
+            if self.connected and not self.updating:
+                try:
+                    await self.api("POST", "clients/" + self.client_id)
+                except httpx.ConnectError:
+                    # Another client may have explicitly quit the shared engine.
+                    # Finalize on disk so the recording is recoverable at next launch.
+                    await asyncio.gather(*(self.stop(take) for take in list(self.captures.values())))
+                    await self.sdk_capture.close()
+                except httpx.HTTPError:
+                    pass
             await asyncio.sleep(18)
 
     async def prepare(self):
@@ -705,9 +706,19 @@ class MacBridge:
             self.meeting_output_choice = current
         return meeting_output.status(current, devices if available else None, apps=apps)
 
+    async def recording_drafts(self):
+        try:
+            return await self.api("GET", "native/staging")
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code != 404:
+                raise
+            # This collection exists even when there are no recording drafts.
+            await asyncio.to_thread(running_engine)
+            raise ValueError("Could not check for interrupted recordings. Reopen Jaro to try again.") from error
+
     async def devices(self):
         devices = await self.input_devices()
-        drafts = await self.api("GET", "native/staging")
+        drafts = await self.recording_drafts()
         active = self.workspace_capture()
         active_stages = {take.stage["id"] for take in self.captures.values()}
         hide_meeting_drafts = meetings_managed()
@@ -2458,12 +2469,19 @@ class MacBridge:
             self.updating = True
             try:
                 await self.automatic_annotations.close()
-                if self.connected or await asyncio.to_thread(running_engine):
+                if await asyncio.to_thread(running_engine):
                     token = read_native_token(self.root)
-                    await self.api("POST", "native/update-quiesce/" + self.client_id,
-                                   headers={"X-Jard-Token": token}, timeout=5)
+                    try:
+                        await self.api("POST", "native/update-quiesce/" + self.client_id,
+                                       headers={"X-Jard-Token": token}, timeout=5)
+                    except (httpx.ConnectError, httpx.RemoteProtocolError):
+                        if await asyncio.to_thread(running_engine):
+                            raise
                 await self.close_warm()
                 await self.wait_for_engine_exit()
+                if self.connected:
+                    self.connected = False
+                    write_event("desktop", "disconnected")
                 return {"ready": True}
             except BaseException:
                 self.updating = False
@@ -2514,6 +2532,9 @@ class MacBridge:
             return await self.setup(args.get("source"))
         if command == "jard.updateQuiesce":
             return await self.quiesce_for_update()
+        if command == "jard.updateAbort":
+            self.updating = False
+            return await self.prepare()
         if command == "jard.diagnosticPhase":
             phase = args.get("phase")
             if self.connected and phase in ("starting", "listening", "processing", "inserted", "saved", "cancelled", "empty", "error"):
@@ -2658,9 +2679,6 @@ class MacBridge:
             return None
         if command == "jard.desktopQuiesce":
             return await self.quiesce_desktop(force=args.get("force") is True)
-        if command == "jard.updateAbort":
-            self.updating = False
-            return await self.prepare()
         if command == "jard.findOutputConfig":
             policy = current_policy()
             if policy == TransformPolicy.DISABLED:
@@ -3002,7 +3020,7 @@ class MacBridge:
         if command == "jard.meetingDrafts":
             if meetings_managed():
                 return []
-            drafts = await self.api("GET", "native/staging")
+            drafts = await self.recording_drafts()
             return [{"id": draft["id"], "provider": draft.get("provider") or "Meeting",
                      **({"title": draft["meetingTitle"]} if draft.get("meetingTitle") else {})}
                     for draft in drafts if draft.get("meeting")][:20]
@@ -3013,7 +3031,7 @@ class MacBridge:
             async with self.capture_lock:
                 if self.updating or self.captures or self.annotation:
                     raise ValueError("Finish the active recording or update first.")
-                drafts = await self.api("GET", "native/staging")
+                drafts = await self.recording_drafts()
                 draft = next((d for d in drafts if d["id"] == key), None)
                 if not draft or (command == "jard.recoverMeeting" and not draft.get("meeting")):
                     raise ValueError("Recording draft is unavailable.")

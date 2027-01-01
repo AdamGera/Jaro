@@ -617,9 +617,9 @@ async function run() {
           }
           return snapshot
         }
-        if (command === "jard.devices") return {
-          microphone: "Fixture microphone",
-          dictationMicrophones: ["Fixture headset", "Fixture USB microphone"],
+        if (command === "jard.devices") {
+          window.fixtureDeviceReads = (window.fixtureDeviceReads ?? 0) + 1
+          return { microphone: "Fixture microphone", dictationMicrophones: ["Fixture headset", "Fixture USB microphone"] }
         }
         if (command !== "jard.systemDictation") return {}
         switch (input.action) {
@@ -1110,6 +1110,17 @@ async function run() {
     await publishUpdate({ phase: "current", currentVersion: "0.0.6", channel: "stable", channels: ["stable"] })
     await sidebarUpdate.getByText("Jaro is up to date.", { exact: true }).waitFor()
     await updates.getByText("Jaro is up to date.", { exact: true }).waitFor()
+    await page.waitForFunction(() => window.fixtureDeviceReads > 0)
+    await publishUpdate({ restartInProgress: true })
+    await sidebarAction("Restarting…").waitFor()
+    const deviceReads = await page.evaluate(() => {
+      const count = window.fixtureDeviceReads
+      window.dispatchEvent(new Event("focus"))
+      return count
+    })
+    assert.equal(await page.evaluate(() => window.fixtureDeviceReads), deviceReads)
+    await publishUpdate({ restartInProgress: false })
+    await page.waitForFunction(count => window.fixtureDeviceReads > count, deviceReads)
     const hosted = page.getByRole("region", { name: "Gemini Transcribe 1" })
     const meetingSwitch = hosted.getByRole("switch", { name: "Meetings" })
     const dictationSwitch = hosted.getByRole("switch", { name: "Dictation" })

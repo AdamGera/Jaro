@@ -149,6 +149,8 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
   const [client] = useState(() => crypto.randomUUID())
   const [portableOnboarding, setPortableOnboarding] = useState<string | null>(null)
   const desktopUpdate = useDesktopUpdate(native, client)
+  const restartingForUpdate = desktopUpdate.pending === "restart" || desktopUpdate.update?.restartInProgress === true ||
+    desktopUpdate.update?.phase === "applying"
   const recordingAccess = useRecordingAccess(native)
   const systemDictation = useSystemDictation(native)
   const [vocabularyRequest, setVocabularyRequest] = useState<VocabularyRequest>()
@@ -544,11 +546,22 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
 
   useEffect(() => {
     if (!native) return
-    let disposed = false
     const receive = (e: WindowEventMap["jard-capture"]) => receiveCapture(e.detail)
     const receiveMeeting = (e: WindowEventMap["native-sdk:jard-meetings"]) => {
       setMeetingStopPending(e.detail.phase === "stopping" || e.detail.phase === "saving")
     }
+    window.addEventListener("jard-capture", receive)
+    window.addEventListener("native-sdk:jard-meetings", receiveMeeting)
+    return () => {
+      window.removeEventListener("jard-capture", receive)
+      window.removeEventListener("native-sdk:jard-meetings", receiveMeeting)
+      nativeSession.current?.abort()
+    }
+  }, [native])
+
+  useEffect(() => {
+    if (!native || restartingForUpdate) return
+    let disposed = false
     const sync = async () => {
       const revision = deviceRevision.current
       try {
@@ -581,18 +594,13 @@ function Workspace({ onQuit }: { onQuit: () => void }) {
         if (!disposed && deviceRevision.current === revision) setFeedback(message(error))
       }
     }
-    window.addEventListener("jard-capture", receive)
-    window.addEventListener("native-sdk:jard-meetings", receiveMeeting)
     window.addEventListener("focus", sync)
     void sync()
     return () => {
       disposed = true
-      window.removeEventListener("jard-capture", receive)
-      window.removeEventListener("native-sdk:jard-meetings", receiveMeeting)
       window.removeEventListener("focus", sync)
-      nativeSession.current?.abort()
     }
-  }, [native, setActiveCapture])
+  }, [native, restartingForUpdate, setActiveCapture])
 
   const restore = useEffectEvent(async () => {
     restoreRequest.current?.abort()

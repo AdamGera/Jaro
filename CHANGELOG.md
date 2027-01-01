@@ -1,5 +1,11 @@
 # Jaro release notes
 
+## 0.0.24
+
+### macOS
+
+- Pause recording draft checks during **Restart to Update** and let the update proceed if Jaro’s local engine has already stopped. If another app is using the engine’s port, Jaro identifies the conflict.
+
 ## 0.0.23 · December 23, 2026
 
 The Mac installer now supports Apple Silicon Macs running macOS 15.2 or later. You can update directly from 0.0.21. This release also includes the CLI and MCP changes from the unpublished 0.0.22 build.

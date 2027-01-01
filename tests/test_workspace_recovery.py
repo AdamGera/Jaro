@@ -147,6 +147,72 @@ class WorkspaceRecoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await bridge.dispatch("jard.updateQuiesce", {}), {"ready": True})
                 engine.assert_called_once()
 
+    async def test_update_rechecks_engine_even_with_a_connected_workspace(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        install_token(root)
+        self.enterContext(patch.object(mac_bridge, "write_event"))
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(404, extensions={"reason_phrase": b"File not found"})
+
+        async with httpx.AsyncClient(base_url=mac_bridge.URL, transport=httpx.MockTransport(respond)) as client:
+            for foreign in (True, False):
+                with self.subTest(foreign=foreign), patch.object(mac_bridge, "library_path", return_value=root):
+                    bridge = mac_bridge.MacBridge(root, client)
+                    bridge.connected = True
+                    bridge.wait_for_engine_exit = AsyncMock()
+                    with patch.object(mac_bridge, "running_engine", return_value=None,
+                                      side_effect=RuntimeError("Another application is using this port.") if foreign else None):
+                        if foreign:
+                            with self.assertRaisesRegex(RuntimeError, "Another application"):
+                                await bridge.dispatch("jard.updateQuiesce", {})
+                            self.assertFalse(bridge.updating)
+                            bridge.wait_for_engine_exit.assert_not_awaited()
+                        else:
+                            self.assertEqual(await bridge.dispatch("jard.updateQuiesce", {}), {"ready": True})
+                            bridge.wait_for_engine_exit.assert_awaited_once()
+                    self.assertEqual(requests, [])
+
+    async def test_restart_handles_engine_exit_between_probe_and_shutdown_request(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        install_token(root)
+        self.enterContext(patch.object(mac_bridge, "write_event"))
+
+        def respond(request):
+            raise httpx.ConnectError("Connection refused", request=request)
+
+        async with httpx.AsyncClient(base_url=mac_bridge.URL, transport=httpx.MockTransport(respond)) as client:
+            with patch.object(mac_bridge, "library_path", return_value=root):
+                bridge = mac_bridge.MacBridge(root, client)
+            bridge.connected = True
+            bridge.wait_for_engine_exit = AsyncMock()
+            with patch.object(mac_bridge, "running_engine", side_effect=[{"status": "ready"}, None]):
+                self.assertEqual(await bridge.dispatch("jard.updateQuiesce", {}), {"ready": True})
+            bridge.wait_for_engine_exit.assert_awaited_once()
+            self.assertFalse(bridge.connected)
+            bridge.prepare = AsyncMock(return_value={"ready": True})
+            self.assertEqual(await bridge.dispatch("jard.updateAbort", {}), {"ready": True})
+            bridge.prepare.assert_awaited_once()
+            self.assertFalse(bridge.updating)
+
+    async def test_device_refresh_reports_a_port_conflict_without_leaking_the_http_error(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def respond(request):
+            self.assertEqual(request.url.path, "/api/native/staging")
+            return httpx.Response(404, extensions={"reason_phrase": b"File not found"}, text="<html>File not found</html>")
+
+        async with httpx.AsyncClient(base_url=mac_bridge.URL, transport=httpx.MockTransport(respond)) as client:
+            with patch.object(mac_bridge, "library_path", return_value=root):
+                bridge = mac_bridge.MacBridge(root, client)
+            bridge.connected = True
+            bridge.input_devices = AsyncMock(return_value={"microphone": "Default"})
+            with patch.object(mac_bridge, "running_engine", side_effect=RuntimeError("Another application is using this port.")):
+                with self.assertRaisesRegex(RuntimeError, "Another application"):
+                    await bridge.dispatch("jard.devices", {})
+
     async def test_close_quiesces_idle_engine_and_falls_back_to_detach_when_busy(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         install_token(root)
